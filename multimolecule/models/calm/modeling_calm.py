@@ -195,6 +195,10 @@ class CaLmModel(CaLmPreTrainedModel):
             and self.pad_token_id is not None
         ):
             attention_mask = input_ids.ne(self.pad_token_id)
+            if past_key_values_length:
+                # input_ids only hold the new tokens; the cached ones are attended to as well.
+                cached = attention_mask.new_ones(input_ids.shape[0], past_key_values_length)
+                attention_mask = torch.cat([cached, attention_mask], dim=-1)
             # Token dropout in the embeddings needs the padding mask to count sequence lengths.
             embedding_attention_mask = attention_mask
 
@@ -586,6 +590,8 @@ class CaLmEmbeddings(nn.Module):
         if self.layer_norm is not None:
             embeddings = self.layer_norm(embeddings)
         if attention_mask is not None and not isinstance(embeddings, NestedTensor):
+            # With a KV cache the mask also covers earlier tokens; only its tail matches these embeddings.
+            attention_mask = attention_mask[:, -embeddings.shape[1] :]
             embeddings = (embeddings * attention_mask.unsqueeze(-1)).to(embeddings.dtype)
         return embeddings
 
@@ -1053,9 +1059,7 @@ def create_position_ids_from_input_ids(
 ) -> torch.LongTensor:
     # The series of casts and type-conversions here are carefully balanced to both work with ONNX export and XLA.
     mask = input_ids.ne(padding_idx).int()
-    incremental_indices = (
-        (torch.cumsum(mask, dim=1, dtype=mask.dtype) + past_key_values_length) * mask + past_key_values_length
-    ) * mask
+    incremental_indices = (torch.cumsum(mask, dim=1, dtype=mask.dtype) + past_key_values_length) * mask
     return incremental_indices.long() + padding_idx
 
 
