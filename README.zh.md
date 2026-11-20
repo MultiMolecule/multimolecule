@@ -5,9 +5,9 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.15119050.svg)](https://doi.org/10.5281/zenodo.15119050)
 
-[![Codacy - 代码质量](https://app.codacy.com/project/badge/Grade/ad5fd8904c2e426bb0a865a9160d6c69)](https://app.codacy.com/gh/DLS5-Omics/multimolecule/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
-[![Codacy - 测试覆盖](https://app.codacy.com/project/badge/Coverage/ad5fd8904c2e426bb0a865a9160d6c69)](https://app.codacy.com/gh/DLS5-Omics/multimolecule/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_coverage)
-[![CodeCov - 测试覆盖](https://codecov.io/gh/DLS5-Omics/multimolecule/graph/badge.svg?token=G9WGWCOFQE)](https://codecov.io/gh/DLS5-Omics/multimolecule)
+[![Codacy - 代码质量](https://app.codacy.com/project/badge/Grade/ad5fd8904c2e426bb0a865a9160d6c69)](https://app.codacy.com/gh/MultiMolecule/multimolecule/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
+[![Codacy - 测试覆盖](https://app.codacy.com/project/badge/Coverage/ad5fd8904c2e426bb0a865a9160d6c69)](https://app.codacy.com/gh/MultiMolecule/multimolecule/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_coverage)
+[![CodeCov - 测试覆盖](https://codecov.io/gh/MultiMolecule/multimolecule/graph/badge.svg?token=G9WGWCOFQE)](https://codecov.io/gh/MultiMolecule/multimolecule)
 
 [![PyPI - 版本](https://img.shields.io/pypi/v/multimolecule)](https://pypi.org/project/multimolecule)
 [![PyPI - Python 版本](https://img.shields.io/pypi/pyversions/multimolecule)](https://pypi.org/project/multimolecule)
@@ -48,7 +48,7 @@ tokenizer = multimolecule.AutoTokenizer.from_pretrained("multimolecule/basset")
 如果需要未发布的最新修改，可以从源代码安装：
 
 ```shell
-pip install git+https://github.com/DLS5-Omics/MultiMolecule
+pip install git+https://github.com/MultiMolecule/multimolecule
 ```
 
 ## 浏览
@@ -67,7 +67,7 @@ pip install git+https://github.com/DLS5-Omics/MultiMolecule
 ## 社区
 
 - [Discourse](https://multimolecule.discourse.group)：发布公告、使用问题、模型请求、RFC 和社区讨论。
-- [GitHub Issues](https://github.com/DLS5-Omics/multimolecule/issues)：可复现的错误、API 问题和需要工程跟踪的功能请求。
+- [GitHub Issues](https://github.com/MultiMolecule/multimolecule/issues)：可复现的错误、API 问题和需要工程跟踪的功能请求。
 - [Hugging Face](https://huggingface.co/multimolecule)：已发布的 checkpoint、数据集和演示 Space。
 
 ## 引用
