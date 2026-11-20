@@ -3,7 +3,7 @@
 > [!TIP]
 > 机器学习加速分子生物学研究。
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.15119050.svg)](https://doi.org/10.5281/zenodo.15119050)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.12638419.svg)](https://doi.org/10.5281/zenodo.12638419)
 
 [![Codacy - 代码质量](https://app.codacy.com/project/badge/Grade/ad5fd8904c2e426bb0a865a9160d6c69)](https://app.codacy.com/gh/MultiMolecule/multimolecule/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
 [![Codacy - 测试覆盖](https://app.codacy.com/project/badge/Coverage/ad5fd8904c2e426bb0a865a9160d6c69)](https://app.codacy.com/gh/MultiMolecule/multimolecule/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_coverage)
@@ -74,7 +74,7 @@ pip install git+https://github.com/MultiMolecule/multimolecule
 
 > [!NOTE]
 > 本仓库提供的内容是 MultiMolecule 项目的一部分。
-> 如果 MultiMolecule 对你的研究有帮助，请按如下方式引用 MultiMolecule。
+> 如果你在研究中使用 MultiMolecule 软件或资源，请引用本项目：
 
 ```bibtex
 @software{chen_2024_12638419,
@@ -86,6 +86,23 @@ pip install git+https://github.com/MultiMolecule/multimolecule
   year      = 2024,
   month     = may,
   day       = 4
+}
+```
+
+### 介绍 MultiMolecule 的论文
+
+如果你引用的是介绍该项目的论文，请引用我们的技术报告：
+
+```bibtex
+@misc{chen2026multimolecule,
+  title         = {{MultiMolecule}: a modular ecosystem for biomolecular sequence-model workflows},
+  author        = {Chen, Zhiyuan},
+  year          = {2026},
+  eprint        = {2606.16540},
+  archivePrefix = {arXiv},
+  primaryClass  = {q-bio.QM},
+  doi           = {10.48550/arXiv.2606.16540},
+  url           = {https://arxiv.org/abs/2606.16540}
 }
 ```
 
