@@ -27,75 +27,49 @@ from ..configuration_utils import HeadConfig, MaskedLMHeadConfig, PreTrainedConf
 
 class RnaMsmConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a [`RnaMsmModel`][multimolecule.models.RnaMsmModel].
-    It is used to instantiate a RnaMsm model according to the specified arguments, defining the model architecture.
-    Instantiating a configuration with the defaults will yield a similar configuration to that of the RNA-MSM
-    [yikunpku/RNA-MSM](https://github.com/yikunpku/RNA-MSM) architecture.
+    Configuration class for [`RnaMsmModel`][multimolecule.models.RnaMsmModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Instantiating a configuration with defaults yields the Axial MSA Transformer
+    configuration of [yikunpku/RNA-MSM](https://github.com/yikunpku/RNA-MSM).
 
     Args:
         vocab_size:
-            Vocabulary size of the RnaMsm model. Defines the number of different tokens that can be represented by the
-            `input_ids` passed when calling [`RnaMsmModel`].
+            Vocabulary size of the RnaMsm model.
         hidden_size:
             Dimensionality of the encoder layers and the pooler layer.
         num_hidden_layers:
-            Number of hidden layers in the Transformer encoder.
+            Number of axial MSA Transformer layers in the encoder.
         num_attention_heads:
-            Number of attention heads for each attention layer in the Transformer encoder.
+            Number of attention heads for row and column self-attention.
         intermediate_size:
-            Dimensionality of the "intermediate" (often named feed-forward) layer in the Transformer encoder.
+            Dimensionality of the feed-forward layer in each encoder block.
         hidden_act:
-            The non-linear activation function (function or string) in the encoder and pooler. If string, `"gelu"`,
-            `"relu"`, `"silu"` and `"gelu_new"` are supported.
+            Non-linear activation function (function or string) in the encoder.
         hidden_dropout:
-            The dropout probability for all fully connected layers in the embeddings, encoder, and pooler.
+            Dropout probability for embeddings and feed-forward layers.
         attention_dropout:
-            The dropout ratio for the attention probabilities.
+            Dropout ratio for attention probabilities and residual blocks.
         max_position_embeddings:
-            The maximum sequence length that this model might ever be used with. Typically set this to something large
-            just in case (e.g., 512 or 1024 or 2048).
+            Maximum sequence length (and MSA depth when ``embed_positions_msa=True``).
         initializer_range:
-            The standard deviation of the truncated_normal_initializer for initializing all weight matrices.
+            Standard deviation for weight initialization.
         layer_norm_eps:
-            The epsilon used by the layer normalization layers.
-        position_embedding_type:
-            Type of position embedding. Choose one of `"absolute"`, `"relative_key"`, `"relative_key_query"`. For
-            positional embeddings use `"absolute"`. For more information on `"relative_key"`, please refer to
-            [Self-Attention with Relative Position Representations (Shaw et al.)](https://arxiv.org/abs/1803.02155).
-            For more information on `"relative_key_query"`, please refer to *Method 4* in [Improve Transformer Models
-            with Better Relative Position Embeddings (Huang et al.)](https://arxiv.org/abs/2009.13658).
-        is_decoder:
-            Whether the model is used as a decoder or not. If `False`, the model is used as an encoder.
-        use_cache:
-            Whether or not the model should return the last key/values attentions (not used by all models). Only
-            relevant if `config.is_decoder=True`.
+            Epsilon used by embedding and encoder output layer normalization.
         max_tokens_per_msa:
-            Maximum number of tokens per MSA batch before chunking.
-        layer_type:
-            Type of encoder layer to use. Typically `"standard"` or model-specific variants.
-        attention_type:
-            Type of attention implementation to use in the MSA encoder.
+            Maximum ``num_alignments * seq_length`` tokens before inference chunking.
         embed_positions_msa:
-            Whether to embed positions along the MSA dimension.
+            Whether to add learned scalar embeddings along the MSA alignment axis.
         attention_bias:
-            Whether to add attention bias terms in the MSA attention layers.
+            Whether projection layers in row and column self-attention use bias terms.
         head:
-            The configuration of the head.
+            Configuration of the task prediction head.
         lm_head:
-            The configuration of the masked language model head.
+            Configuration of the masked language model head.
 
     Examples:
         >>> from multimolecule import RnaMsmConfig, RnaMsmModel
-        >>> # Initializing a RNA-MSM multimolecule/rnamsm style configuration
         >>> configuration = RnaMsmConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/rnamsm style configuration
         >>> model = RnaMsmModel(configuration)
-        >>> # Accessing the model configuration
-        >>> configuration = model.config
     """
 
     model_type = "rnamsm"
@@ -113,38 +87,15 @@ class RnaMsmConfig(PreTrainedConfig):
         max_position_embeddings: int = 1024,
         initializer_range: float = 0.02,
         layer_norm_eps: float = 1e-5,
-        position_embedding_type: str = "absolute",
-        is_decoder: bool = False,
-        use_cache: bool = True,
         max_tokens_per_msa: int = 2**14,
-        layer_type: str = "axial",
-        attention_type: str = "standard",
         embed_positions_msa: bool = True,
         attention_bias: bool = True,
-        num_features: int | None = None,
-        pkm_attention_heads: int | None = None,
-        num_product_keys: int | None = None,
-        pkm_topk: int | None = None,
-        pkm_head_size: int | None = None,
         head: HeadConfig | None = None,
         lm_head: MaskedLMHeadConfig | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
         validate_attention_dimensions(hidden_size, num_attention_heads)
-        if layer_type not in {"axial", "standard", "pkm"}:
-            raise ValueError(f"layer_type must be one of 'axial', 'standard', 'pkm', got {layer_type!r}.")
-        if attention_type not in {"standard", "performer"}:
-            raise ValueError(f"attention_type must be one of 'standard', 'performer', got {attention_type!r}.")
-        if attention_type == "performer" and num_features is None:
-            raise ValueError("attention_type='performer' requires num_features to be set.")
-        if layer_type == "pkm" and any(
-            v is None for v in (pkm_attention_heads, num_product_keys, pkm_topk, pkm_head_size)
-        ):
-            raise ValueError(
-                "layer_type='pkm' requires pkm_attention_heads, num_product_keys, "
-                "pkm_topk, and pkm_head_size to all be set."
-            )
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
         self.num_hidden_layers = num_hidden_layers
@@ -156,19 +107,9 @@ class RnaMsmConfig(PreTrainedConfig):
         self.max_position_embeddings = max_position_embeddings
         self.initializer_range = initializer_range
         self.layer_norm_eps = layer_norm_eps
-        self.position_embedding_type = position_embedding_type
-        self.is_decoder = is_decoder
-        self.use_cache = use_cache
         self.max_tokens_per_msa = max_tokens_per_msa
-        self.layer_type = layer_type
-        self.attention_type = attention_type
         self.embed_positions_msa = embed_positions_msa
         self.attention_bias = attention_bias
-        self.num_features = num_features
-        self.pkm_attention_heads = pkm_attention_heads
-        self.num_product_keys = num_product_keys
-        self.pkm_topk = pkm_topk
-        self.pkm_head_size = pkm_head_size
         self.head = HeadConfig(**head) if head is not None else None
         lm_head_kwargs = dict(lm_head or {})
         lm_head_kwargs.setdefault("layer_norm_eps", layer_norm_eps)

@@ -24,12 +24,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from functools import partial
 from typing import Any
 from warnings import warn
 
 import torch
-from chanfig import ConfigRegistry
 from danling import NestedTensor
 from torch import Tensor, nn
 from torch.nn import functional as F
@@ -63,11 +61,11 @@ class RnaMsmPreTrainedModel(PreTrainedModel):
     config_class = RnaMsmConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
-    # Axial MSA attention uses non-standard (R, C, B, H, D) tensor shapes and cross-alignment
+    # Axial MSA attention uses 4D (B, R, C, D) states and cross-alignment row
     # aggregation that ALL_ATTENTION_FUNCTIONS (sdpa / flash_attn / flex_attn) cannot express,
     # so the _supports_* attention-backend flags are intentionally not declared.
     _can_record_outputs: dict[str, Any] | None = None
-    _no_split_modules = ["RnaMsmLayer", "RnaMsmAxialLayer", "RnaMsmPkmLayer", "RnaMsmEmbeddings"]
+    _no_split_modules = ["RnaMsmAxialLayer", "RnaMsmEmbeddings"]
 
     @torch.no_grad()
     def _init_weights(self, module: nn.Module):
@@ -156,7 +154,8 @@ class RnaMsmModel(RnaMsmPreTrainedModel):
                 attention_mask = torch.ones(input_shape, device=device, dtype=torch.bool)
                 warn(
                     "attention_mask is not specified, and cannot be inferred from input_ids."
-                    "Assuming all tokens are not masked."
+                    "Assuming all tokens are not masked.",
+                    stacklevel=2,
                 )
         else:
             attention_mask = attention_mask.to(device=device, dtype=torch.bool)
@@ -165,7 +164,7 @@ class RnaMsmModel(RnaMsmPreTrainedModel):
         # RNA-MSM expects inputs with MSA
         unsqueeze_input = inputs_embeds.ndim == 3 if inputs_embeds is not None else input_ids.ndim == 2  # type: ignore
         if unsqueeze_input:
-            warn("Single sequence input detected, RNA-MSM works best with MSA inputs.")
+            warn("Single sequence input detected, RNA-MSM works best with MSA inputs.", stacklevel=2)
             if input_ids is not None:
                 input_ids = input_ids.unsqueeze(1)
             if inputs_embeds is not None:
@@ -399,11 +398,6 @@ class RnaMsmForMaskedLM(RnaMsmPreTrainedModel):
 
     def __init__(self, config: RnaMsmConfig):
         super().__init__(config)
-        if config.is_decoder:
-            warn(
-                "If you want to use `RnaMsmForMaskedLM` make sure `config.is_decoder=False` for "
-                "bi-directional self-attention."
-            )
         self.model = RnaMsmModel(config, add_pooling_layer=False)
         self.lm_head = MaskedLMHead(config, weight=self.model.embeddings.word_embeddings.weight)
 
@@ -666,70 +660,44 @@ class RnaMsmLearnedPositionalEmbedding(nn.Embedding):
 
 
 class RnaMsmEncoder(nn.Module):
-    """RNA-MSM encoder.
-
-    The default ``layer_type="axial"`` builds ``RnaMsmAxialLayer`` and runs row + column MSA
-    attention over a 4D ``(R, C, B, D)`` tensor. ``layer_type="standard"`` and ``"pkm"``
-    build single-sequence transformer layers (``RnaMsmLayer`` / ``RnaMsmPkmLayer``) that
-    operate on a 3D fairseq-style ``(C, B, D)`` tensor; those paths require the
-    num-alignments dimension ``R`` to be 1, since they ignore the alignment axis entirely.
-    """
+    """Axial MSA Transformer encoder operating on batch-first ``(B, R, C, D)`` states."""
 
     def __init__(self, config: RnaMsmConfig):
         super().__init__()
         self.config = config
         self.gradient_checkpointing = False
-        self.layer = nn.ModuleList([layers.build(config) for _ in range(config.num_hidden_layers)])
+        self.layer = nn.ModuleList([RnaMsmAxialLayer(config) for _ in range(config.num_hidden_layers)])
         self.layer_norm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
 
     def forward(
         self,
         hidden_states: Tensor,
-        attention_mask: torch.FloatTensor,
+        attention_mask: Tensor,
         output_hidden_states: bool = False,
         output_attentions: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> RnaMsmModelOutput:
         key_padding_mask = ~attention_mask.bool()
-
-        # B x R x C x D -> R x C x B x D
-        hidden_states = hidden_states.permute(1, 2, 0, 3)
-
-        if self.config.layer_type == "axial":
-            return self._forward_axial(
-                hidden_states, key_padding_mask, output_hidden_states, output_attentions, **kwargs
-            )
-        return self._forward_single_sequence(
-            hidden_states, key_padding_mask, output_hidden_states, output_attentions, **kwargs
-        )
-
-    def _forward_axial(
-        self,
-        hidden_states: Tensor,
-        key_padding_mask: Tensor,
-        output_hidden_states: bool,
-        output_attentions: bool,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> RnaMsmModelOutput:
         all_hidden_states: list[Tensor] = []
         all_col_attentions: list[Tensor] = []
         all_row_attentions: list[Tensor] = []
 
         for layer_module in self.layer:
             if output_hidden_states:
-                # R x C x B x D -> B x R x C x D
-                all_hidden_states.append(hidden_states.permute(2, 0, 1, 3))
-            layer_outputs = layer_module(hidden_states, None, key_padding_mask, **kwargs)
-            hidden_states = layer_outputs[0]
-
+                all_hidden_states.append(hidden_states)
+            hidden_states, col_attn, row_attn = layer_module(
+                hidden_states,
+                key_padding_mask=key_padding_mask,
+                output_attentions=output_attentions,
+                **kwargs,
+            )
             if output_attentions:
-                # H x C x B x R x R -> B x H x C x R x R
-                all_col_attentions.append(layer_outputs[1].permute(2, 0, 1, 3, 4))
-                # H x B x C x C -> B x H x C x C
-                all_row_attentions.append(layer_outputs[2].permute(1, 0, 2, 3))
+                if col_attn is not None:
+                    all_col_attentions.append(col_attn)
+                if row_attn is not None:
+                    all_row_attentions.append(row_attn)
 
         hidden_states = self.layer_norm(hidden_states)
-        hidden_states = hidden_states.permute(2, 0, 1, 3)  # R x C x B x D -> B x R x C x D
         if output_hidden_states:
             all_hidden_states.append(hidden_states)
         return RnaMsmModelOutput(
@@ -739,469 +707,198 @@ class RnaMsmEncoder(nn.Module):
             row_attentions=tuple(all_row_attentions) if output_attentions else None,
         )
 
-    def _forward_single_sequence(
-        self,
-        hidden_states: Tensor,
-        key_padding_mask: Tensor,
-        output_hidden_states: bool,
-        output_attentions: bool,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> RnaMsmModelOutput:
-        # Standard / PKM layers ignore the alignment axis; they only support num_alignments == 1.
-        num_rows = hidden_states.size(0)
-        if num_rows != 1:
-            raise ValueError(
-                f"layer_type={self.config.layer_type!r} only supports single-sequence inputs "
-                f"(num_alignments == 1), but got num_alignments={num_rows}."
-            )
-        # R x C x B x D -> C x B x D (fairseq layout expected by RnaMsmLayer/RnaMsmPkmLayer).
-        hidden_states = hidden_states.squeeze(0)
-        single_seq_padding_mask = key_padding_mask.squeeze(1)  # B x R x C -> B x C
-
-        all_hidden_states: list[Tensor] = []
-        all_attentions: list[Tensor] = []
-
-        for layer_module in self.layer:
-            if output_hidden_states:
-                # C x B x D -> B x 1 x C x D
-                all_hidden_states.append(hidden_states.transpose(0, 1).unsqueeze(1))
-            layer_outputs = layer_module(hidden_states, None, single_seq_padding_mask, **kwargs)
-            hidden_states = layer_outputs[0]
-
-            if output_attentions:
-                all_attentions.append(layer_outputs[1])
-
-        hidden_states = self.layer_norm(hidden_states)
-        hidden_states = hidden_states.transpose(0, 1).unsqueeze(1)  # C x B x D -> B x 1 x C x D
-        if output_hidden_states:
-            all_hidden_states.append(hidden_states)
-        return RnaMsmModelOutput(
-            last_hidden_state=hidden_states,
-            hidden_states=tuple(all_hidden_states) if output_hidden_states else None,
-            col_attentions=None,
-            row_attentions=tuple(all_attentions) if output_attentions else None,
-        )
-
-
-attentions = ConfigRegistry(key="attention_type")
-
-
-@attentions.register("standard")
-class RnaMsmMultiheadAttention(nn.Module):
-    def __init__(self, config: RnaMsmConfig):
-        super().__init__()
-        self.hidden_size = config.hidden_size
-        self.num_attention_heads = config.num_attention_heads
-        self.attention_head_size = int(config.hidden_size / config.num_attention_heads)
-        self.all_head_size = self.num_attention_heads * self.attention_head_size
-        self.scaling = self.attention_head_size**-0.5
-        self.dropout_prob = config.attention_dropout
-        # `onnx_trace` was inherited from fairseq; only the (legacy) slow attention path checks
-        # it. Default to False so the fallback never tries to repeat the attention mask along
-        # the head dimension (which is already handled by the modern torch path).
-        self.onnx_trace = False
-
-        self.q_proj = nn.Linear(config.hidden_size, config.hidden_size, config.attention_bias)
-        self.k_proj = nn.Linear(config.hidden_size, config.hidden_size, config.attention_bias)
-        self.v_proj = nn.Linear(config.hidden_size, config.hidden_size, config.attention_bias)
-
-        self.out_proj = nn.Linear(config.hidden_size, config.hidden_size, config.attention_bias)
-
-        self.reset_parameters()
-        self.enable_torch_version = hasattr(F, "multi_head_attention_forward")
-        if self.enable_torch_version:
-            self._attention_fn = partial(
-                F.multi_head_attention_forward,  # type: ignore
-                embed_dim_to_check=self.hidden_size,
-                num_heads=self.num_attention_heads,
-                in_proj_weight=torch.empty([0]),
-                bias_k=None,
-                bias_v=None,
-                add_zero_attention=False,
-                dropout_p=self.dropout_prob,
-                use_separate_proj_weight=True,
-            )
-
-    def attention_fn(
-        self,
-        query,
-        key,
-        value,
-        key_padding_mask: Tensor | None = None,
-        attention_mask: Tensor | None = None,
-    ):
-        return self._attention_fn(
-            query,
-            key,
-            value,
-            in_proj_bias=torch.cat((self.q_proj.bias, self.k_proj.bias, self.v_proj.bias)),
-            attention_mask=attention_mask,
-            key_padding_mask=key_padding_mask,
-            training=self.training,
-            need_weights=True,
-            out_proj_weight=self.out_proj.weight,
-            out_proj_bias=self.out_proj.bias,
-            q_proj_weight=self.q_proj.weight,
-            k_proj_weight=self.k_proj.weight,
-            v_proj_weight=self.v_proj.weight,
-        )
-
-    def reset_parameters(self):
-        # Empirically observed the convergence to be much better with
-        # the scaled initialization
-        init.xavier_uniform_(self.k_proj.weight, gain=1 / math.sqrt(2))
-        init.xavier_uniform_(self.v_proj.weight, gain=1 / math.sqrt(2))
-        init.xavier_uniform_(self.q_proj.weight, gain=1 / math.sqrt(2))
-
-        init.xavier_uniform_(self.out_proj.weight)
-        if self.out_proj.bias is not None:
-            init.zeros_(self.out_proj.bias)
-
-    def forward(
-        self,
-        hidden_states: Tensor,
-        key_padding_mask: Tensor | None = None,
-        attention_mask: Tensor | None = None,
-    ) -> tuple[Tensor, ...]:
-        """Input shape: Time x Batch x Channel
-
-        Args:
-            key_padding_mask (ByteTensor, optional): mask to exclude
-                keys that are pads, of shape `(batch, src_len)`, where
-                padding elements are indicated by 1s.
-            attention_mask (ByteTensor, optional): typically used to
-                implement causal attention, where the mask prevents the
-                attention from looking forward in time (default: None).
-            before_softmax (bool, optional): return the raw attention
-                pretrained and values before the attention softmax.
-        """
-
-        tgt_len, bsz, hidden_size = hidden_states.size()
-        if hidden_size != self.hidden_size:
-            raise ValueError(f"hidden_size mismatch: input has {hidden_size}, expected {self.hidden_size}.")
-
-        # A workaround for quantization to work. Otherwise JIT compilation
-        # treats bias in linear module as method.
-        # and not output_attentions
-        if self.enable_torch_version and not torch.jit.is_scripting():
-            return self.attention_fn(
-                query=hidden_states,
-                key=hidden_states,
-                value=hidden_states,
-                key_padding_mask=key_padding_mask,
-                attention_mask=attention_mask,
-            )
-
-        q = self.q_proj(hidden_states)
-        k = self.k_proj(hidden_states)
-        v = self.v_proj(hidden_states)
-        q *= self.scaling
-
-        q = q.reshape(tgt_len, bsz * self.num_attention_heads, self.attention_head_size).transpose(0, 1)
-        k = k.reshape(-1, bsz * self.num_attention_heads, self.attention_head_size).transpose(0, 1)
-        v = v.reshape(-1, bsz * self.num_attention_heads, self.attention_head_size).transpose(0, 1)
-
-        src_len = k.size(1)
-
-        # This is part of a workaround to get around fork/join parallelism
-        # not supporting Optional types.
-        if key_padding_mask is not None and key_padding_mask.dim() == 0:
-            key_padding_mask = None
-
-        if key_padding_mask is not None and key_padding_mask.size(0) != bsz or key_padding_mask.size(1) != src_len:  # type: ignore[union-attr] # noqa: E501
-            raise ValueError(
-                f"key_padding_mask shape {tuple(key_padding_mask.size())} does not match "  # type: ignore[union-attr]
-                f"expected (batch={bsz}, src_len={src_len})."
-            )
-
-        attention_scores = torch.bmm(q, k.transpose(1, 2))
-
-        if attention_mask is not None:
-            attention_mask = attention_mask.unsqueeze(0)
-            if self.onnx_trace:
-                attention_mask = attention_mask.repeat(attention_scores.size(0), 1, 1)
-            attention_scores += attention_mask
-
-        if key_padding_mask is not None:
-            # don't attend to padding symbols
-            attention_scores = attention_scores.view(bsz, self.num_attention_heads, tgt_len, src_len)
-            attention_scores = attention_scores.masked_fill(
-                key_padding_mask.unsqueeze(1).unsqueeze(2).to(torch.bool), float("-inf")
-            )
-            attention_scores = attention_scores.view(bsz * self.num_attention_heads, tgt_len, src_len)
-
-        attention_probs = attention_scores.softmax(-1)
-        attention_probs = F.dropout(
-            attention_probs,
-            p=self.dropout_prob,
-            training=self.training,
-        )
-
-        context_layer = torch.bmm(attention_probs, v)
-        context_layer = context_layer.transpose(0, 1).reshape(tgt_len, bsz, hidden_size)
-        context_layer = self.out_proj(context_layer)
-
-        return context_layer, attention_probs
-
-
-@attentions.register("performer")
-class RnaMsmPerformerAttention(RnaMsmMultiheadAttention):
-    def __init__(self, config: RnaMsmConfig):
-        try:
-            from performer_pytorch import FastAttention
-        except ImportError as error:
-            raise ImportError(
-                'RnaMsmPerformerAttention requires the optional "performer_pytorch" package. '
-                'Install it or set attention_type="standard".'
-            ) from error
-
-        super().__init__(config)
-        self._attention_fn = FastAttention(dim_heads=self.attention_head_size, nb_features=config.num_features)
-
-    def attention_fn(self, query, key, value):
-        return self._attention_fn(query, key, value)
-
-    def forward(
-        self,
-        hidden_states: Tensor,
-        key_padding_mask: Tensor | None = None,
-        attention_mask: Tensor | None = None,
-    ) -> tuple[Tensor, ...]:
-        from einops import rearrange
-
-        q = self.q_proj(hidden_states)  # [T x B x D]
-        k = self.k_proj(hidden_states)  # [...]
-        v = self.v_proj(hidden_states)  # [...]
-
-        q, k, v = (rearrange(t, "t b (h d) -> b h t d", h=self.num_attention_heads) for t in (q, k, v))
-
-        if key_padding_mask is not None:
-            mask = key_padding_mask[:, None, :, None]
-            v.masked_fill_(mask, 0)
-        if attention_mask is not None:
-            raise NotImplementedError
-
-        attention_probs = self.attention_fn(q, k, v)
-        context_layer = rearrange(attention_probs, "b h t d -> t b (h d)")
-        context_layer = self.out_proj(context_layer)
-
-        return context_layer, attention_probs
-
 
 class RnaMsmRowSelfAttention(nn.Module):
+    """Tied row self-attention over ``(B, R, C, D)`` MSA representations."""
+
     def __init__(self, config: RnaMsmConfig):
         super().__init__()
         self.num_attention_heads = config.num_attention_heads
-        self.attention_head_size = int(config.hidden_size / config.num_attention_heads)
+        self.attention_head_size = config.hidden_size // config.num_attention_heads
         self.all_head_size = self.num_attention_heads * self.attention_head_size
         self.scaling = self.attention_head_size**-0.5
         self.max_tokens_per_msa = config.max_tokens_per_msa
-        self.attention_shape = "hnij"
 
-        self.q_proj = nn.Linear(config.hidden_size, config.hidden_size)
-        self.k_proj = nn.Linear(config.hidden_size, config.hidden_size)
-        self.v_proj = nn.Linear(config.hidden_size, config.hidden_size)
-
-        self.out_proj = nn.Linear(config.hidden_size, config.hidden_size)
+        self.q_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=config.attention_bias)
+        self.k_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=config.attention_bias)
+        self.v_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=config.attention_bias)
+        self.out_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=config.attention_bias)
         self.dropout = nn.Dropout(config.attention_dropout)
 
-    def align_scaling(self, q):
-        num_rows = q.size(0)
+    def align_scaling(self, num_rows: int) -> float:
         return self.scaling / math.sqrt(num_rows)
 
     def compute_attention_weights(
         self,
-        hidden_states,
+        hidden_states: Tensor,
         scaling: float,
-        attention_mask=None,
-        key_padding_mask=None,
-    ):
-        num_rows, num_cols, batch_size, _ = hidden_states.size()
-        q = self.q_proj(hidden_states).view(
-            num_rows, num_cols, batch_size, self.num_attention_heads, self.attention_head_size
-        )
-        k = self.k_proj(hidden_states).view(
-            num_rows, num_cols, batch_size, self.num_attention_heads, self.attention_head_size
-        )
-        q *= scaling
+        key_padding_mask: Tensor | None = None,
+    ) -> Tensor:
+        batch_size, num_rows, num_cols, _ = hidden_states.size()
+        heads, head_dim = self.num_attention_heads, self.attention_head_size
+        q = self.q_proj(hidden_states).view(batch_size, num_rows, num_cols, heads, head_dim) * scaling
+        k = self.k_proj(hidden_states).view(batch_size, num_rows, num_cols, heads, head_dim)
         if key_padding_mask is not None:
-            # Zero out any padded aligned positions - this is important since
-            # we take a sum across the alignment axis.
-            q *= 1 - key_padding_mask.permute(1, 2, 0).unsqueeze(3).unsqueeze(4).to(q)
-            # q *= 1 - key_padding_mask.permute(3, 4, 0, 1, 2).to(q)
-
-        attention_scores = torch.einsum(f"rinhd,rjnhd->{self.attention_shape}", q, k)
-
-        if attention_mask is not None:
-            raise NotImplementedError
-            # Mask Size: [B x R x C], Weights Size: [H x B x C x C]
-
-        if key_padding_mask is not None:
-            attention_scores = attention_scores.masked_fill(key_padding_mask[:, 0].unsqueeze(0).unsqueeze(2), -10000)
-
-        return attention_scores
+            # Zero out padded aligned positions before summing across the alignment axis.
+            q = q.masked_fill(key_padding_mask[..., None, None], 0.0)
+        q_flat = q.permute(0, 3, 2, 1, 4).reshape(batch_size, heads, num_cols, num_rows * head_dim)
+        k_flat = k.permute(0, 3, 2, 1, 4).reshape(batch_size, heads, num_cols, num_rows * head_dim)
+        return torch.matmul(q_flat, k_flat.transpose(-1, -2))
 
     def compute_attention_update(
         self,
-        hidden_states,
-        attention_probs,
-    ):
-        num_rows, num_cols, batch_size, hidden_size = hidden_states.size()
-        v = self.v_proj(hidden_states).view(
-            num_rows, num_cols, batch_size, self.num_attention_heads, self.attention_head_size
-        )
-        context_layer = torch.einsum(f"{self.attention_shape},rjnhd->rinhd", attention_probs, v)
-        context_layer = context_layer.reshape(num_rows, num_cols, batch_size, hidden_size)
-        output = self.out_proj(context_layer)
-        return output
+        hidden_states: Tensor,
+        attention_probs: Tensor,
+    ) -> Tensor:
+        batch_size, num_rows, num_cols, hidden_size = hidden_states.size()
+        heads, head_dim = self.num_attention_heads, self.attention_head_size
+        v = self.v_proj(hidden_states).view(batch_size, num_rows, num_cols, heads, head_dim)
+        v_flat = v.permute(0, 3, 2, 1, 4).reshape(batch_size, heads, num_cols, num_rows * head_dim)
+        context = torch.matmul(attention_probs, v_flat)
+        context = context.view(batch_size, heads, num_cols, num_rows, head_dim).permute(0, 3, 2, 1, 4)
+        return self.out_proj(context.reshape(batch_size, num_rows, num_cols, hidden_size))
 
     def forward(
         self,
-        hidden_states,
-        attention_mask=None,
-        key_padding_mask=None,
-    ) -> tuple[Tensor, ...]:
-        num_rows, num_cols, _, _ = hidden_states.size()
+        hidden_states: Tensor,
+        key_padding_mask: Tensor | None = None,
+        output_attentions: bool = False,
+    ) -> tuple[Tensor, Tensor | None]:
+        _, num_rows, num_cols, _ = hidden_states.size()
+        scaling = self.align_scaling(num_rows)
         if (num_rows * num_cols > self.max_tokens_per_msa) and not torch.is_grad_enabled():
-            return self._batched_forward(hidden_states, attention_mask, key_padding_mask)
-        scaling = self.align_scaling(hidden_states)
-        attention_scores = self.compute_attention_weights(hidden_states, scaling, attention_mask, key_padding_mask)
-        attention_probs = attention_scores.softmax(-1)
-        attention_probs = self.dropout(attention_probs)
-        context_layer = self.compute_attention_update(hidden_states, attention_probs)
-        return context_layer, attention_probs
+            max_rows = max(1, self.max_tokens_per_msa // num_cols)
+            attention_scores: Tensor | None = None
+            for start in range(0, num_rows, max_rows):
+                chunk_scores = self.compute_attention_weights(
+                    hidden_states[:, start : start + max_rows],
+                    scaling,
+                    key_padding_mask=(
+                        key_padding_mask[:, start : start + max_rows] if key_padding_mask is not None else None
+                    ),
+                )
+                attention_scores = chunk_scores if attention_scores is None else attention_scores + chunk_scores
+            assert attention_scores is not None
+        else:
+            attention_scores = self.compute_attention_weights(hidden_states, scaling, key_padding_mask)
 
-    def _batched_forward(
-        self,
-        hidden_states,
-        attention_mask=None,
-        key_padding_mask=None,
-    ):
-        num_rows, num_cols, _, _ = hidden_states.size()
-        max_rows = max(1, self.max_tokens_per_msa // num_cols)
-        scaling = self.align_scaling(hidden_states)
-        attention_scores = 0
-        for start in range(0, num_rows, max_rows):
-            attention_scores += self.compute_attention_weights(
-                hidden_states[start : start + max_rows],
-                scaling,
-                attention_mask=attention_mask,
-                key_padding_mask=(
-                    key_padding_mask[:, start : start + max_rows] if key_padding_mask is not None else None
-                ),
+        if key_padding_mask is not None:
+            attention_scores = attention_scores.masked_fill(
+                key_padding_mask[:, 0, None, None, :],
+                torch.finfo(attention_scores.dtype).min * 0.5,
             )
-        attention_probs = attention_scores.softmax(-1)  # type: ignore[attr-defined]
-        attention_probs = self.dropout(attention_probs)
-        context_layer = torch.cat(
-            [
-                self.compute_attention_update(hidden_states[start : start + max_rows], attention_probs)
-                for start in range(0, num_rows, max_rows)
-            ],
-            0,
-        )
-        return context_layer, attention_probs
+
+        attention_probs = self.dropout(attention_scores.softmax(dim=-1))
+        if (num_rows * num_cols > self.max_tokens_per_msa) and not torch.is_grad_enabled():
+            max_rows = max(1, self.max_tokens_per_msa // num_cols)
+            context_layer = torch.cat(
+                [
+                    self.compute_attention_update(hidden_states[:, start : start + max_rows], attention_probs)
+                    for start in range(0, num_rows, max_rows)
+                ],
+                dim=1,
+            )
+        else:
+            context_layer = self.compute_attention_update(hidden_states, attention_probs)
+        return context_layer, attention_probs if output_attentions else None
 
 
 class RnaMsmColumnSelfAttention(nn.Module):
+    """Column self-attention along the MSA alignment axis over ``(B, R, C, D)`` states."""
+
     def __init__(self, config: RnaMsmConfig):
         super().__init__()
         self.num_attention_heads = config.num_attention_heads
-        self.attention_head_size = int(config.hidden_size / config.num_attention_heads)
+        self.attention_head_size = config.hidden_size // config.num_attention_heads
         self.all_head_size = self.num_attention_heads * self.attention_head_size
         self.scaling = self.attention_head_size**-0.5
         self.max_tokens_per_msa = config.max_tokens_per_msa
 
-        self.q_proj = nn.Linear(config.hidden_size, config.hidden_size)
-        self.k_proj = nn.Linear(config.hidden_size, config.hidden_size)
-        self.v_proj = nn.Linear(config.hidden_size, config.hidden_size)
-
-        self.out_proj = nn.Linear(config.hidden_size, config.hidden_size)
+        self.q_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=config.attention_bias)
+        self.k_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=config.attention_bias)
+        self.v_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=config.attention_bias)
+        self.out_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=config.attention_bias)
         self.dropout = nn.Dropout(config.attention_dropout)
 
     def compute_attention_update(
         self,
-        hidden_states,
-        attention_mask=None,
-        key_padding_mask=None,
-    ):
-        num_rows, num_cols, batch_size, hidden_size = hidden_states.size()
+        hidden_states: Tensor,
+        key_padding_mask: Tensor | None = None,
+        output_attentions: bool = False,
+    ) -> tuple[Tensor, Tensor | None]:
+        batch_size, num_rows, num_cols, hidden_size = hidden_states.size()
+        heads, head_dim = self.num_attention_heads, self.attention_head_size
         if num_rows == 1:
-            # if there is only 1 position, this is equivalent and doesn't break with
-            # padding
-            attention_probs = torch.ones(
-                self.num_attention_heads,
-                num_cols,
-                batch_size,
-                num_rows,
-                num_rows,
-                device=hidden_states.device,
-                dtype=hidden_states.dtype,
-            )
             context_layer = self.out_proj(self.v_proj(hidden_states))
-        else:
-            q = self.q_proj(hidden_states).view(
-                num_rows, num_cols, batch_size, self.num_attention_heads, self.attention_head_size
-            )
-            k = self.k_proj(hidden_states).view(
-                num_rows, num_cols, batch_size, self.num_attention_heads, self.attention_head_size
-            )
-            v = self.v_proj(hidden_states).view(
-                num_rows, num_cols, batch_size, self.num_attention_heads, self.attention_head_size
-            )
-            q *= self.scaling
+            attention_probs = hidden_states.new_ones((batch_size, heads, num_cols, 1, 1)) if output_attentions else None
+            return context_layer, attention_probs
 
-            attention_scores = torch.einsum("icnhd,jcnhd->hcnij", q, k)
+        q = self.q_proj(hidden_states).view(batch_size, num_rows, num_cols, heads, head_dim).permute(0, 2, 3, 1, 4)
+        k = self.k_proj(hidden_states).view(batch_size, num_rows, num_cols, heads, head_dim).permute(0, 2, 3, 1, 4)
+        v = self.v_proj(hidden_states).view(batch_size, num_rows, num_cols, heads, head_dim).permute(0, 2, 3, 1, 4)
 
-            if attention_mask is not None:
-                raise NotImplementedError
+        if not output_attentions:
+            q_sdpa = q.reshape(batch_size * num_cols, heads, num_rows, head_dim)
+            k_sdpa = k.reshape(batch_size * num_cols, heads, num_rows, head_dim)
+            v_sdpa = v.reshape(batch_size * num_cols, heads, num_rows, head_dim)
+            attn_bias = None
             if key_padding_mask is not None:
-                attention_scores = attention_scores.masked_fill(
-                    key_padding_mask.permute(2, 0, 1).unsqueeze(0).unsqueeze(3),
-                    -10000,
-                )
+                mask = key_padding_mask.permute(0, 2, 1).reshape(batch_size * num_cols, 1, 1, num_rows)
+                attn_bias = q_sdpa.new_zeros((batch_size * num_cols, 1, 1, num_rows))
+                attn_bias.masked_fill_(mask, torch.finfo(q_sdpa.dtype).min * 0.5)
+            context = F.scaled_dot_product_attention(
+                q_sdpa,
+                k_sdpa,
+                v_sdpa,
+                attn_mask=attn_bias,
+                dropout_p=self.dropout.p if self.training else 0.0,
+            )
+            context = context.view(batch_size, num_cols, heads, num_rows, head_dim).permute(0, 3, 1, 2, 4)
+            return self.out_proj(context.reshape(batch_size, num_rows, num_cols, hidden_size)), None
 
-            attention_probs = attention_scores.softmax(-1)
-            attention_probs = self.dropout(attention_probs)
-            context_layer = torch.einsum("hcnij,jcnhd->icnhd", attention_probs, v)
-            context_layer = context_layer.reshape(num_rows, num_cols, batch_size, hidden_size)
-            context_layer = self.out_proj(context_layer)
-        return context_layer, attention_probs
+        attention_scores = torch.matmul(q * self.scaling, k.transpose(-1, -2))
+        if key_padding_mask is not None:
+            attention_scores = attention_scores.masked_fill(
+                key_padding_mask.permute(0, 2, 1)[:, :, None, None, :],
+                torch.finfo(attention_scores.dtype).min * 0.5,
+            )
+        attention_probs = self.dropout(attention_scores.softmax(dim=-1))
+        context = torch.matmul(attention_probs, v).permute(0, 3, 1, 2, 4)
+        context_layer = self.out_proj(context.reshape(batch_size, num_rows, num_cols, hidden_size))
+        return context_layer, attention_probs.transpose(1, 2)
 
     def forward(
         self,
-        hidden_states,
-        attention_mask=None,
-        key_padding_mask=None,
-    ) -> tuple[Tensor, ...]:
-        num_rows, num_cols, _, _ = hidden_states.size()
-        # if False and num_rows * num_cols > 2 ** 14 and not torch.is_grad_enabled():
-        if (num_rows * num_cols) > self.max_tokens_per_msa and not torch.is_grad_enabled():
-            return self._batched_forward(hidden_states, attention_mask, key_padding_mask)
-        else:
-            return self.compute_attention_update(hidden_states, attention_mask, key_padding_mask)
+        hidden_states: Tensor,
+        key_padding_mask: Tensor | None = None,
+        output_attentions: bool = False,
+    ) -> tuple[Tensor, Tensor | None]:
+        _, num_rows, num_cols, _ = hidden_states.size()
+        if output_attentions and (num_rows * num_cols) > self.max_tokens_per_msa and not torch.is_grad_enabled():
+            return self._batched_forward(hidden_states, key_padding_mask)
+        return self.compute_attention_update(hidden_states, key_padding_mask, output_attentions)
 
     def _batched_forward(
         self,
-        hidden_states,
-        attention_mask=None,
-        key_padding_mask=None,
-    ):
-        num_rows, num_cols, _, _ = hidden_states.size()
+        hidden_states: Tensor,
+        key_padding_mask: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        _, num_rows, num_cols, _ = hidden_states.size()
         max_cols = max(1, self.max_tokens_per_msa // num_rows)
-        contexts, attentions = [], []
+        contexts: list[Tensor] = []
+        attentions: list[Tensor] = []
         for start in range(0, num_cols, max_cols):
-            output, attention = self(
-                hidden_states[:, start : start + max_cols],
-                attention_mask=attention_mask,
+            output, attention = self.compute_attention_update(
+                hidden_states[:, :, start : start + max_cols],
                 key_padding_mask=(
                     key_padding_mask[:, :, start : start + max_cols] if key_padding_mask is not None else None
                 ),
+                output_attentions=True,
             )
+            assert attention is not None
             contexts.append(output)
             attentions.append(attention)
-        context_layer = torch.cat(contexts, 1)
-        attention_probs = torch.cat(attentions, 1)
-        return context_layer, attention_probs
+        return torch.cat(contexts, dim=2), torch.cat(attentions, dim=2)
 
 
 class RnaMsmNormalizedResidualBlock(nn.Module):
@@ -1215,23 +912,14 @@ class RnaMsmNormalizedResidualBlock(nn.Module):
         self.dropout = nn.Dropout(config.attention_dropout)
         self.layer_norm = nn.LayerNorm(config.hidden_size)
 
-    def forward(self, hidden_states, *args, **kwargs) -> Tensor:
+    def forward(self, hidden_states: Tensor, *args, **kwargs):
         residual = hidden_states
         hidden_states = self.layer_norm(hidden_states)
         outputs = self.layer(hidden_states, *args, **kwargs)
         if isinstance(outputs, tuple):
-            hidden_states, *out = outputs
-        else:
-            hidden_states = outputs
-            out = None
-
-        hidden_states = self.dropout(hidden_states)
-        hidden_states = residual + hidden_states
-
-        if out is not None:
-            return (hidden_states,) + tuple(out)
-        else:
-            return hidden_states
+            hidden_states, *rest = outputs
+            return (residual + self.dropout(hidden_states), *rest)
+        return residual + self.dropout(outputs)
 
 
 class RnaMsmFeedForward(nn.Module):
@@ -1242,24 +930,20 @@ class RnaMsmFeedForward(nn.Module):
         self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
         self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size)
 
-    def forward(self, hidden_states) -> Tensor:
+    def forward(self, hidden_states: Tensor) -> Tensor:
         hidden_states = self.activation(self.fc1(hidden_states))
         hidden_states = self.dropout(hidden_states)
         hidden_states = self.fc2(hidden_states)
         return hidden_states
 
 
-layers = ConfigRegistry("layer_type")
-
-
-@layers.register("axial", default=True)
 class RnaMsmAxialLayer(GradientCheckpointingLayer):
     """Implements an Axial MSA Transformer block."""
 
     def __init__(self, config: RnaMsmConfig) -> None:
         super().__init__()
         self.num_attention_heads = config.num_attention_heads
-        self.attention_head_size = int(config.hidden_size / config.num_attention_heads)
+        self.attention_head_size = config.hidden_size // config.num_attention_heads
         self.all_head_size = self.num_attention_heads * self.attention_head_size
         row_self_attention = RnaMsmRowSelfAttention(config)
         column_self_attention = RnaMsmColumnSelfAttention(config)
@@ -1272,119 +956,22 @@ class RnaMsmAxialLayer(GradientCheckpointingLayer):
     def forward(
         self,
         hidden_states: Tensor,
-        attention_mask: Tensor | None = None,
         key_padding_mask: Tensor | None = None,
+        output_attentions: bool = False,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[Tensor, ...]:
-        """
-        LayerNorm is applied either before or after the self-attention/ffn
-        modules similar to the original Transformer implementation.
-        """
-        row_attention_outputs = self.row_self_attention(
-            hidden_states,
-            attention_mask=attention_mask,
-            key_padding_mask=key_padding_mask,
-        )
-        row_attention_output, row_outputs = row_attention_outputs[0], row_attention_outputs[1:]
-        col_attention_outputs = self.column_self_attention(
-            row_attention_output,
-            attention_mask=attention_mask,
-            key_padding_mask=key_padding_mask,
-        )
-        col_attention_output, col_outputs = col_attention_outputs[0], col_attention_outputs[1:]
-        context_layer = self.feed_forward_layer(col_attention_output)
-
-        outputs = (context_layer,) + col_outputs + row_outputs
-        return outputs
-
-
-@layers.register("standard")
-class RnaMsmLayer(GradientCheckpointingLayer):
-    """Transformer layer block."""
-
-    def __init__(self, config: RnaMsmConfig):
-        super().__init__()
-        self.dropout = nn.Dropout(config.hidden_dropout)
-        self.self = attentions.build(config)
-        self.layer_norm = nn.LayerNorm(config.hidden_size)
-        self.ffn = RnaMsmFeedForward(config)
-        self.final_layer_norm = nn.LayerNorm(config.hidden_size)
-
-    def forward(
-        self,
-        hidden_states,
-        attention_mask=None,
-        key_padding_mask=None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[Tensor, ...]:
-        residual = hidden_states
-        hidden_states = self.layer_norm(hidden_states)
-        hidden_states, attention_probs = self.self(
+    ) -> tuple[Tensor, Tensor | None, Tensor | None]:
+        hidden_states, row_attn = self.row_self_attention(
             hidden_states,
             key_padding_mask=key_padding_mask,
-            attention_mask=attention_mask,
+            output_attentions=output_attentions,
         )
-        hidden_states = self.dropout(hidden_states)
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.final_layer_norm(hidden_states)
-        hidden_states = self.ffn(hidden_states)
-        hidden_states = self.dropout(hidden_states)
-        hidden_states = residual + hidden_states
-
-        return hidden_states, attention_probs
-
-
-@layers.register("pkm")
-class RnaMsmPkmLayer(GradientCheckpointingLayer):
-    """Transformer layer block."""
-
-    def __init__(self, config: RnaMsmConfig):
-        try:
-            from product_key_memory import PKM
-        except ImportError as error:
-            raise ImportError(
-                'RnaMsmPkmLayer requires the optional "product_key_memory" package. '
-                'Install it or set layer_type="axial" or layer_type="standard".'
-            ) from error
-
-        super().__init__()
-        self.self = attentions.build(config)
-        self.layer_norm = nn.LayerNorm(config.hidden_size)
-
-        self.pkm = PKM(
-            config.hidden_size,
-            config.pkm_attention_heads,
-            config.num_product_keys,
-            config.pkm_topk,
-            config.pkm_head_size,
-        )
-
-        self.final_layer_norm = nn.LayerNorm(config.hidden_size)
-
-    def forward(
-        self,
-        hidden_states,
-        attention_mask=None,
-        key_padding_mask=None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[Tensor, ...]:
-        residual = hidden_states
-        hidden_states = self.layer_norm(hidden_states)
-        hidden_states, attention_probs = self.self(
+        hidden_states, col_attn = self.column_self_attention(
             hidden_states,
             key_padding_mask=key_padding_mask,
-            attention_mask=attention_mask,
+            output_attentions=output_attentions,
         )
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.final_layer_norm(hidden_states)
-        hidden_states = self.pkm(hidden_states)
-        hidden_states = residual + hidden_states
-
-        return hidden_states, attention_probs
+        hidden_states = self.feed_forward_layer(hidden_states)
+        return hidden_states, col_attn, row_attn
 
 
 class RnaMsmPooler(nn.Module):
