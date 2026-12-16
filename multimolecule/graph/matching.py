@@ -21,27 +21,42 @@
 #
 from __future__ import annotations
 
-import sys
+import math
+from collections import deque
 from numbers import Integral
 
 import torch
 from torch import Tensor
 
+_INTEGER_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
 
-def maximum_weight_matching(edge_index: Tensor, edge_weight: Tensor, num_nodes: int | None = None) -> Tensor:
-    """Compute an exact maximum-weight matching with tensor Edmonds blossom state.
 
-    ``edge_index`` has shape ``(E, 2)`` and integer endpoints; ``edge_weight``
-    has shape ``(E,)``. Non-positive/non-finite weights and self-loops are
-    ignored, and repeated undirected edges keep their maximum weight. The
-    returned canonical edges retain the endpoint tensor's dtype and device.
+@torch._dynamo.disable
+def maximum_weight_matching(
+    edge_index: Tensor,
+    edge_weight: Tensor,
+    num_nodes: int | None = None,
+    *,
+    max_cardinality: bool = False,
+) -> Tensor:
+    """Select disjoint edges of maximum total weight in an undirected graph.
 
-    Graph data, blossom membership, labels, duals, and matching stay on the
-    input device. Edge scans and primal-dual updates are tensor operations;
-    blossom-tree traversal uses scalar synchronization for control flow.
-    Independent connected components are solved separately. Sparse adjacency,
-    edge state, and blossom trees use O(V + E) auxiliary space.
-    The objective maximizes weight, without a maximum-cardinality tie-break.
+    Args:
+        edge_index: Nonnegative integer endpoint IDs of shape ``(E, 2)``.
+        edge_weight: Real numeric weight tensor of shape ``(E,)`` on the same
+            device as ``edge_index``. Self-loops and non-finite weights are
+            ignored. With ``max_cardinality=False``, non-positive weights are
+            also ignored. Repeated undirected edges keep their maximum weight.
+        num_nodes: Exclusive upper bound on endpoint IDs of non-loop edges.
+        max_cardinality: Maximize matching cardinality first, then total weight
+            among maximum-cardinality matchings.
+
+    Returns:
+        Canonical matched edges of shape ``(M, 2)`` with ``u < v`` sorted
+        lexicographically, preserving ``edge_index.dtype`` and ``device``.
+
+    Matching runs on CPU. Integer weights are exact. Floating-point weights
+    use double precision and are subject to rounding.
     """
     if not isinstance(edge_index, Tensor) or not isinstance(edge_weight, Tensor):
         raise TypeError("edge_index and edge_weight must be torch tensors.")
@@ -49,13 +64,14 @@ def maximum_weight_matching(edge_index: Tensor, edge_weight: Tensor, num_nodes: 
         raise ValueError(f"edge_index must have shape (E, 2), but got {edge_index.shape}.")
     if edge_weight.ndim != 1 or edge_weight.shape[0] != edge_index.shape[0]:
         raise ValueError("edge_weight must be a 1D tensor aligned with edge_index.")
-    integer_dtypes = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
-    if edge_index.dtype not in integer_dtypes:
+    if edge_index.dtype not in _INTEGER_DTYPES:
         raise TypeError("edge_index must contain integer endpoints.")
-    if edge_weight.dtype not in integer_dtypes and not edge_weight.is_floating_point():
+    if edge_weight.dtype not in _INTEGER_DTYPES and not edge_weight.is_floating_point():
         raise TypeError("edge_weight must contain real numeric values.")
     if edge_weight.device != edge_index.device:
         raise ValueError("edge_index and edge_weight must be on the same device.")
+    if not isinstance(max_cardinality, bool):
+        raise TypeError("max_cardinality must be a bool.")
     if num_nodes is not None:
         if isinstance(num_nodes, bool) or not isinstance(num_nodes, Integral):
             raise TypeError("num_nodes must be an integer.")
@@ -63,6 +79,7 @@ def maximum_weight_matching(edge_index: Tensor, edge_weight: Tensor, num_nodes: 
             raise ValueError(f"num_nodes must be non-negative, but got {num_nodes}.")
     if (edge_index < 0).any():
         raise ValueError("edge_index must contain non-negative endpoints.")
+
     non_loop = edge_index[:, 0] != edge_index[:, 1]
     if (
         num_nodes is not None
@@ -70,316 +87,357 @@ def maximum_weight_matching(edge_index: Tensor, edge_weight: Tensor, num_nodes: 
         and (edge_index[non_loop] >= num_nodes).any()
     ):
         raise ValueError(f"edge is out of bounds for num_nodes={num_nodes}.")
-    keep = non_loop & torch.isfinite(edge_weight) & (edge_weight > 0)
-    edges = edge_index[keep].sort(dim=1).values
-    weights = edge_weight[keep].detach()
+
+    keep = non_loop & torch.isfinite(edge_weight)
+    if not max_cardinality:
+        keep = keep & (edge_weight > 0)
+    edges = edge_index[keep]
     if edges.shape[0] == 0:
         return edge_index.new_empty((0, 2))
-    edges, inverse = torch.unique(edges, dim=0, sorted=True, return_inverse=True)
-    integer_weights = not edge_weight.is_floating_point()
-    weights = weights.to(torch.int64 if integer_weights else torch.float64)
-    reduced = weights.new_zeros(edges.shape[0])
-    reduced.scatter_reduce_(0, inverse, weights, reduce="amax", include_self=True)
-    nodes, compact = torch.unique(edges.reshape(-1), sorted=True, return_inverse=True)
-    compact = compact.reshape(-1, 2)
-    if (torch.bincount(compact.reshape(-1), minlength=nodes.numel()) <= 1).all():
-        return edges
-    # Import lazily: graph.__init__ exports matching before topology.
-    from .topology import _connected_components
+    weights = edge_weight[keep].detach()
 
-    components = _connected_components(compact, ())
-    node_order, shapes = components.concatenate()
-    node_order = node_order.reshape(-1)
-    sizes = compact.new_tensor([shape[0] for shape in shapes])
-    component_ids = torch.arange(len(shapes), device=nodes.device)
-    component_by_node = compact.new_empty(nodes.numel())
-    component_by_node[node_order] = torch.repeat_interleave(component_ids, sizes, output_size=nodes.numel())
-    edge_component = component_by_node[compact[:, 0]]
-    large_components = [index for index, shape in enumerate(shapes) if shape[0] > 3]
-    selected = []
-    # A connected component with at most three vertices admits only one
-    # matching edge. Solve all such components together, including ties.
-    if len(large_components) < len(shapes):
-        small = sizes <= 3
-        maximum = reduced.new_zeros(len(shapes))
-        maximum.scatter_reduce_(0, edge_component, reduced, reduce="amax", include_self=True)
-        if integer_weights:
-            if (maximum[sizes == 3] > torch.iinfo(torch.int64).max // 4).any():
-                raise ValueError("integer edge weights exceed the exact int64 primal-dual arithmetic range.")
+    unique_edges: dict[tuple[int, int], float] = {}
+    for (a, b), weight in zip(edges.cpu().tolist(), weights.cpu().tolist()):
+        pair = (a, b) if a < b else (b, a)
+        previous = unique_edges.get(pair)
+        if previous is None or weight > previous:
+            unique_edges[pair] = weight
+
+    adjacency: dict[int, list[int]] = {}
+    for u, v in unique_edges:
+        adjacency.setdefault(u, []).append(v)
+        adjacency.setdefault(v, []).append(u)
+
+    if all(len(neighbors) <= 1 for neighbors in adjacency.values()):
+        matched = sorted(unique_edges)
+        return torch.tensor(matched, dtype=edge_index.dtype, device=edge_index.device)
+
+    visited: set[int] = set()
+    matched_pairs: list[tuple[int, int]] = []
+    for start in sorted(adjacency):
+        if start in visited:
+            continue
+        component: list[int] = []
+        visited.add(start)
+        bfs = deque([start])
+        while bfs:
+            node = bfs.popleft()
+            component.append(node)
+            for neighbor in adjacency[node]:
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    bfs.append(neighbor)
+        component.sort()
+        if len(component) == 2:
+            matched_pairs.append((component[0], component[1]))
+            continue
+        local_index = {node: idx for idx, node in enumerate(component)}
+        comp_edges: list[tuple[int, int]] = []
+        comp_weights: list[float] = []
+        for u in component:
+            uid = local_index[u]
+            for v in sorted(adjacency[u]):
+                if u < v:
+                    comp_edges.append((uid, local_index[v]))
+                    comp_weights.append(unique_edges[(u, v)])
+        if len(component) == 3:
+            best_idx = max(range(len(comp_weights)), key=comp_weights.__getitem__)
+            lu, lv = comp_edges[best_idx]
+            matched_pairs.append((component[lu], component[lv]))
+            continue
+        max_abs = max(map(abs, comp_weights))
+        if max_abs > 1e300:
+            _, exp = math.frexp(max_abs)
+            comp_weights = [math.ldexp(w, -exp) for w in comp_weights]
+        if len(comp_edges) == len(component) - 1:
+            mate = _solve_tree(len(component), comp_edges, comp_weights, max_cardinality)
         else:
-            wide = (sizes == 3) & (maximum > torch.finfo(reduced.dtype).max / 4)
-            if wide.any() and (((reduced / 4) * 4 != reduced) & wide[edge_component]).any():
-                raise ValueError("edge weight dynamic range exceeds exact floating primal-dual arithmetic.")
-        eligible = small[edge_component] & (reduced == maximum[edge_component])
-        positions = torch.arange(edges.shape[0], device=nodes.device)
-        first = positions.new_full((len(shapes),), edges.shape[0])
-        first.scatter_reduce_(0, edge_component[eligible], positions[eligible], reduce="amin", include_self=True)
-        selected.append(compact[first[small]])
-    if large_components:
-        edge_order = edge_component.argsort(stable=True)
-        counts = torch.bincount(edge_component, minlength=len(shapes))
-        offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
-    for index in large_components:
-        component = components[index]
-        # Scalar offsets control device slices; edge/node values stay on device.
-        group = edge_order[int(offsets[index]) : int(offsets[index + 1])]
-        local_edges = torch.searchsorted(component, compact[group])
-        local_weights = reduced[group]
-        # Connected simple graphs with V-1 edges are trees. Their matching
-        # recurrence needs only local gains, with no blossom or dual events.
-        if nodes.device.type == "cpu" and local_edges.shape[0] == component.numel() - 1:
-            mate = _tree_matching_cpu(local_edges, local_weights, component.numel())
-        else:
-            mate = _TensorBlossom(local_edges, local_weights, component.numel()).solve()
-        vertices = torch.arange(component.numel(), device=nodes.device)
-        first = vertices[(mate >= 0) & (vertices < mate)]
-        selected.append(component[torch.stack((first, mate[first]), dim=1)])
-    matched = torch.cat(selected)
-    return nodes[matched[matched[:, 0].argsort()]]
+            mate = _BlossomSolver(len(component), comp_edges, comp_weights, max_cardinality).solve()
+        for uid, vid in enumerate(mate):
+            if vid > uid:
+                matched_pairs.append((component[uid], component[vid]))
+
+    if not matched_pairs:
+        return edge_index.new_empty((0, 2))
+    matched_pairs.sort()
+    return torch.tensor(matched_pairs, dtype=edge_index.dtype, device=edge_index.device)
 
 
-def _tree_matching_cpu(edges: Tensor, weights: Tensor, num_nodes: int) -> Tensor:
-    """Solve a tree in linear space using exact local matching gains."""
-    maximum = weights.max()
-    if not weights.is_floating_point():
-        if maximum > torch.iinfo(torch.int64).max // 4:
-            raise ValueError("integer edge weights exceed the exact int64 primal-dual arithmetic range.")
-    elif maximum > torch.finfo(weights.dtype).max / 4:
-        scaled = weights / 4
-        if not torch.equal(scaled * 4, weights):
-            raise ValueError("edge weight dynamic range exceeds exact floating primal-dual arithmetic.")
-        weights = scaled
-    source, target = edges.unbind(1)
-    sources, neighbors = torch.cat((source, target)), torch.cat((target, source))
-    adjacent_edges = torch.arange(edges.shape[0], device=edges.device).repeat(2)
-    permutation = sources.argsort(stable=True)
-    neighbors, adjacent_edges = neighbors[permutation], adjacent_edges[permutation]
-    counts = torch.bincount(sources, minlength=num_nodes)
-    offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
-    parent = edges.new_full((num_nodes,), -1)
-    parent_edge = torch.empty_like(parent)
-    order = torch.empty_like(parent)
-    order[0] = 0
-    end = 1
-    for position in range(num_nodes):
-        vertex = int(order[position])
-        start, stop = int(offsets[vertex]), int(offsets[vertex + 1])
-        adjacent = neighbors[start:stop]
-        forward = adjacent != parent[vertex]
-        children = adjacent[forward]
-        parent[children] = vertex
-        parent_edge[children] = adjacent_edges[start:stop][forward]
-        order[end : end + children.numel()] = children
-        end += children.numel()
-    # If F(v) is the best subtree matching and B(v) forbids matching v to a
-    # child, F(v)-B(v) = max(0, max_child(weight(v,c)-(F(c)-B(c)))).
-    # Store this difference instead of large sums of independent subtrees;
-    # int64 accuracy is retained even when the total objective would overflow.
-    gain = weights.new_zeros(num_nodes)
-    choice = edges.new_full((num_nodes,), -1)
-    for position in range(num_nodes - 1, 0, -1):
-        vertex = int(order[position])
-        ancestor = int(parent[vertex])
-        candidate = weights[parent_edge[vertex]] - gain[vertex]
-        if candidate > gain[ancestor]:
-            gain[ancestor] = candidate
-            choice[ancestor] = vertex
-    mate = edges.new_full((num_nodes,), -1)
-    for position in range(num_nodes):
-        vertex = int(order[position])
-        child = int(choice[vertex])
-        if child >= 0 and mate[vertex] < 0:
-            mate[vertex], mate[child] = child, vertex
+def _solve_tree(
+    num_nodes: int,
+    edges: list[tuple[int, int]],
+    weights: list[float],
+    max_cardinality: bool,
+) -> list[int]:
+    """Solve maximum-weight matching on a tree in O(V) time via local matching gains."""
+    adj: list[list[tuple[int, float]]] = [[] for _ in range(num_nodes)]
+    for (u, v), weight in zip(edges, weights):
+        adj[u].append((v, weight))
+        adj[v].append((u, weight))
+
+    parent = [-1] * num_nodes
+    parent_weight: list[float] = [0] * num_nodes
+    order = [0]
+    for u in order:
+        p = parent[u]
+        for v, weight in adj[u]:
+            if v != p:
+                parent[v] = u
+                parent_weight[v] = weight
+                order.append(v)
+
+    choice = [-1] * num_nodes
+    if not max_cardinality:
+        gain: list[float] = [0] * num_nodes
+        for idx in range(num_nodes - 1, 0, -1):
+            v = order[idx]
+            p = parent[v]
+            candidate = parent_weight[v] - gain[v]
+            if candidate > gain[p]:
+                gain[p] = candidate
+                choice[p] = v
+    else:
+        card_gain = [0] * num_nodes
+        weight_gain: list[float] = [0] * num_nodes
+        for idx in range(num_nodes - 1, 0, -1):
+            v = order[idx]
+            p = parent[v]
+            cand_card = 1 - card_gain[v]
+            cand_weight = parent_weight[v] - weight_gain[v]
+            if cand_card > card_gain[p] or (cand_card == card_gain[p] and cand_weight > weight_gain[p]):
+                card_gain[p] = cand_card
+                weight_gain[p] = cand_weight
+                choice[p] = v
+
+    mate = [-1] * num_nodes
+    for u in order:
+        child = choice[u]
+        if child >= 0 and mate[u] < 0:
+            mate[u] = child
+            mate[child] = u
     return mate
 
 
-class _TensorBlossom:
-    """Indexed weighted Edmonds search with persistent graph state in tensors."""
+class _BlossomSolver:
+    """Weighted Edmonds' blossom solver in O(V^3) time with doubled duals."""
 
-    def __init__(self, edges: Tensor, weights: Tensor, num_nodes: int):
-        self.edges = edges
+    def __init__(
+        self,
+        num_nodes: int,
+        edges: list[tuple[int, int]],
+        weights: list[float],
+        max_cardinality: bool,
+    ) -> None:
         self.n = num_nodes
-        self.capacity = 2 * self.n
-        self.device = edges.device
-        self.integer_weights = not weights.is_floating_point()
-        maximum = weights.max()
-        if self.integer_weights:
-            if maximum > torch.iinfo(torch.int64).max // 4:
-                raise ValueError("integer edge weights exceed the exact int64 primal-dual arithmetic range.")
-        elif maximum > torch.finfo(weights.dtype).max / 4:
-            # A power-of-two rescaling preserves every representable weight
-            # exactly unless the component spans an extreme subnormal range.
-            scaled = weights / 4
-            if not torch.equal(scaled * 4, weights):
-                raise ValueError("edge weight dynamic range exceeds exact floating primal-dual arithmetic.")
-            weights = scaled
+        self.capacity = 2 * num_nodes
+        self.edges = edges
+        self.max_cardinality = max_cardinality
         self.weights = weights
-        self.infinity = weights.new_tensor(torch.iinfo(torch.int64).max if self.integer_weights else torch.inf)
-        n, capacity = self.n, self.capacity
-        self.vertices = torch.arange(n, device=self.device)
-        self.ids = torch.arange(capacity, device=self.device)
-        self.mate = edges.new_full((n,), -1)
-        self.label = edges.new_zeros(capacity)
-        self.label_edge = edges.new_full((capacity, 2), -1)
-        self.in_blossom = self.vertices.clone()
-        self.parent = edges.new_full((capacity,), -1)
-        self.base = self.ids.clone()
-        self.active = self.ids < n
-        self.children = [edges.new_empty(0)] * capacity
-        self.cycle_edges = [edges.new_empty((0, 2))] * capacity
-        self.dual = weights.new_zeros(capacity)
-        self.dual[:n] = weights.max()
-        self.allowed = torch.zeros(edges.shape[0], dtype=torch.bool, device=self.device)
-        self.queued = torch.zeros(n, dtype=torch.bool, device=self.device)
-        source, target = edges.unbind(1)
-        sources, neighbors = torch.cat((source, target)), torch.cat((target, source))
-        # Preserve the previous ascending-neighbor search order without a
-        # potentially overflowing source * n + target sorting key.
-        order = neighbors.argsort(stable=True)
-        order = order[sources[order].argsort(stable=True)]
-        self.neighbors = neighbors[order]
-        self.adjacent_edges = torch.arange(edges.shape[0], device=self.device).repeat(2)[order]
-        counts = torch.bincount(sources, minlength=n)
-        self.offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
+        initial_dual = max(weights)
+        cap = self.capacity
+        self.mate = [-1] * num_nodes
+        self.label = [0] * cap
+        self.label_edge_0 = [-1] * cap
+        self.label_edge_1 = [-1] * cap
+        self.in_blossom = list(range(num_nodes))
+        self.parent = [-1] * cap
+        self.base = list(range(cap))
+        self.active = [i < num_nodes for i in range(cap)]
+        self.children: list[list[int]] = [[] for _ in range(cap)]
+        self.cycle_edges: list[list[tuple[int, int]]] = [[] for _ in range(cap)]
+        self.dual = [initial_dual if i < num_nodes else 0 for i in range(cap)]
+        self.allowed = [False] * len(edges)
+        self.queue: deque[int] = deque()
+        self.best_edge = [-1] * cap
+        self.blossom_best_edges: list[list[int]] = [[] for _ in range(cap)]
+        adj: list[list[tuple[int, int]]] = [[] for _ in range(num_nodes)]
+        for eid, (u, v) in enumerate(edges):
+            adj[u].append((v, eid))
+            adj[v].append((u, eid))
+            if weights[eid] == initial_dual and self.mate[u] < 0 and self.mate[v] < 0:
+                self.mate[u], self.mate[v] = v, u
+        self.adj = adj
 
-    def leaves(self, blossom: int) -> Tensor:
-        return _blossom_leaves(blossom, self.n, self.vertices, self.children)
+    def slack(self, eid: int) -> float:
+        u, v = self.edges[eid]
+        return self.dual[u] + self.dual[v] - 2 * self.weights[eid]
+
+    def leaves(self, blossom: int) -> list[int]:
+        if blossom < self.n:
+            return [blossom]
+        out: list[int] = []
+        stack = [blossom]
+        children = self.children
+        n = self.n
+        while stack:
+            current = stack.pop()
+            for child in children[current]:
+                if child < n:
+                    out.append(child)
+                else:
+                    stack.append(child)
+        return out
 
     def allow_edge(self, source: int, target: int) -> None:
-        start, end = int(self.offsets[source]), int(self.offsets[source + 1])
-        self.allowed[self.adjacent_edges[start:end][self.neighbors[start:end] == target]] = True
+        for neighbor, eid in self.adj[source]:
+            if neighbor == target:
+                self.allowed[eid] = True
+                break
 
     def assign_label(self, node: int, value: int, through: int = -1) -> None:
-        blossom = int(self.in_blossom[node])
-        self.label[node] = self.label[blossom] = value
-        if through < 0:
-            self.label_edge[node] = self.label_edge[blossom] = -1
-        else:
-            self.label_edge[node, 0] = self.label_edge[blossom, 0] = through
-            self.label_edge[node, 1] = self.label_edge[blossom, 1] = node
-        if value == 1:
-            self.queued[self.leaves(blossom)] = True
-        else:
-            base = int(self.base[blossom])
-            self.assign_label(int(self.mate[base]), 1, base)
+        while True:
+            blossom = self.in_blossom[node]
+            self.label[node] = self.label[blossom] = value
+            self.label_edge_0[node] = self.label_edge_0[blossom] = through
+            self.label_edge_1[node] = self.label_edge_1[blossom] = node if through >= 0 else -1
+            self.best_edge[node] = self.best_edge[blossom] = -1
+            if value == 1:
+                self.queue.extend(self.leaves(blossom))
+                break
+            root = self.base[blossom]
+            node, value, through = self.mate[root], 1, root
 
     def scan_blossom(self, v: int, w: int) -> int:
-        trace = torch.zeros(self.capacity, dtype=torch.bool, device=self.device)
+        trace: list[int] = []
         base = -1
-        while v >= 0:
-            blossom = int(self.in_blossom[v])
-            if self.label[blossom] & 4:
-                base = int(self.base[blossom])
-                break
-            trace[blossom] = True
-            self.label[blossom] = 5
-            through = int(self.label_edge[blossom, 0])
-            if through < 0:
-                v = -1
-            else:
-                blossom = int(self.in_blossom[through])
-                v = int(self.label_edge[blossom, 0])
+        while v >= 0 or w >= 0:
+            if v >= 0:
+                blossom = self.in_blossom[v]
+                if self.label[blossom] & 4:
+                    base = self.base[blossom]
+                    break
+                trace.append(blossom)
+                self.label[blossom] = 5
+                through = self.label_edge_0[blossom]
+                v = -1 if through < 0 else self.label_edge_0[self.in_blossom[through]]
             if w >= 0:
                 v, w = w, v
-        self.label[trace] = 1
+        for blossom in trace:
+            self.label[blossom] = 1
         return base
 
     def add_blossom(self, base: int, v: int, w: int) -> None:
-        base_blossom = int(self.in_blossom[base])
-        v_blossom, w_blossom = int(self.in_blossom[v]), int(self.in_blossom[w])
-        blossom = int(torch.nonzero(~self.active & (self.ids >= self.n), as_tuple=False)[0, 0])
+        base_blossom = self.in_blossom[base]
+        v_blossom, w_blossom = self.in_blossom[v], self.in_blossom[w]
+        blossom = self.active.index(False, self.n)
         self.active[blossom] = True
         self.base[blossom] = base
         self.parent[blossom] = -1
         self.parent[base_blossom] = blossom
-        children = self.edges.new_empty(self.capacity)
-        cycle_edges = self.edges.new_empty((self.capacity, 2))
-        count, edge_count = 0, 1
-        cycle_edges[0, 0] = v
-        cycle_edges[0, 1] = w
+        children: list[int] = []
+        cycle_edges: list[tuple[int, int]] = [(v, w)]
         while v_blossom != base_blossom:
             self.parent[v_blossom] = blossom
-            children[count] = v_blossom
-            count += 1
-            cycle_edges[edge_count] = self.label_edge[v_blossom]
-            edge_count += 1
-            v = int(self.label_edge[v_blossom, 0])
-            v_blossom = int(self.in_blossom[v])
-        children[count] = base_blossom
-        count += 1
-        children[:count] = children[:count].flip(0)
-        cycle_edges[:edge_count] = cycle_edges[:edge_count].flip(0)
+            children.append(v_blossom)
+            cycle_edges.append((self.label_edge_0[v_blossom], self.label_edge_1[v_blossom]))
+            v = self.label_edge_0[v_blossom]
+            v_blossom = self.in_blossom[v]
+        children.append(base_blossom)
+        children.reverse()
+        cycle_edges.reverse()
         while w_blossom != base_blossom:
             self.parent[w_blossom] = blossom
-            children[count] = w_blossom
-            count += 1
-            cycle_edges[edge_count] = self.label_edge[w_blossom].flip(0)
-            edge_count += 1
-            w = int(self.label_edge[w_blossom, 0])
-            w_blossom = int(self.in_blossom[w])
-        self.children[blossom] = children[:count].clone()
-        self.cycle_edges[blossom] = cycle_edges[:edge_count].clone()
+            children.append(w_blossom)
+            cycle_edges.append((self.label_edge_1[w_blossom], self.label_edge_0[w_blossom]))
+            w = self.label_edge_0[w_blossom]
+            w_blossom = self.in_blossom[w]
+        self.children[blossom] = children
+        self.cycle_edges[blossom] = cycle_edges
         self.label[blossom] = 1
-        self.label_edge[blossom] = self.label_edge[base_blossom]
+        self.label_edge_0[blossom] = self.label_edge_0[base_blossom]
+        self.label_edge_1[blossom] = self.label_edge_1[base_blossom]
         self.dual[blossom] = 0
-        leaves = self.leaves(blossom)
-        self.queued[leaves] |= self.label[self.in_blossom[leaves]] == 2
-        self.in_blossom[leaves] = blossom
+        for leaf in self.leaves(blossom):
+            if self.label[self.in_blossom[leaf]] == 2:
+                self.queue.append(leaf)
+            self.in_blossom[leaf] = blossom
+
+        best_to: dict[int, int] = {}
+        for child in children:
+            if self.blossom_best_edges[child]:
+                edge_lists = [self.blossom_best_edges[child]]
+            else:
+                edge_lists = [[eid for _, eid in self.adj[leaf]] for leaf in self.leaves(child)]
+            for candidates in edge_lists:
+                for eid in candidates:
+                    eu, ev = self.edges[eid]
+                    other = self.in_blossom[ev] if self.in_blossom[eu] == blossom else self.in_blossom[eu]
+                    if other == blossom or self.label[other] != 1:
+                        continue
+                    previous = best_to.get(other, -1)
+                    if previous == -1 or self.slack(eid) < self.slack(previous):
+                        best_to[other] = eid
+            self.blossom_best_edges[child] = []
+            self.best_edge[child] = -1
+        merged_best = list(best_to.values())
+        self.blossom_best_edges[blossom] = merged_best
+        best = -1
+        best_slack = math.inf
+        for eid in merged_best:
+            current_slack = self.slack(eid)
+            if current_slack < best_slack:
+                best_slack = current_slack
+                best = eid
+        self.best_edge[blossom] = best
 
     def expand_blossom(self, blossom: int, end_stage: bool) -> None:
         def recurse(current: int, end: bool):
-            count = self.children[current].numel()
-            for child_tensor in self.children[current]:
-                child = int(child_tensor)
+            children = self.children[current]
+            count = len(children)
+            for child in children:
                 self.parent[child] = -1
                 if child >= self.n:
-                    if end and self.dual[child] == 0:
+                    if end and self.dual[child] == 0.0:
                         yield child
                     else:
-                        self.in_blossom[self.leaves(child)] = child
+                        for leaf in self.leaves(child):
+                            self.in_blossom[leaf] = child
                 else:
                     self.in_blossom[child] = child
             if not end and self.label[current] == 2:
-                entry_child = int(self.in_blossom[self.label_edge[current, 1]])
-                idx = int(torch.nonzero(self.children[current] == entry_child, as_tuple=False)[0, 0])
+                entry_child = self.in_blossom[self.label_edge_1[current]]
+                idx = children.index(entry_child)
                 step = 1 if idx & 1 else -1
                 if idx & 1:
                     idx -= count
-                v, w = int(self.label_edge[current, 0]), int(self.label_edge[current, 1])
+                v, w = self.label_edge_0[current], self.label_edge_1[current]
+                cycle_edges = self.cycle_edges[current]
                 while idx != 0:
-                    edge = self.cycle_edges[current][idx % count if step == 1 else (idx - 1) % count]
-                    p, q = (int(edge[0]), int(edge[1])) if step == 1 else (int(edge[1]), int(edge[0]))
+                    e0, e1 = cycle_edges[idx % count if step == 1 else (idx - 1) % count]
+                    p, q = (e0, e1) if step == 1 else (e1, e0)
                     self.label[w] = self.label[q] = 0
                     self.assign_label(w, 2, v)
                     self.allow_edge(p, q)
                     idx += step
-                    edge = self.cycle_edges[current][idx % count if step == 1 else (idx - 1) % count]
-                    v, w = (int(edge[0]), int(edge[1])) if step == 1 else (int(edge[1]), int(edge[0]))
+                    e0, e1 = cycle_edges[idx % count if step == 1 else (idx - 1) % count]
+                    v, w = (e0, e1) if step == 1 else (e1, e0)
                     self.allow_edge(v, w)
                     idx += step
-                child = int(self.children[current][idx % count])
+                child = children[idx % count]
                 self.label[w] = self.label[child] = 2
-                self.label_edge[w, 0] = self.label_edge[child, 0] = v
-                self.label_edge[w, 1] = self.label_edge[child, 1] = w
+                self.label_edge_0[w] = self.label_edge_0[child] = v
+                self.label_edge_1[w] = self.label_edge_1[child] = w
+                self.best_edge[w] = self.best_edge[child] = -1
                 idx += step
-                while int(self.children[current][idx % count]) != entry_child:
-                    child = int(self.children[current][idx % count])
+                while children[idx % count] != entry_child:
+                    child = children[idx % count]
                     if self.label[child] != 1:
-                        members = self.leaves(child)
-                        leaves = members[self.label[members] != 0]
-                        if leaves.numel():
-                            x = int(leaves[0])
-                            self.label[x] = self.label[self.mate[self.base[child]]] = 0
-                            self.assign_label(x, 2, int(self.label_edge[x, 0]))
+                        for x in self.leaves(child):
+                            if self.label[x] != 0:
+                                self.label[x] = self.label[self.mate[self.base[child]]] = 0
+                                self.assign_label(x, 2, self.label_edge_0[x])
+                                break
                     idx += step
             self.active[current] = False
             self.label[current] = 0
-            self.label_edge[current] = -1
+            self.label_edge_0[current] = self.label_edge_1[current] = -1
             self.parent[current] = -1
             self.base[current] = -1
             self.dual[current] = 0
-            self.children[current] = self.edges.new_empty(0)
-            self.cycle_edges[current] = self.edges.new_empty((0, 2))
+            self.best_edge[current] = -1
+            self.blossom_best_edges[current] = []
+            self.children[current] = []
+            self.cycle_edges[current] = []
 
         stack = [recurse(blossom, end_stage)]
         while stack:
@@ -392,30 +450,33 @@ class _TensorBlossom:
     def augment_blossom(self, blossom: int, node: int) -> None:
         def recurse(current: int, x: int):
             child = x
-            while int(self.parent[child]) != current:
-                child = int(self.parent[child])
+            while self.parent[child] != current:
+                child = self.parent[child]
             if child >= self.n:
                 yield child, x
-            count = self.children[current].numel()
-            start = int(torch.nonzero(self.children[current] == child, as_tuple=False)[0, 0])
+            children = self.children[current]
+            cycle_edges = self.cycle_edges[current]
+            count = len(children)
+            start = children.index(child)
             idx, step = start, 1 if start & 1 else -1
             if start & 1:
                 idx -= count
             while idx != 0:
                 idx += step
-                child = int(self.children[current][idx % count])
-                edge = self.cycle_edges[current][idx % count if step == 1 else (idx - 1) % count]
-                w, y = (int(edge[0]), int(edge[1])) if step == 1 else (int(edge[1]), int(edge[0]))
+                child = children[idx % count]
+                e0, e1 = cycle_edges[idx % count if step == 1 else (idx - 1) % count]
+                w, y = (e0, e1) if step == 1 else (e1, e0)
                 if child >= self.n:
                     yield child, w
                 idx += step
-                child = int(self.children[current][idx % count])
+                child = children[idx % count]
                 if child >= self.n:
                     yield child, y
                 self.mate[w] = y
                 self.mate[y] = w
-            self.children[current] = self.children[current].roll(-start)
-            self.cycle_edges[current] = self.cycle_edges[current].roll(-start, dims=0)
+            if start:
+                self.children[current] = children[start:] + children[:start]
+                self.cycle_edges[current] = cycle_edges[start:] + cycle_edges[:start]
             self.base[current] = self.base[self.children[current][0]]
 
         stack = [recurse(blossom, node)]
@@ -429,217 +490,139 @@ class _TensorBlossom:
     def augment_matching(self, v: int, w: int) -> None:
         for node, target in ((v, w), (w, v)):
             while True:
-                blossom = int(self.in_blossom[node])
+                blossom = self.in_blossom[node]
                 if blossom >= self.n:
                     self.augment_blossom(blossom, node)
                 self.mate[node] = target
-                matched = int(self.label_edge[blossom, 0])
+                matched = self.label_edge_0[blossom]
                 if matched < 0:
                     break
-                other = int(self.in_blossom[matched])
-                node, target = int(self.label_edge[other, 0]), int(self.label_edge[other, 1])
+                other = self.in_blossom[matched]
+                node, target = self.label_edge_0[other], self.label_edge_1[other]
                 if other >= self.n:
                     self.augment_blossom(other, target)
                 self.mate[target] = node
 
-    def update_duals(self) -> int:
-        kind, index = _blossom_update_duals(
-            self.edges,
-            self.weights,
-            self.in_blossom,
-            self.label,
-            self.dual,
-            self.active,
-            self.ids,
-            self.parent,
-            self.n,
-            self.integer_weights,
-            self.infinity,
-        )
-        if kind in (1, 2):
-            edge_id = index
-            a, b = self.edges[edge_id].unbind()
-            v, w = (int(a), int(b)) if self.label[self.in_blossom[a]] == 1 else (int(b), int(a))
-            self.allowed[edge_id] = True
-            self.queued[v] = True
-        elif kind == 3:
-            self.expand_blossom(index, False)
-        return kind
-
-    def solve(self) -> Tensor:
-        while True:
-            self.label.zero_()
-            self.label_edge.fill_(-1)
-            self.allowed.zero_()
-            self.queued.zero_()
-            free = self.vertices[self.mate < 0]
-            roots = torch.unique(self.in_blossom[free])
-            self.label[free] = self.label[roots] = 1
-            self.queued |= self.label[self.in_blossom] == 1
+    def solve(self) -> list[int]:
+        n, cap = self.n, self.capacity
+        for _ in range(n):
+            for i in range(cap):
+                self.label[i] = 0
+                self.label_edge_0[i] = self.label_edge_1[i] = -1
+                self.best_edge[i] = -1
+                if i >= n:
+                    self.blossom_best_edges[i] = []
+            for i in range(len(self.allowed)):
+                self.allowed[i] = False
+            self.queue.clear()
+            for v in range(n):
+                if self.mate[v] < 0 and self.label[self.in_blossom[v]] == 0:
+                    self.assign_label(v, 1)
             augmented = False
             while True:
-                v, w = _blossom_search(
-                    self.neighbors,
-                    self.adjacent_edges,
-                    self.offsets,
-                    self.weights,
-                    self.in_blossom,
-                    self.label,
-                    self.label_edge,
-                    self.base,
-                    self.mate,
-                    self.dual,
-                    self.allowed,
-                    self.queued,
-                    self.vertices,
-                    self.children,
-                )
-                if v >= 0:
-                    base = self.scan_blossom(v, w)
-                    if base >= 0:
-                        self.add_blossom(base, v, w)
-                    else:
-                        self.augment_matching(v, w)
-                        augmented = True
-                        break
-                elif self.update_duals() == 0:
+                while self.queue and not augmented:
+                    v = self.queue.pop()
+                    vb = self.in_blossom[v]
+                    if self.label[vb] != 1:
+                        continue
+                    for w, eid in self.adj[v]:
+                        wb = self.in_blossom[w]
+                        if vb == wb:
+                            continue
+                        kslack = self.dual[v] + self.dual[w] - 2 * self.weights[eid]
+                        if not self.allowed[eid] and kslack <= 0.0:
+                            self.allowed[eid] = True
+                        if self.allowed[eid]:
+                            label_wb = self.label[wb]
+                            if label_wb == 0:
+                                self.assign_label(w, 2, v)
+                            elif label_wb == 1:
+                                base = self.scan_blossom(v, w)
+                                if base >= 0:
+                                    self.add_blossom(base, v, w)
+                                    vb = self.in_blossom[v]
+                                else:
+                                    self.augment_matching(v, w)
+                                    augmented = True
+                                    break
+                            elif self.label[w] == 0:
+                                self.label[w] = 2
+                                self.label_edge_0[w] = v
+                                self.label_edge_1[w] = w
+                        else:
+                            label_wb = self.label[wb]
+                            if label_wb == 1:
+                                current_best = self.best_edge[vb]
+                                if current_best == -1 or kslack < self.slack(current_best):
+                                    self.best_edge[vb] = eid
+                            elif self.label[w] == 0:
+                                current_best = self.best_edge[w]
+                                if current_best == -1 or kslack < self.slack(current_best):
+                                    self.best_edge[w] = eid
+                if augmented:
                     break
+
+                kind = -1
+                delta = math.inf
+                index = -1
+                if not self.max_cardinality:
+                    kind = 1
+                    delta = min(self.dual[:n])
+                for w in range(n):
+                    if self.label[self.in_blossom[w]] == 0 and self.best_edge[w] != -1:
+                        d = self.slack(self.best_edge[w])
+                        if kind == -1 or d < delta:
+                            delta = d
+                            kind = 2
+                            index = self.best_edge[w]
+                for b in range(cap):
+                    if self.active[b] and self.parent[b] < 0 and self.label[b] == 1 and self.best_edge[b] != -1:
+                        # Doubled integer duals give even slack between two outer blossoms.
+                        slack = self.slack(self.best_edge[b])
+                        d = slack // 2 if isinstance(slack, int) else slack * 0.5
+                        if kind == -1 or d < delta:
+                            delta = d
+                            kind = 3
+                            index = self.best_edge[b]
+                for b in range(n, cap):
+                    if self.active[b] and self.parent[b] < 0 and self.label[b] == 2:
+                        d = self.dual[b]
+                        if kind == -1 or d < delta:
+                            delta = d
+                            kind = 4
+                            index = b
+                if kind == -1:
+                    break
+
+                for v in range(n):
+                    lv = self.label[self.in_blossom[v]]
+                    if lv == 1:
+                        self.dual[v] -= delta
+                    elif lv == 2:
+                        self.dual[v] += delta
+                for b in range(n, cap):
+                    if self.active[b] and self.parent[b] < 0:
+                        lb = self.label[b]
+                        if lb == 1:
+                            self.dual[b] += delta
+                        elif lb == 2:
+                            self.dual[b] -= delta
+                if kind == 1:
+                    break
+                if kind == 2:
+                    self.allowed[index] = True
+                    eu, ev = self.edges[index]
+                    self.queue.append(eu if self.label[self.in_blossom[eu]] == 1 else ev)
+                elif kind == 3:
+                    self.allowed[index] = True
+                    eu, _ = self.edges[index]
+                    self.queue.append(eu)
+                elif kind == 4:
+                    self.dual[index] = 0
+                    self.expand_blossom(index, False)
             if not augmented:
                 break
-            expandable = self.active & (self.ids >= self.n) & (self.parent < 0) & (self.label == 1) & (self.dual == 0)
-            for blossom_tensor in torch.nonzero(expandable, as_tuple=False).flatten():
-                blossom = int(blossom_tensor)
-                if self.active[blossom] and self.parent[blossom] < 0 and self.dual[blossom] == 0:
-                    self.expand_blossom(blossom, True)
+            for b in range(n, cap):
+                if self.active[b] and self.parent[b] < 0 and self.label[b] == 1 and self.dual[b] == 0.0:
+                    self.expand_blossom(b, True)
         return self.mate
-
-
-def _blossom_leaves(blossom: int, n: int, vertices: Tensor, children: list[Tensor]) -> Tensor:
-    """Expand only the requested subtree; keep no quadratic membership table."""
-    if blossom < n:
-        return vertices[blossom : blossom + 1]
-    stack = [blossom]
-    leaves = torch.jit.annotate(list[Tensor], [])
-    while stack:
-        current = stack.pop()
-        links = children[current]
-        leaves.append(links[links < n])
-        for child in links[links >= n]:
-            stack.append(int(child))
-    return torch.cat(leaves)
-
-
-def _blossom_search(
-    neighbors: Tensor,
-    adjacent_edges: Tensor,
-    offsets: Tensor,
-    weights: Tensor,
-    in_blossom: Tensor,
-    label: Tensor,
-    label_edge: Tensor,
-    base: Tensor,
-    mate: Tensor,
-    dual: Tensor,
-    allowed: Tensor,
-    queued: Tensor,
-    vertices: Tensor,
-    children: list[Tensor],
-) -> tuple[int, int]:
-    """Scan sparse neighbors until contraction or augmentation needs a tree walk."""
-    n = vertices.numel()
-    while bool(queued.any()):
-        v = int(torch.nonzero(queued)[-1, 0])
-        queued[v] = False
-        start, end = int(offsets[v]), int(offsets[v + 1])
-        adjacent = neighbors[start:end]
-        edge_ids = adjacent_edges[start:end]
-        different = in_blossom[adjacent] != in_blossom[v]
-        tight = different & (dual[v] + dual[adjacent] - 2 * weights[edge_ids] <= 0)
-        allowed[edge_ids] |= tight
-        candidates = adjacent[different & allowed[edge_ids]]
-        for neighbor in candidates:
-            w = int(neighbor)
-            v_blossom, w_blossom = int(in_blossom[v]), int(in_blossom[w])
-            if v_blossom == w_blossom:
-                continue
-            if int(label[w_blossom]) == 0:
-                label[w] = 2
-                label[w_blossom] = 2
-                label_edge[w, 0] = v
-                label_edge[w_blossom, 0] = v
-                label_edge[w, 1] = w
-                label_edge[w_blossom, 1] = w
-                root = int(base[w_blossom])
-                matched = int(mate[root])
-                outer = int(in_blossom[matched])
-                label[matched] = 1
-                label[outer] = 1
-                label_edge[matched, 0] = root
-                label_edge[outer, 0] = root
-                label_edge[matched, 1] = matched
-                label_edge[outer, 1] = matched
-                queued[_blossom_leaves(outer, n, vertices, children)] = True
-            elif int(label[w_blossom]) == 1:
-                # Contraction can change the remaining candidates. Revisit v
-                # using its current top-level blossom after the tree update.
-                queued[v] = True
-                return v, w
-            elif int(label[w]) == 0:
-                label[w] = 2
-                label_edge[w, 0] = v
-                label_edge[w, 1] = w
-    return -1, -1
-
-
-def _blossom_update_duals(
-    edges: Tensor,
-    weights: Tensor,
-    in_blossom: Tensor,
-    label: Tensor,
-    dual: Tensor,
-    active: Tensor,
-    ids: Tensor,
-    parent: Tensor,
-    n: int,
-    integer_weights: bool,
-    infinity: Tensor,
-) -> tuple[int, int]:
-    """Compute the next primal-dual event without per-operation Python dispatch."""
-    source, target = edges.unbind(1)
-    source_blossom, target_blossom = in_blossom[source], in_blossom[target]
-    source_label, target_label = label[source_blossom], label[target_blossom]
-    slack = dual[source] + dual[target] - 2 * weights
-    different = source_blossom != target_blossom
-    unlabeled = different & (((source_label == 1) & (target_label == 0)) | ((target_label == 1) & (source_label == 0)))
-    outer = different & (source_label == 1) & (target_label == 1)
-    delta2, edge2 = torch.where(unlabeled, slack, infinity).min(dim=0)
-    half_slack = torch.div(slack, 2, rounding_mode="floor") if integer_weights else slack / 2
-    delta3, edge3 = torch.where(outer, half_slack, infinity).min(dim=0)
-    top_inner = active & (ids >= n) & (parent < 0) & (label == 2)
-    delta4, blossom4 = torch.where(top_inner, dual, infinity).min(dim=0)
-    values = torch.stack((dual[:n].amin(), delta2, delta3, delta4))
-    kind = int(values.argmin())
-    delta = values[kind]
-    vertex_labels = label[in_blossom]
-    dual[:n] += torch.where(vertex_labels == 2, delta, torch.where(vertex_labels == 1, -delta, 0))
-    top = active & (ids >= n) & (parent < 0)
-    dual[n:] += torch.where(
-        top[n:] & (label[n:] == 1),
-        delta,
-        torch.where(top[n:] & (label[n:] == 2), -delta, 0),
-    )
-    index = -1
-    if kind == 1:
-        index = int(edge2)
-    elif kind == 2:
-        index = int(edge3)
-    elif kind == 3:
-        index = int(blossom4)
-    return kind, index
-
-
-# Python 3.14+ uses the same routines eagerly: TorchScript does not support it.
-if sys.version_info < (3, 14):
-    _blossom_leaves = torch.jit.script(_blossom_leaves)
-    _blossom_search = torch.jit.script(_blossom_search)
-    _blossom_update_duals = torch.jit.script(_blossom_update_duals)
