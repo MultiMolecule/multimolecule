@@ -21,44 +21,73 @@
 #
 from __future__ import annotations
 
-import sys
 from math import prod
 
+import numpy as np
 import torch
+from scipy.optimize import linear_sum_assignment as _scipy_linear_sum_assignment
 from torch import Tensor
 
+_INTEGER_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
 
-def linear_sum_assignment(cost_matrix: Tensor, maximize: bool = False) -> Tensor:
+
+@torch.library.custom_op("multimolecule::linear_sum_assignment", mutates_args=())
+def _linear_sum_assignment_op(costs: Tensor, maximize: bool) -> Tensor:
+    batch_size, rows, columns = costs.shape
+    size = min(rows, columns)
+    if costs.dtype == torch.int64:
+        # Every row of a wide matrix (column of a tall one) is matched once.
+        # Remove its offset before conversion so large common costs don't hide small differences.
+        matrices = costs.detach().cpu().numpy()
+        axis = -1 if rows <= columns else -2
+        if maximize:
+            left, right = matrices.max(axis=axis, keepdims=True), matrices
+        else:
+            left, right = matrices, matrices.min(axis=axis, keepdims=True)
+        # The full difference between two signed int64 values fits in uint64.
+        matrices = np.subtract(left, right, dtype=np.uint64, casting="unsafe")
+        if rows == columns:
+            matrices -= matrices.min(axis=-2, keepdims=True)
+        maximize = False
+    else:
+        matrices = costs.detach().to(device="cpu", dtype=torch.float64).numpy()
+    output = torch.empty((2, batch_size, size), dtype=torch.long)
+    output_np = output.numpy()
+    for index, matrix in enumerate(matrices):
+        row_ind, col_ind = _scipy_linear_sum_assignment(matrix, maximize=maximize)
+        output_np[0, index] = row_ind
+        output_np[1, index] = col_ind
+    return output.to(device=costs.device, non_blocking=True)
+
+
+@_linear_sum_assignment_op.register_fake
+def _(costs: Tensor, maximize: bool) -> Tensor:
+    batch_size, rows, columns = costs.shape
+    return costs.new_empty((2, batch_size, min(rows, columns)), dtype=torch.long)
+
+
+def linear_sum_assignment(cost_matrix: Tensor, maximize: bool = False) -> tuple[Tensor, Tensor]:
     """Find an optimal assignment covering the smaller matrix dimension.
 
     Args:
-        cost_matrix: Real tensor of shape ``(*batch, rows, columns)``.
-            Minimization permits ``+inf`` to forbid individual assignments;
-            maximization permits ``-inf``. NaN and the opposite infinity are
-            invalid. Each batch member must admit a full assignment.
+        cost_matrix: Real numeric tensor of shape ``(*batch, rows, columns)``.
+            Use ``+inf`` to forbid a pair when minimizing or ``-inf`` when
+            maximizing. Each batch member must admit a full assignment.
         maximize: Maximize the sum of selected entries instead of minimizing.
 
     Returns:
-        A long tensor of shape ``(*batch, min(rows, columns), 2)`` on the input
-        device, containing ``(row, column)`` pairs sorted by the original row.
+        A ``(row_indices, col_indices)`` pair of ``torch.long`` tensors, each of
+        shape ``(*batch, min(rows, columns))`` on ``cost_matrix.device``, sorted
+        by ascending ``row_indices``.
 
-    Floating inputs use float64 primal-dual arithmetic. Integer inputs retain
-    exact int64 arithmetic, including differences above ``2**53``. To keep
-    potential updates within their arithmetic range, finite entry magnitudes
-    may not exceed ``dtype_max / (8 * (min(rows, columns) + 1))``, where
-    ``dtype_max`` is the int64 or float64 maximum, respectively.
-
-    The shortest augmenting path Hungarian algorithm batches column scans and
-    updates potentials once per augmentation. CUDA search and augmentation
-    loops use shape-derived bounds and active masks. Validation and the final
-    feasibility check may synchronize. CPU searches may exit early. No graph data leaves its device.
-    Input gradients are not tracked because the result consists of indices.
+    The solver runs on CPU in ``float64``.
+    Supports ``torch.compile``. The returned indices are non-differentiable.
 
     Raises:
-        TypeError: The input is not a real numeric tensor, or ``maximize`` is
-            not a bool.
-        ValueError: The shape, values, arithmetic range, or feasibility is
-            invalid. A failure in any batch member rejects the whole batch.
+        TypeError: ``cost_matrix`` is not a dense real numeric tensor, or
+            ``maximize`` is not a ``bool``.
+        ValueError: ``cost_matrix`` has fewer than 2 dimensions, contains
+            ``NaN`` or an incompatible infinity, or is infeasible.
     """
     if not isinstance(cost_matrix, Tensor):
         raise TypeError("cost_matrix must be a torch tensor.")
@@ -68,9 +97,7 @@ def linear_sum_assignment(cost_matrix: Tensor, maximize: bool = False) -> Tensor
         raise ValueError("cost_matrix must have at least two dimensions.")
     if not isinstance(maximize, bool):
         raise TypeError("maximize must be a bool.")
-    integer_dtypes = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
-    integer_costs = cost_matrix.dtype in integer_dtypes
-    if not integer_costs and not cost_matrix.is_floating_point():
+    if cost_matrix.dtype not in _INTEGER_DTYPES and not cost_matrix.is_floating_point():
         raise TypeError("cost_matrix must contain real floating-point or integer values.")
 
     batch_shape = cost_matrix.shape[:-2]
@@ -78,174 +105,9 @@ def linear_sum_assignment(cost_matrix: Tensor, maximize: bool = False) -> Tensor
     size = min(rows, columns)
     batch_size = prod(batch_shape)
     if size == 0 or batch_size == 0:
-        return torch.empty((*batch_shape, size, 2), dtype=torch.long, device=cost_matrix.device)
+        empty = torch.empty((*batch_shape, size), dtype=torch.long, device=cost_matrix.device)
+        return empty, empty.clone()
 
-    costs = cost_matrix.detach().to(torch.int64 if integer_costs else torch.float64)
-    costs = costs.reshape(batch_size, rows, columns)
-    transposed = rows > columns
-    if transposed:
-        costs = costs.transpose(1, 2)
-
-    sentinel: int | float
-    limit: int | float
-    if integer_costs:
-        sentinel = torch.iinfo(torch.int64).max
-        limit = sentinel // (8 * (size + 1))
-        if ((costs < -limit) | (costs > limit)).any():
-            raise ValueError("integer cost_matrix entries exceed the exact int64 assignment arithmetic range.")
-    else:
-        sentinel = float("inf")
-        limit = torch.finfo(torch.float64).max / (8 * (size + 1))
-        invalid_infinity = torch.isposinf(costs) if maximize else torch.isneginf(costs)
-        if (torch.isnan(costs) | invalid_infinity).any():
-            raise ValueError("cost_matrix contains NaN or an infinity incompatible with the optimization direction.")
-        if (torch.isfinite(costs) & ((costs < -limit) | (costs > limit))).any():
-            raise ValueError("floating cost_matrix entries exceed the float64 assignment arithmetic range.")
-    if maximize:
-        costs = -costs
-
-    column_for_row, failed = _assignment_core(costs, integer_costs, costs.new_tensor(sentinel))
-    if failed.any():
-        raise ValueError("cost_matrix is infeasible: no full assignment covers the smaller dimension.")
-
-    row_indices = torch.arange(size, device=costs.device).expand(batch_size, -1)
-    if transposed:
-        order = column_for_row.argsort(dim=1)
-        pairs = torch.stack((column_for_row.gather(1, order), row_indices.gather(1, order)), dim=2)
-    else:
-        pairs = torch.stack((row_indices, column_for_row), dim=2)
-    return pairs.reshape(*batch_shape, size, 2)
-
-
-def _assignment_core(costs: Tensor, integer_costs: bool, sentinel: Tensor) -> tuple[Tensor, Tensor]:
-    """Run batched tensor assignment with reusable work arrays."""
-    batch_size, size, width = costs.shape
-    if costs.device.type == "cpu" and batch_size == 1:
-        return _assignment_single_cpu(costs, integer_costs, sentinel)
-    u, v = costs.new_zeros((batch_size, size)), costs.new_zeros((batch_size, width))
-    row_for_column = torch.full((batch_size, width), -1, dtype=torch.long, device=costs.device)
-    column_for_row = row_for_column.new_full((batch_size, size), -1)
-    predecessor = torch.zeros_like(row_for_column)
-    visited = torch.zeros_like(row_for_column, dtype=torch.bool)
-    distance = costs.new_empty((batch_size, width))
-    batch_indices = torch.arange(batch_size, device=costs.device)
-    failed = torch.zeros(batch_size, dtype=torch.bool, device=costs.device)
-    current_column = row_for_column.new_zeros(batch_size)
-    cpu = costs.device.type == "cpu"
-    for root in range(size):
-        visited.zero_()
-        distance.copy_(sentinel)
-        current_row = row_for_column.new_full((batch_size,), root)
-        minimum = costs.new_zeros(batch_size)
-        active = ~failed
-        # At most root occupied columns precede a free column.
-        for _ in range(root + 1):
-            reduced = (
-                minimum.unsqueeze(1) + costs[batch_indices, current_row] - u.gather(1, current_row.unsqueeze(1)) - v
-            )
-            improved = active.unsqueeze(1) & ~visited & (reduced < distance)
-            distance = torch.where(improved, reduced, distance)
-            predecessor = torch.where(improved, current_row.unsqueeze(1), predecessor)
-            next_minimum, next_column = torch.where(visited, sentinel, distance).min(dim=1)
-            finite = next_minimum != sentinel if integer_costs else torch.isfinite(next_minimum)
-            failed |= active & ~finite
-            step = active & finite
-            minimum = torch.where(step, next_minimum, minimum)
-            current_column = torch.where(step, next_column, current_column)
-            columns = current_column.unsqueeze(1)
-            visited.scatter_(1, columns, visited.gather(1, columns) | step.unsqueeze(1))
-            next_row = row_for_column.gather(1, columns).squeeze(1)
-            active = step & (next_row >= 0)
-            current_row = next_row.clamp_min(0)
-            if cpu and not active.any():
-                break
-        failed |= active
-        valid = ~failed
-        # All shortest distances are absolute within this search. Apply their
-        # cumulative dual changes only once, after reaching a free column.
-        u[:, root] += torch.where(valid, minimum, 0)
-        change = torch.where(visited & valid.unsqueeze(1), minimum.unsqueeze(1) - distance, 0)
-        u.scatter_add_(1, row_for_column.clamp_min(0), torch.where(row_for_column >= 0, change, 0))
-        v -= change
-        augmenting = valid
-        for _ in range(root + 1):
-            columns = current_column.unsqueeze(1)
-            row = predecessor.gather(1, columns)
-            previous = column_for_row.gather(1, row).squeeze(1)
-            row_for_column.scatter_(
-                1, columns, torch.where(augmenting.unsqueeze(1), row, row_for_column.gather(1, columns))
-            )
-            column_for_row.scatter_(
-                1, row, torch.where(augmenting.unsqueeze(1), columns, column_for_row.gather(1, row))
-            )
-            augmenting &= row.squeeze(1) != root
-            current_column = previous.clamp_min(0)
-            if cpu and not augmenting.any():
-                break
-        failed |= augmenting
-    return column_for_row, failed
-
-
-def _assignment_single_cpu(costs: Tensor, integer_costs: bool, sentinel: Tensor) -> tuple[Tensor, Tensor]:
-    """Accumulate shortest-path distances and update duals once per augmentation."""
-    _, size, width = costs.shape
-    matrix = costs[0]
-    u, v = costs.new_zeros(size), costs.new_zeros(width)
-    row_for_column = torch.full((width,), -1, dtype=torch.long, device=costs.device)
-    column_for_row = row_for_column.new_full((size,), -1)
-    predecessor = torch.empty_like(row_for_column)
-    visited_columns = torch.zeros(width, dtype=torch.bool, device=costs.device)
-    distance = costs.new_empty(width)
-    failed = torch.zeros(1, dtype=torch.bool, device=costs.device)
-    for root in range(size):
-        visited_columns.zero_()
-        distance.copy_(sentinel)
-        current_row = root
-        current_column = 0
-        minimum = costs.new_zeros(())
-        visited_matched = False
-        while True:
-            reduced = minimum + matrix[current_row] - u[current_row] - v
-            improved = ~visited_columns & (reduced < distance)
-            distance.copy_(torch.where(improved, reduced, distance))
-            predecessor.copy_(torch.where(improved, current_row, predecessor))
-            minimum, next_column = torch.where(visited_columns, sentinel, distance).min(dim=0)
-            finite = minimum != sentinel if integer_costs else torch.isfinite(minimum)
-            if not finite:
-                failed.fill_(True)
-                return column_for_row.unsqueeze(0), failed
-            current_column = int(next_column)
-            current_row = int(row_for_column[current_column])
-            if current_row < 0:
-                break
-            visited_columns[current_column] = True
-            visited_matched = True
-        # Previously matched visited rows are reached via their matched
-        # columns. Only these rows and the root need a potential update.
-        u[root] += minimum
-        if not visited_matched:
-            # A first-step free column has distance minimum, so its column
-            # potential change is zero and the augmenting path has one edge.
-            row_for_column[current_column] = root
-            column_for_row[root] = current_column
-            continue
-        matched_rows = row_for_column[visited_columns]
-        matched_distances = distance[visited_columns]
-        u[matched_rows] += minimum - matched_distances
-        v[visited_columns] -= minimum - matched_distances
-        while True:
-            current_row = int(predecessor[current_column])
-            previous = int(column_for_row[current_row])
-            row_for_column[current_column] = current_row
-            column_for_row[current_row] = current_column
-            if current_row == root:
-                break
-            current_column = previous
-    return column_for_row.unsqueeze(0), failed
-
-
-# TorchScript is unsupported on Python 3.14+. The same tensor routines run
-# eagerly there, keeping the package's advertised Python support intact.
-if sys.version_info < (3, 14):
-    _assignment_single_cpu = torch.jit.script(_assignment_single_cpu)
-    _assignment_core = torch.jit.script(_assignment_core)
+    packed = _linear_sum_assignment_op(cost_matrix.detach().reshape(batch_size, rows, columns), maximize)
+    row_indices, col_indices = packed.reshape(2, *batch_shape, size).unbind(0)
+    return row_indices, col_indices
