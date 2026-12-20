@@ -173,14 +173,19 @@ class TestInference:
 
         assert result.loss == pytest.approx(0.25 * result.a.rmse.item() + 0.75 * result.b.mse.item())
 
-    def test_weighted_loss(self, config, tmp_path):
-        (tmp_path / "valid.csv").write_text("sequence,y\n" + "ACG,0\nACC,1\nACU,2\n" * 2)
+    @pytest.mark.parametrize("weights, smoothing", [([1.0, 2.0, 3.0], 0.0), ([0.0, 1.0, 0.0], 0.2)])
+    def test_weighted_loss(self, config, tmp_path, weights, smoothing):
+        (tmp_path / "valid.csv").write_text("sequence,y\n" + "ACG,0\nACU,2\nACC,1\n" * 2)
         config.data.validation = "valid.csv"
-        head = dict(num_labels=3, problem_type="multiclass", loss={"weight": [1.0, 2.0, 3.0]})
+        head = {
+            "num_labels": 3,
+            "problem_type": "multiclass",
+            "loss": {"weight": weights, "label_smoothing": smoothing},
+        }
         model_config = RnaBertConfig.from_pretrained(config.pretrained, num_labels=3, head=head)
         RnaBertForSequencePrediction(model_config).save_pretrained(config.pretrained)
         # The saved class weights take precedence over new defaults.
-        head["loss"] = {"weight": [1.0, 2.0, 9.0]}
+        head["loss"] = {"weight": [1.0, 2.0, 9.0], "label_smoothing": smoothing}
         model = RnaBertForSequencePrediction.from_pretrained(config.pretrained, head=head)
         model.save_pretrained(config.pretrained)
 

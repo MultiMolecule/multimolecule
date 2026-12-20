@@ -21,7 +21,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 from collections.abc import Mapping
 from functools import cached_property
@@ -33,7 +32,8 @@ import danling as dl
 import pyarrow as pa
 import torch
 from chanfig import FlatDict, NestedDict
-from danling import METRICS, MultiTaskMetrics, NestedTensor
+from danling import METRICS, MultiTaskMetrics
+from danling.runners import Loss
 from danling.runners.utils import RunnerMode
 from datasets import get_dataset_split_names
 from datasets.data_files import DataFilesDict, get_data_patterns
@@ -42,8 +42,10 @@ from transformers import AutoTokenizer
 
 from multimolecule import defaults
 from multimolecule.data import DATASETS, Dataset, no_collate
-from multimolecule.modules import MODELS, Criterion, ModelBase, MonoModel, PolyModel
-from multimolecule.tasks import Task, TaskType
+from multimolecule.modules import MODELS, ModelBase, MonoModel, PolyModel
+from multimolecule.modules.criterions.generic import loss_terms
+from multimolecule.modules.functional import scale_loss
+from multimolecule.tasks import Task
 
 from .config import Config, DataConfig
 from .registry import RUNNERS
@@ -81,6 +83,7 @@ class Runner(dl.Runner):
         self.datasets = datasets
         self.model = cast(ModelBase, MODELS.build(**network))
         self._loss_heads = network.heads
+        self._loss_types: dict[str, type[Loss]] = {}
         if isinstance(self.model, MonoModel) and not self.model.dense_input:
             self._loss_heads = {self.model.task: self.model.module.config.head}
         elif isinstance(self.model, PolyModel) or (
@@ -208,60 +211,31 @@ class Runner(dl.Runner):
     def evaluate_step(self, data: Mapping[str, Any]) -> tuple[Any, Tensor | None]:
         data = self.to_device(data)
         model = self.ema or self.model
-        with self._loss_batch(data) as batch, self.infer_context():
+        with self._loss_batch(data) as batch, self.infer_context(), loss_terms():
             output = model(**data)
-            loss = self._output_loss(output, required=False)
         if batch.weight != 0:
             self._update_metrics(output, data)
         for name, result in output.items():
-            head = self._loss_heads[name]
-            if result.loss is None or head.get("loss_weight") == 0:
+            terms = result.loss
+            if not isinstance(terms, Loss):
                 continue
-            count = self._loss_count(name, data[name]) if batch.weight is None else batch.weight
+            head = self._loss_heads[name]
+            weight = head.get("loss_weight")
+            self._loss_types[name] = type(terms)
+            result.loss = scale_loss(terms.value(), result.logits, weight)
+            if weight == 0:
+                continue
             meter = self.meters[f"loss/{name}"]
-            if count:
-                value = result.loss
-                if head.get("criterion") == "rmse":
-                    value = value.item() ** 2
-                meter.update(value, n=count)
-        return output, loss
-
-    def _loss_count(self, name: str, target: Tensor) -> float:
-        """Count the observations represented by a task's mean loss."""
-        head = self._loss_heads[name]
-        options = head.get("loss") or {}
-        if options.get("reduction") == "sum":
-            return 1
-        if isinstance(target, NestedTensor):
-            target = target.values()
-        if head["problem_type"] == TaskType.Regression:
-            return float(target.numel() - target.isnan().sum()) if options.get("ignore_nan", True) else target.numel()
-        ignore_index = options.get("ignore_index", -100)
-        valid = target.ne(ignore_index) if ignore_index is not None else torch.ones_like(target, dtype=torch.bool)
-        if head["problem_type"] == TaskType.MultiLabel:
-            valid = valid.all(-1)
-        if head["problem_type"] == TaskType.MultiClass and options.get("weight") is not None:
-            # The checkpoint can supply different weights from the serialized configuration.
-            model = self.ema.module if self.ema is not None else self.unwrap(self.model)
-            if isinstance(model, MonoModel):
-                task = model if model.dense_input else model.module
-                if not hasattr(task, "criterion"):
-                    level = head["type"].split(".", 1)[0]
-                    task = getattr(task, f"{level}_head")
-            else:
-                task = model.heads[name]
-            criterion = task.criterion
-            if isinstance(criterion, Criterion):
-                criterion = criterion.loss
-            return float(criterion.weight[target[valid]].sum())
-        return float(valid.sum())
+            if batch.weight != 0 and terms.active:
+                meter.update_total(terms.numerator, n=1 if terms.denominator is None else float(terms.denominator))
+        return output, self._output_loss(output, required=False)
 
     def get_epoch_result(self):
         result = super().get_epoch_result()
         if self.mode != RunnerMode.evaluate:
             return result
 
-        # Each task has its own denominator. Combine the losses after reducing all batches.
+        # Reduce each task over all observations before applying its weight.
         losses = []
         for name, head in self._loss_heads.items():
             key = f"loss/{name}"
@@ -271,9 +245,10 @@ class Runner(dl.Runner):
             if (head.get("loss") or {}).get("reduction") == "sum":
                 total = torch.as_tensor(self.meters[key].sum, dtype=torch.float64, device=self.all_reduce_device())
                 value = self._sum_loss_for_reporting(total).item()
-            if head.get("criterion") == "rmse":
-                value = math.copysign(math.sqrt(value), head.get("loss_weight") or 1)
-            losses.append(value)
+            # Reduce the global totals the way the criterion reduces a batch.
+            value = self._loss_types.get(name, Loss)(torch.as_tensor(value)).value().item()
+            weight = head.get("loss_weight")
+            losses.append(value if weight is None else weight * value)
         if losses:
             result.loss = sum(losses)
         return result

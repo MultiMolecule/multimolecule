@@ -25,9 +25,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from danling import NestedTensor
+from danling.runners import Loss
 from torch import Tensor, nn
 
-from .generic import _align_inputs
+from .generic import _align_inputs, reduced_loss
 from .registry import CRITERIONS
 
 if TYPE_CHECKING:
@@ -44,7 +45,7 @@ class BCEWithLogitsLoss(nn.BCEWithLogitsLoss):
         super().__init__(**loss_config)
         self.config = config
 
-    def forward(self, input: NestedTensor | Tensor, target: NestedTensor | Tensor) -> Tensor:
+    def forward(self, input: NestedTensor | Tensor, target: NestedTensor | Tensor) -> Tensor | Loss:
         if input.ndim == target.ndim + 1:
             input = input.squeeze(-1)
         input, target = _align_inputs(input, target)
@@ -54,5 +55,6 @@ class BCEWithLogitsLoss(nn.BCEWithLogitsLoss):
                 input = input[mask]
                 target = target[mask]
                 if target.numel() == 0 and self.reduction == "mean":
-                    return input.sum()
-        return super().forward(input, target.to(input.dtype))
+                    return reduced_loss(input.sum(), 0)
+        value = super().forward(input, target.to(input.dtype))
+        return reduced_loss(value, target.numel(), self.reduction)

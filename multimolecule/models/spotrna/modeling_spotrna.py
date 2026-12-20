@@ -39,6 +39,8 @@ from transformers.utils import TransformersKwargs
 from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
+from multimolecule.modules.criterions.generic import reduced_loss
+
 from .configuration_spotrna import SpotRnaConfig, SpotRnaModuleConfig
 
 
@@ -258,6 +260,7 @@ class SpotRnaModel(SpotRnaPreTrainedModel):
             pair_logits = logits[pair_mask]
             targets = labels[pair_mask].to(dtype=logits.dtype)
             loss = self.criterion(pair_logits, targets) if pair_logits.numel() else pair_logits.sum()
+            loss = reduced_loss(loss, targets.numel())
 
         return SpotRnaModelOutput(
             loss=loss,

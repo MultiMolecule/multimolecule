@@ -26,6 +26,7 @@ from danling import NestedTensor
 from torch.nn import functional as F
 
 from multimolecule.modules.criterions import MSELoss, RMSELoss
+from multimolecule.modules.criterions.generic import loss_terms
 from multimolecule.modules.heads.config import HeadConfig
 
 
@@ -95,10 +96,10 @@ class TestMSELoss:
         logits = torch.tensor([0.5, 1.2, 3.4])
         labels = torch.tensor([0.7, 1.0, 3.0])
 
-        loss = criterion(logits, labels)
-
         expected = torch.sqrt(torch.nn.functional.mse_loss(logits, labels))
-        torch.testing.assert_close(loss, expected)
+        torch.testing.assert_close(criterion(logits, labels), expected)
+        with loss_terms():
+            torch.testing.assert_close(criterion(logits, labels).value(), expected)
 
     def test_dtype_conversion(self):
         """Test that dtype conversion works correctly"""

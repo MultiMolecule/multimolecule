@@ -40,6 +40,7 @@ from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import preserve_batch_norm_stats
+from multimolecule.modules.criterions.generic import reduced_loss
 
 from .configuration_ufold import UfoldConfig
 
@@ -190,9 +191,9 @@ class UfoldModel(UfoldPreTrainedModel):
             labels = labels.to(device=logits.device, dtype=logits.dtype)
             labels = labels[:, :max_length, :max_length]
             valid_mask = _pair_mask(lengths, max_length, logits.device)
-            loss = F.binary_cross_entropy_with_logits(
-                logits[valid_mask], labels[valid_mask], pos_weight=self.pos_weight
-            )
+            targets = labels[valid_mask]
+            loss = F.binary_cross_entropy_with_logits(logits[valid_mask], targets, pos_weight=self.pos_weight)
+            loss = reduced_loss(loss, targets.numel())
 
         return UfoldModelOutput(
             loss=loss,

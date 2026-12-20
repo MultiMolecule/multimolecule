@@ -25,11 +25,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from danling import NestedTensor
+from danling.runners import Loss
+from danling.runners.loss import classification_loss
 from torch import Tensor, nn
 
 if TYPE_CHECKING:
     from ..heads.config import HeadConfig
 
+from .generic import _return_terms, reduced_loss
 from .registry import CRITERIONS
 
 
@@ -39,7 +42,7 @@ class CrossEntropyLoss(nn.CrossEntropyLoss):
         super().__init__(**config.loss_options())
         self.config = config
 
-    def forward(self, input: NestedTensor | Tensor, target: NestedTensor | Tensor) -> Tensor:
+    def forward(self, input: NestedTensor | Tensor, target: NestedTensor | Tensor) -> Tensor | Loss:
         if isinstance(input, NestedTensor) and not isinstance(target, NestedTensor):
             target = target[input.mask.bool()]
             input = input.concat
@@ -49,5 +52,7 @@ class CrossEntropyLoss(nn.CrossEntropyLoss):
         logits = input.reshape(-1, input.size(-1)).movedim(-1, 1)
         target = target.reshape(-1)
         if self.reduction == "mean" and not bool(target.ne(self.ignore_index).any()):
-            return logits[..., :0].sum()
+            return reduced_loss(logits[..., :0].sum(), 0)
+        if _return_terms.get():
+            return classification_loss(self, logits, target)
         return super().forward(logits, target)

@@ -26,6 +26,7 @@ from collections.abc import Callable
 
 import torch
 from danling import NestedTensor
+from danling.runners import Loss
 from torch import Tensor, nn
 from torch.nn import functional as F
 from transformers.processing_utils import Unpack
@@ -34,16 +35,16 @@ from transformers.utils import TransformersKwargs
 
 def compute_loss(
     criterion: Callable, logits: Tensor, labels: Tensor | None, loss_weight: float | None
-) -> Tensor | None:
+) -> Tensor | Loss | None:
     """Compute the task loss and apply its weight after task inference."""
     if labels is None:
         return None
     return scale_loss(criterion(logits, labels), logits, loss_weight)
 
 
-def scale_loss(loss: Tensor, logits: Tensor, loss_weight: float | None) -> Tensor:
+def scale_loss(loss: Tensor | Loss, logits: Tensor, loss_weight: float | None) -> Tensor | Loss:
     """Scale an existing task loss, including losses computed by external models."""
-    if loss_weight is None:
+    if isinstance(loss, Loss) or loss_weight is None:
         return loss
     if loss_weight == 0 and loss.ndim == 0:
         # A disabled task may have no valid targets. Keep its zero loss differentiable.

@@ -22,16 +22,44 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 from warnings import warn
 
+import torch
 from danling import NestedTensor
+from danling.runners import Loss
 from torch import Tensor, nn
 
 if TYPE_CHECKING:
     from ..heads.config import HeadConfig
 
 from .registry import CRITERIONS
+
+_return_terms = ContextVar("return_loss_terms", default=False)
+
+
+@contextmanager
+def loss_terms():
+    """Request additive loss contributions for a validation forward."""
+    token = _return_terms.set(True)
+    try:
+        yield
+    finally:
+        _return_terms.reset(token)
+
+
+def reduced_loss(value: Tensor, count: int, reduction: str = "mean") -> Tensor | Loss:
+    """Report a scalar mean with its effective count, or a sum without a denominator."""
+    if not _return_terms.get():
+        return value
+    if reduction == "sum":
+        return Loss(value)
+    # An unnormalized batch total can exceed the range of its mean.
+    if value.dtype in (torch.float16, torch.bfloat16):
+        value = value.float()
+    return Loss(value * count if count else value.new_zeros(()), count)
 
 
 def _align_inputs(
@@ -64,7 +92,7 @@ class Criterion(nn.Module):
                 for name, value in weights.items():
                     self.loss.register_buffer(name, value)
 
-    def forward(self, logits: Tensor | NestedTensor, labels: Tensor | NestedTensor) -> Tensor | None:
+    def forward(self, logits: Tensor | NestedTensor, labels: Tensor | NestedTensor) -> Tensor | Loss | None:
         if labels is None:
             return None
         if self.problem_type is None:

@@ -25,12 +25,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from danling import NestedTensor
+from danling.runners import Loss
 from torch import Tensor, nn
 
 if TYPE_CHECKING:
     from ..heads.config import HeadConfig
 
-from .generic import _align_inputs
+from .generic import _align_inputs, reduced_loss
 from .registry import CRITERIONS
 
 
@@ -44,7 +45,7 @@ class MultiLabelSoftMarginLoss(nn.MultiLabelSoftMarginLoss):
         super().__init__(**loss_config)
         self.config = config
 
-    def forward(self, input: NestedTensor | Tensor, target: NestedTensor | Tensor) -> Tensor:
+    def forward(self, input: NestedTensor | Tensor, target: NestedTensor | Tensor) -> Tensor | Loss:
         input, target = _align_inputs(input, target)
         if self.ignore_index is not None:
             mask = (target != self.ignore_index).all(dim=-1)
@@ -52,5 +53,6 @@ class MultiLabelSoftMarginLoss(nn.MultiLabelSoftMarginLoss):
                 input = input[mask]
                 target = target[mask]
                 if target.numel() == 0 and self.reduction == "mean":
-                    return input.sum()
-        return super().forward(input, target.to(input.dtype))
+                    return reduced_loss(input.sum(), 0)
+        value = super().forward(input, target.to(input.dtype))
+        return reduced_loss(value, target.numel() // target.size(-1), self.reduction)

@@ -40,6 +40,7 @@ from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import preserve_batch_norm_stats
+from multimolecule.modules.criterions.generic import reduced_loss
 
 from .configuration_bpfold import BpfoldConfig
 
@@ -230,7 +231,8 @@ class BpfoldModel(BpfoldPreTrainedModel):
             labels = labels.to(device=logits.device, dtype=logits.dtype)
             max_length = logits.size(-1)
             labels = labels[:, :max_length, :max_length]
-            loss = self.criterion(logits[valid_mask], labels[valid_mask])
+            targets = labels[valid_mask]
+            loss = reduced_loss(self.criterion(logits[valid_mask], targets), targets.numel())
 
         return BpfoldModelOutput(
             loss=loss,
