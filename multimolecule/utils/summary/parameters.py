@@ -38,10 +38,8 @@ def count_parameters(
             Default to True.
         unique (bool, optional): Whether to count only unique parameters.
             Default to True.
-        format_spec (str, optional): A format specifier to format the output.
-            If is None, the number of parameters is returned as an int.
-            If is not None, the number of parameters is returned as a str formatted according to the format specifier.
-            Default to None.
+        format_spec (str, optional): Format specifier for a string result. If omitted,
+            returns an int.
 
     Returns:
         int | str: The number of parameters in the model, according to the criteria specified by `trainable` and
@@ -69,19 +67,11 @@ def count_parameters(
         '25,557,032'
     """
 
-    if unique:
-        unique_parameters = set()
-        num_parameters = 0
-        for p in model.parameters():
-            if p.data_ptr() in unique_parameters:
-                continue
-            if (trainable and p.requires_grad) or not trainable:
-                unique_parameters.add(p.data_ptr())
-                num_parameters += p.numel()
-    elif trainable:
-        num_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    else:
-        num_parameters = sum(p.numel() for p in model.parameters())
+    num_parameters = sum(
+        parameter.numel()
+        for _, parameter in model.named_parameters(remove_duplicate=unique)
+        if not trainable or parameter.requires_grad
+    )
     if format_spec is not None:
         return format(num_parameters, format_spec)
     return num_parameters
