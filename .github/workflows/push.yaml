@@ -101,10 +101,12 @@ jobs:
       id-token: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - &checkout-source
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v6
+      - &setup-build-python
+        uses: actions/setup-python@v6
         with:
           python-version: 3.x
           cache: "pip"
@@ -112,9 +114,11 @@ jobs:
             requirements.txt
             pyproject.toml
             setup.py
-      - name: Install dependencies for building
+      - &install-build-deps
+        name: Install dependencies for building
         run: pip install wheel setuptools_scm
-      - name: build package
+      - &build-package
+        name: build package
         run: python setup.py sdist bdist_wheel
       - name: create release
         uses: "marvinpinto/action-automatic-releases@latest"
@@ -133,21 +137,10 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v6
-        with:
-          python-version: 3.x
-          cache: "pip"
-          cache-dependency-path: |
-            requirements.txt
-            pyproject.toml
-            setup.py
-      - name: Install dependencies for building
-        run: pip install wheel setuptools_scm
-      - name: build package
-        run: python setup.py sdist bdist_wheel
+      - *checkout-source
+      - *setup-build-python
+      - *install-build-deps
+      - *build-package
       - name: create release
         uses: "marvinpinto/action-automatic-releases@latest"
         with:
