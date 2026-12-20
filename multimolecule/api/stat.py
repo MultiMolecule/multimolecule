@@ -43,20 +43,16 @@ class Result(NestedDict):
 def get_result_stat(experiment_root: str, remove_empty: bool = True) -> list[Result]:
     results = []
     for root, _, files in tqdm(os.walk(experiment_root)):
-        if "run.log" not in files:
+        if "trainer.yaml" not in files and "run.log" not in files:
             continue
-        if "best.json" not in files:
-            if remove_empty:
-                shutil.rmtree(root)
-            continue
-        best = NestedDict.from_json(os.path.join(root, "best.json"))
+        best = NestedDict.from_json(os.path.join(root, "best.json")) if "best.json" in files else NestedDict()
         if "index" not in best:
-            if remove_empty:
+            if remove_empty and "run.log" in files:
                 shutil.rmtree(root)
             continue
         config = NestedDict.from_yaml(os.path.join(root, "trainer.yaml"))
-        pretrained = config.pretrained.split("/")[-1]
-        result = Result(id=best.id, pretrained=pretrained, seed=config.seed)
+        pretrained = config.get("network.backbone.sequence.name") or config.pretrained
+        result = Result(id=best.id, pretrained=os.path.basename(os.path.normpath(pretrained)), seed=config.seed)
         validation = best.get("validation", best.get("val", NestedDict()))
         test = best.get("test", NestedDict())
         result.validation = NestedDict(

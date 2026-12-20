@@ -24,7 +24,7 @@ from datasets.data_files import SPLIT_KEYWORDS, Split
 TRAIN_SPLITS = tuple(SPLIT_KEYWORDS[Split.TRAIN])
 VALIDATION_SPLITS = tuple(SPLIT_KEYWORDS[Split.VALIDATION])
 TEST_SPLITS = tuple(SPLIT_KEYWORDS[Split.TEST])
-INFERENCE_SPLITS = ("inf", "inference")
+INFERENCE_SPLITS = ("infer", "inference", "inf")
 DATASET_SPLITS = TRAIN_SPLITS + VALIDATION_SPLITS + TEST_SPLITS + INFERENCE_SPLITS
 ID_COL_NAMES = ["id", "idx", "index"]
 SEQUENCE_COL_NAMES = ["input_ids", "sequence", "seq"]

@@ -17,12 +17,12 @@ date: 2025-06-12
 | `mmevaluate` | [`evaluate`][multimolecule.api.evaluate] | 强制 `config.training = False`。      |
 | `mminfer`    | [`infer`][multimolecule.api.infer]       | 将预测结果写入 `config.result_path`。 |
 
-每个命令都通过 [Chanfig](https://chanfig.danling.org) 解析参数。
-默认配置文件是当前工作目录下的 `config.yaml`；
-命令行参数会覆盖单个字段：
+通过 `--config` 指定配置文件。[Chanfig](https://chanfig.danling.org) 会将命令行指定的值应用到对应字段。
 
 ```shell
-mmtrain optim.lr=2e-4 epochs=5 data.root=data/my-task
+mmtrain --config config.yaml --optim.lr 2e-4 --epochs 5 --data.root data/my-task
+mmevaluate --config run/trainer.yaml --checkpoint run/checkpoints/best.pth
+mminfer --config run/trainer.yaml --checkpoint run/checkpoints/best.pth --data.infer samples.csv
 ```
 
 `mminfer` 在 `result_path` 未显式设置时默认写入 `./result.json`，并发出 `RuntimeWarning`。
@@ -53,9 +53,7 @@ config = Config(
 train(config)
 ```
 
-`train` / `evaluate` / `infer` 始终对传入的 config 执行 `Config.parse`，
-因此 `config.yaml`（如果存在）和命令行覆盖仍会被应用。
-将 `config=None` 表示从空 `Config` 开始，完全依赖 YAML 文件加上命令行参数。
+`train`、`evaluate` 和 `infer` 都会对传入的配置执行 `Config.parse`，并应用命令行参数。
 
 如果想完全绕过 CLI 编排（不打印 banner、不进入 [`dl.debug`][danling.debug] 上下文、不集成 NNI），
 可以直接通过 [`RUNNERS`][multimolecule.runner.registry.RUNNERS] 构建 runner —— 详见
@@ -63,8 +61,8 @@ train(config)
 
 ## 可选标志
 
-- `debug=true` —— 在 [`dl.debug`][danling.debug] 上下文中运行，打印更详细的追踪信息。
-- `nni=true` —— 通过 `nni.get_next_parameter()` 读取超参并合并到 config；需要安装 `nni` 包。
+- `--debug true` —— 在 [`dl.debug`][danling.debug] 上下文中运行，打印更详细的追踪信息。
+- `--nni true` —— 通过 `nni.get_next_parameter()` 读取超参并合并到 config；需要安装 `nni` 包。
 
 ## 结果汇总
 
@@ -72,5 +70,5 @@ train(config)
 生成 CSV 汇总。作为脚本运行：
 
 ```shell
-python -m multimolecule.api.stat experiment_root=experiments out_path=result.csv
+python -m multimolecule.api.stat --experiment_root experiments --out_path result.csv
 ```

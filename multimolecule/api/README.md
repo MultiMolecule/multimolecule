@@ -17,11 +17,13 @@ way and expose `train`, `evaluate`, and `infer` as both Python functions and con
 | `mmevaluate` | [`evaluate`][multimolecule.api.evaluate] | Forces `config.training = False`.           |
 | `mminfer`    | [`infer`][multimolecule.api.infer]       | Writes predictions to `config.result_path`. |
 
-Each command parses arguments through [Chanfig](https://chanfig.danling.org). The default config file is `config.yaml`
-in the current working directory; CLI arguments override individual fields:
+Pass the configuration file with `--config`. [Chanfig](https://chanfig.danling.org) applies command-line overrides
+to the selected fields.
 
 ```shell
-mmtrain optim.lr=2e-4 epochs=5 data.root=data/my-task
+mmtrain --config config.yaml --optim.lr 2e-4 --epochs 5 --data.root data/my-task
+mmevaluate --config run/trainer.yaml --checkpoint run/checkpoints/best.pth
+mminfer --config run/trainer.yaml --checkpoint run/checkpoints/best.pth --data.infer samples.csv
 ```
 
 `mminfer` defaults `result_path` to `./result.json` and emits a `RuntimeWarning` if the field is not set explicitly.
@@ -52,9 +54,8 @@ config = Config(
 train(config)
 ```
 
-`train` / `evaluate` / `infer` always run `Config.parse` on the provided config, so `config.yaml` (when present) and
-CLI overrides are still applied. Pass `config=None` to start from an empty `Config` and rely entirely on the YAML
-file plus CLI arguments.
+`train`, `evaluate`, and `infer` apply `Config.parse` to the supplied configuration, including any command-line
+overrides.
 
 To bypass the CLI orchestration entirely (no banner, no [`dl.debug`][danling.debug] context, no NNI integration),
 build the runner directly through [`RUNNERS`][multimolecule.runner.registry.RUNNERS] — see the [runner](../runner)
@@ -62,8 +63,8 @@ page.
 
 ## Optional Flags
 
-- `debug=true` — wrap the run in [`dl.debug`][danling.debug] for verbose tracing.
-- `nni=true` — read hyperparameters from `nni.get_next_parameter()` and merge them into the config; requires the
+- `--debug true` — wrap the run in [`dl.debug`][danling.debug] for verbose tracing.
+- `--nni true` — read hyperparameters from `nni.get_next_parameter()` and merge them into the config; requires the
   `nni` package.
 
 ## Result Aggregation
@@ -72,5 +73,5 @@ page.
 CSV summary. Run as a script:
 
 ```shell
-python -m multimolecule.api.stat experiment_root=experiments out_path=result.csv
+python -m multimolecule.api.stat --experiment_root experiments --out_path result.csv
 ```

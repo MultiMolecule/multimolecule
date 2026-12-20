@@ -90,8 +90,13 @@ runner.train()
 - 任务类型：binary、multiclass、multilabel 或 regression
 - 标签或类别数
 
-runner 使用这些任务元数据将兼容的预测头加入 `network.heads`。
-已有的 head 设置会被保留，因此你仍然可以在 config 中覆盖 head 的 dropout、hidden size 等选项。
+选列时使用原始列名。标签列默认保留原名。
+`data.column_names_map` 只对各分片中实际存在的列改名。
+`data.tasks`、`data.discrete_map` 和 `network.heads` 都使用最终列名。
+Runner 根据推断出的任务补齐未指定的预测头设置。
+
+训练时，Runner 将实际使用的 `data.tasks` 和 `data.discrete_map` 保存到 `trainer.yaml` 和检查点。
+独立评估加载这份配置即可沿用训练时的类别编号，显式设置优先。
 
 ## 模型构建
 
@@ -120,18 +125,20 @@ Runner 的 metrics 由 `danling.METRICS` 构建，需要 DanLing `>=0.4.0`。
 
 ## 检查点与 EMA
 
-Runner 继承 DanLing 的检查点流程。恢复源按以下顺序选择，使用第一个被设置的键：
-
-1. `checkpoint` —— 完整状态的检查点路径。
-2. `resume: true` —— 自动发现后端最新的检查点。
+训练时，`checkpoint` 恢复完整训练状态。未指定路径时，`resume: true` 自动选取最新检查点。
+评估和推理时，`checkpoint` 只加载模型权重，有 EMA 时优先加载平均权重。使用训练导出的 `trainer.yaml` 可沿用训练时的标签编号。
 
 可选的指数滑动平均（EMA）通过下列配置启用：
 
 ```yaml
 ema:
   enabled: true
-  beta: 0.9999
+  decay: 0.9999
+  warmup: true
   update_every: 8
+  use_buffers: false
 ```
 
-启用 EMA 时，评估和推理使用 EMA 模型。
+DanLing 使用 PyTorch 原生的 `AveragedModel` 管理平均权重。EMA 默认关闭。启用后，评估、推理和模型导出使用平均权重。
+第一次成功更新时复制模型，之后在第 9、17 步等每隔 8 个优化步更新一次。预热时衰减系数为
+`min(decay, 1 - step ** (-2/3))`，设置 `warmup: false` 可改为固定衰减。完整检查点会恢复在线权重、平均权重和更新进度。

@@ -91,8 +91,12 @@ standard Hugging Face data-file patterns.
 - task type: binary, multiclass, multilabel, or regression
 - number of labels or classes
 
-The runner uses that task metadata to add compatible heads to `network.heads`. Existing head settings are preserved,
-so you can still override head dropout, hidden size, or other head-specific options in the config.
+Select columns by their source names. Labels keep their names by default.
+`data.column_names_map` renames only columns present in each split. Use the final names in
+`data.tasks`, `data.discrete_map`, and `network.heads`. The runner fills in missing head settings from the inferred tasks.
+
+Training saves the resolved `data.tasks` and `data.discrete_map` in `trainer.yaml` and the checkpoint.
+Reuse that configuration for evaluation to keep the training label IDs. Explicit settings take precedence.
 
 ## Model Construction
 
@@ -123,18 +127,23 @@ This keeps training cheap while avoiding approximate validation metrics for scor
 
 ## Checkpoints And EMA
 
-The runner inherits DanLing's checkpoint flow. The resume source is selected by the first key that is set, in order:
-
-1. `checkpoint` — full-state checkpoint path.
-2. `resume: true` — discover the latest backend checkpoint automatically.
+During training, `checkpoint` restores the full training state. Without an explicit path, `resume: true`
+selects the latest checkpoint. For evaluation and inference, `checkpoint` loads only model weights, preferring
+EMA weights when available. Use the saved `trainer.yaml` to retain training label IDs.
 
 Optional exponential moving average can be enabled with:
 
 ```yaml
 ema:
   enabled: true
-  beta: 0.9999
+  decay: 0.9999
+  warmup: true
   update_every: 8
+  use_buffers: false
 ```
 
-When EMA is enabled, evaluation and inference use the EMA model.
+DanLing manages a PyTorch `AveragedModel`. EMA is disabled by default. When enabled,
+evaluation, inference and model-only exports use its weights. The first successful
+optimizer step copies the model. At steps 9, 17 and every eight steps thereafter,
+the decay is `min(decay, 1 - step ** (-2/3))`. Set `warmup: false` for fixed decay.
+Full checkpoints restore both models and the update schedule.

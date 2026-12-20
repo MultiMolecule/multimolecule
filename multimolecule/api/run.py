@@ -25,6 +25,7 @@ import importlib
 import os
 import sys
 import warnings
+from contextlib import closing
 from typing import Any, cast
 
 import danling as dl
@@ -74,14 +75,14 @@ def prepare_config(config: Config | None = None, *, training: bool | None = None
     r"""
     Parse, finalize, and apply runtime side-effects to a runner [`Config`][multimolecule.runner.Config].
 
-    Reads `config.yaml` from the current working directory (warning if missing) and applies CLI overrides via
+    Reads the file supplied with `--config` and applies CLI overrides via
     [`Config.parse`][danling.RunnerConfig], then forces `config.training` if requested, runs the
     [`dynamic_import`][multimolecule.api.run.dynamic_import] hook, applies CUDA precision flags
     (`allow_tf32`, `reduced_precision_reduction`), and merges NNI hyperparameters when `config.nni` is truthy.
 
     Args:
         config: Optional pre-built configuration. When `None`, a fresh `Config()` is created and populated
-            entirely from `config.yaml` plus CLI arguments.
+            from the specified config file and CLI arguments.
         training: When set, overrides `config.training` after parsing — used by the `mmtrain` / `mmevaluate` /
             `mminfer` entry points to flip training mode without requiring a YAML edit.
 
@@ -94,17 +95,16 @@ def prepare_config(config: Config | None = None, *, training: bool | None = None
     if parsed_config is None:
         raise ValueError("Failed to parse config")
     config = cast(Config, parsed_config)
+    config.pop("config", None)
     if training is not None:
         config.training = training
     config.interpolate()
     dynamic_import(config.pretrained)
 
-    if config.allow_tf32:
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cuda.matmul.allow_tf32 = True
-    if config.reduced_precision_reduction:
-        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = True
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
+    torch.backends.cudnn.allow_tf32 = config.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = config.allow_tf32
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = config.reduced_precision_reduction
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = config.reduced_precision_reduction
     if config.get("nni", False):
         nni_import.check()
         config.merge(nni.get_next_parameter())
@@ -127,8 +127,7 @@ def train(config: Config | None = None) -> Any:
     """
     print_banner()
     config = prepare_config(config, training=True)
-    with dl.debug(config.get("debug", False)):
-        runner = RUNNERS.build(config)
+    with dl.debug(config.get("debug", False)), closing(RUNNERS.build(config)) as runner:
         print(runner)
         return runner.train()
 
@@ -147,11 +146,11 @@ def evaluate(config: Config | None = None) -> Any:
     """
     print_banner()
     config = prepare_config(config, training=False)
-    runner = RUNNERS.build(config)
-    print(runner)
-    result = runner.evaluate()
-    print(result)
-    return result
+    with closing(RUNNERS.build(config)) as runner:
+        print(runner)
+        result = runner.evaluate()
+        print(result)
+        return result
 
 
 def infer(config: Config | None = None) -> Any:
@@ -171,8 +170,20 @@ def infer(config: Config | None = None) -> Any:
     if "result_path" not in config:
         config.result_path = os.path.join(os.getcwd(), "result.json")
         warnings.warn("`result_path` is not specified, defaulting to `result.json`.", RuntimeWarning, stacklevel=2)
-    runner = RUNNERS.build(config)
-    print(runner)
-    result = runner.infer()
-    runner.save(result, config.result_path)
-    return result
+    with closing(RUNNERS.build(config)) as runner:
+        print(runner)
+        result = runner.infer()
+        runner.save(result, config.result_path)
+        return result
+
+
+def mmtrain() -> None:
+    train()
+
+
+def mmevaluate() -> None:
+    evaluate()
+
+
+def mminfer() -> None:
+    infer()

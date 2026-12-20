@@ -21,12 +21,14 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
 import chanfig
 import danling as dl
+from danling.runners.config import EmaConfig as DanLingEmaConfig
+from danling.runners.config import OptimizerConfig as DanLingOptimizerConfig
+from danling.runners.config import SchedulerConfig as DanLingSchedulerConfig
 
 DEFAULT_TRAIN_EPOCHS: int = 20
 
@@ -47,8 +49,6 @@ class DataConfig(chanfig.Config):
             Training split file (local) or split name (Hugging Face).
         validation:
             Validation split file (local) or split name (Hugging Face).
-
-            `valid` and `val` are accepted as aliases for compatibility with third-party configs.
         valid:
             Alias for `validation`.
         val:
@@ -77,7 +77,6 @@ class DataConfig(chanfig.Config):
             Maximum sequence length in tokens.
         ratio:
             Optional sub-sampling fraction (float in `(0, 1]`) or row count (int) applied to training splits only.
-            Useful for smoke tests.
     """
 
     root: str = "."
@@ -123,15 +122,14 @@ class NetworkConfig(chanfig.Config):
     `network.backbone.sequence` is the only required sub-tree; the runner populates `backbone.sequence.name` and
     `backbone.sequence.use_pretrained` from top-level `pretrained` / `use_pretrained` when those keys are not already
     set. One head is added to `network.heads` for each task inferred from the dataset labels, with user-provided
-    head settings (e.g. `dropout`, `hidden_size`) preserved through merge-without-overwrite.
+    head settings (e.g. `dropout`, `hidden_size`) preserved.
 
     Args:
         backbone:
             Backbone configuration. Must contain a `sequence` sub-dict whose `name` resolves to a Hugging Face
             model identifier or a local path loadable as a [`MultiMoleculeModel`][multimolecule.MultiMoleculeModel].
         heads:
-            Per-task head configuration. Each entry is merged with the task metadata
-            (`num_labels` / `problem_type` / `type`) inferred from `data.label_cols`.
+            Head settings keyed by final label names. Explicit settings override inferred task metadata.
         neck:
             Optional neck applied between backbone and heads.
     """
@@ -148,7 +146,7 @@ class NetworkConfig(chanfig.Config):
             self.heads = chanfig.NestedDict()
 
 
-class OptimConfig(chanfig.Config):
+class OptimConfig(DanLingOptimizerConfig):
     r"""
     Optimizer configuration.
 
@@ -173,7 +171,7 @@ class OptimConfig(chanfig.Config):
     pretrained_ratio: float | None = None
 
 
-class SchedulerConfig(chanfig.Config):
+class SchedulerConfig(DanLingSchedulerConfig):
     r"""
     Learning rate scheduler configuration.
 
@@ -191,37 +189,16 @@ class SchedulerConfig(chanfig.Config):
     final_lr: float = 0.0
 
 
-class EmaConfig(chanfig.Config):
-    r"""
-    Exponential moving average configuration.
+class EmaConfig(DanLingEmaConfig):
+    """Warm up the EMA decay and sample weights every eight optimizer steps.
 
-    When `enabled`, the runner instantiates an `ema_pytorch.EMA` wrapper around the trained model and uses it for
-    evaluation and inference. Remaining fields are forwarded to `EMA` unchanged.
-
-    Args:
-        enabled:
-            Whether EMA is active.
-        coerce_dtype:
-            Coerce EMA weights to the online model's dtype.
-        beta:
-            EMA decay.
-        update_after_step:
-            Skip EMA updates until this many optimizer steps have elapsed.
-        update_every:
-            Run an EMA update once every N optimizer steps.
-        update_model_with_ema_every:
-            If set, periodically copy EMA weights back onto the online model.
-        update_model_with_ema_beta:
-            Mixing factor for the periodic EMA-to-online copy.
+    >>> ema = Config({"ema.enabled": True}).ema
+    >>> ema.warmup, ema.update_every, ema.decay
+    (True, 8, 0.9999)
     """
 
-    enabled: bool = False
-    coerce_dtype: bool = True
-    beta: float = 0.9999
-    update_after_step: int = 0
-    update_every: int = 8
-    update_model_with_ema_every: int | None = None
-    update_model_with_ema_beta: float = 0.0
+    warmup: bool = True
+    update_every: int | float = 8
 
 
 class Config(dl.RunnerConfig):
@@ -239,15 +216,15 @@ class Config(dl.RunnerConfig):
             Base random seed.
         training:
             When `False`, training splits are ignored and the runner is usable for evaluation/inference. Set
-            automatically by the `mmtrain` / `mmevaluate` / `mminfer` entry points in `multimolecule.apis.run`.
+            automatically by the `mmtrain` / `mmevaluate` / `mminfer` entry points in `multimolecule.api.run`.
         runner:
             Registry key resolved through [`RUNNERS`][multimolecule.runner.registry.RUNNERS].
         platform:
             Alias for `stack`. When set, the value is copied into `self.stack` during `__post_init__`. Accepts the
             same values as DanLing's stack selector (`ddp`, `torch`, `parallel`, `deepspeed`, ...).
         pretrained:
-            Pretrained backbone identifier (Hugging Face Hub repo or local path). Copied into
-            `network.backbone.sequence.name` when that key is not already set.
+            Tokenizer source (Hugging Face Hub repo or local path). Also used for the backbone unless
+            `network.backbone.sequence.name` is set. If omitted, the tokenizer uses the backbone source.
         use_pretrained:
             When `False`, build the architecture from the pretrained config but reinitialise weights from scratch.
         steps:
@@ -291,7 +268,7 @@ class Config(dl.RunnerConfig):
     network: NetworkConfig
     optim: OptimConfig
     sched: SchedulerConfig
-    ema: EmaConfig
+    ema: EmaConfig = EmaConfig()
 
     allow_tf32: bool = True
     reduced_precision_reduction: bool = False
@@ -314,10 +291,6 @@ class Config(dl.RunnerConfig):
             self.sched = SchedulerConfig()
         elif not isinstance(self.sched, SchedulerConfig):
             self.sched = SchedulerConfig(self.sched)
-        if "ema" not in self:
-            self.ema = EmaConfig()
-        elif not isinstance(self.ema, EmaConfig):
-            self.ema = EmaConfig(self.ema)
         if self.platform is not None and "stack" not in self:
             self.stack = self.platform
 
@@ -327,24 +300,23 @@ class Config(dl.RunnerConfig):
             self.epochs = DEFAULT_TRAIN_EPOCHS
 
         sequence_config = self.network.backbone.setdefault("sequence", chanfig.NestedDict())
-        if self.pretrained is not None and "name" not in sequence_config:
-            sequence_config.name = self.pretrained
-        if "use_pretrained" not in sequence_config:
-            sequence_config.use_pretrained = self.use_pretrained
-        if self.pretrained is None and "name" not in sequence_config:
+        pretrained = self.pretrained or sequence_config.get("name")
+        if pretrained is None:
             raise ValueError("Either `pretrained` or `network.backbone.sequence.name` must be specified")
+        sequence_config.setdefault("name", pretrained)
+        sequence_config.setdefault("use_pretrained", self.use_pretrained)
         if "data" not in self:
             raise ValueError("`data` must be specified")
-        if "name" not in self:
-            self.name = self.get_name(self.pretrained or sequence_config.name)
+        if self.get("name") is None:
+            self.name = self.get_name(pretrained)
 
     def get_name(self, pretrained: str) -> str:
-        if os.path.exists(pretrained):
-            path = Path(pretrained)
-            if path.is_file():
-                pretrained = str(path.relative_to(path.parents[1]).with_suffix(""))
-            else:
-                pretrained = path.stem
+        path = Path(pretrained)
+        if path.is_file():
+            path = path.absolute()
+            pretrained = f"{path.parent.name}/{path.stem}"
+        elif path.is_dir():
+            pretrained = path.stem
         name = pretrained.replace("/", "--")
         if self.get("optim"):
             name += f"-{self.optim.lr}@{self.optim.get('type', 'no')}"
