@@ -29,14 +29,9 @@ from ..configuration_utils import PreTrainedConfig
 
 class BpNetConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`BpNetModel`][multimolecule.models.BpNetModel]. It is used to instantiate a BPNet model according to the specified
-    arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a similar
-    configuration to that of the BPNet [BPNet-OSKN](https://zenodo.org/records/4294904) architecture.
+    Configuration for [`BpNetModel`][multimolecule.models.BpNetModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the BPNet [BPNet-OSKN](https://zenodo.org/records/4294904) architecture.
 
     BPNet predicts a single base-resolution signal task whose output is factorized into two terminal branches that
     share the dilated-convolution backbone:
@@ -74,11 +69,8 @@ class BpNetConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import BpNetConfig, BpNetModel
-        >>> # Initializing a BPNet multimolecule/bpnet style configuration
         >>> configuration = BpNetConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/bpnet style configuration
         >>> model = BpNetModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

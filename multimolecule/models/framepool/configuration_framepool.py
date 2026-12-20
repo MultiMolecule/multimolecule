@@ -27,15 +27,10 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class FramepoolConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`FramepoolModel`][multimolecule.models.FramepoolModel]. It is used to instantiate a Framepool model according to
-    the specified arguments, defining the model architecture. Instantiating a configuration with the defaults will
-    yield a similar configuration to that of the Framepool ``combined_residual`` architecture released with the
-    [Karollus et al., 2021](https://doi.org/10.1371/journal.pcbi.1008982) paper.
+    Configuration for [`FramepoolModel`][multimolecule.models.FramepoolModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the Framepool ``combined_residual`` architecture released with the [Karollus et al.,
+    2021](https://doi.org/10.1371/journal.pcbi.1008982) paper.
 
     Args:
         vocab_size:
@@ -87,11 +82,8 @@ class FramepoolConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import FramepoolConfig, FramepoolModel
-        >>> # Initializing a Framepool combined_residual style configuration
         >>> configuration = FramepoolConfig()
-        >>> # Initializing a model (with random weights) from the configuration
         >>> model = FramepoolModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

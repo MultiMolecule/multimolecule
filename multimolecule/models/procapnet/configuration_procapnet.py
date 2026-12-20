@@ -29,15 +29,10 @@ from ..configuration_utils import PreTrainedConfig
 
 class ProCapNetConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`ProCapNetModel`][multimolecule.models.ProCapNetModel]. It is used to instantiate a ProCapNet model according to
-    the specified arguments, defining the model architecture. Instantiating a configuration with the defaults will
-    yield a similar configuration to that of the published ProCapNet
-    [K562 PRO-cap](https://www.encodeproject.org/experiments/ENCSR261KBX/) architecture.
+    Configuration for [`ProCapNetModel`][multimolecule.models.ProCapNetModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the published ProCapNet [K562 PRO-cap](https://www.encodeproject.org/experiments/ENCSR261KBX/)
+    architecture.
 
     ProCapNet predicts the base-resolution PRO-cap transcription-initiation signal whose output is factorized into two
     terminal branches that share the dilated-convolution backbone:
@@ -79,11 +74,8 @@ class ProCapNetConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import ProCapNetConfig, ProCapNetModel
-        >>> # Initializing a ProCapNet style configuration
         >>> configuration = ProCapNetConfig()
-        >>> # Initializing a model (with random weights) from the configuration
         >>> model = ProCapNetModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import torch
 from danling import NestedTensor
@@ -31,27 +31,25 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import ModelOutput, TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import SequencePredictionHead
+from multimolecule.modules.functional import compute_loss, one_hot_embeddings
 
+from ..configuration_utils import output_channel_names
 from ..modeling_outputs import SequencePredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_deepsea import DeepSeaConfig
 
 
 class DeepSeaPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = DeepSeaConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
+    _input_embed_layer = "embeddings"
     _can_record_outputs: dict[str, Any] | None = None
     _no_split_modules = ["DeepSeaConvLayer"]
 
@@ -133,8 +131,8 @@ class DeepSeaForSequencePrediction(DeepSeaPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (2, 919)))
         >>> output["logits"].shape
         torch.Size([2, 919])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<...>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: DeepSeaConfig):
@@ -148,12 +146,7 @@ class DeepSeaForSequencePrediction(DeepSeaPreTrainedModel):
 
     @property
     def output_channels(self) -> list[str]:
-        id2label = getattr(self.config, "id2label", None)
-        if id2label is not None:
-            labels = [str(id2label.get(index, f"chromatin_{index}")) for index in range(self.config.num_labels)]
-            if any(label != f"LABEL_{index}" for index, label in enumerate(labels)):
-                return labels
-        return [f"chromatin_{index}" for index in range(self.config.num_labels)]
+        return output_channel_names(self.sequence_head.num_labels, self.config.id2label, "chromatin")
 
     @can_return_tuple
     def forward(
@@ -188,12 +181,13 @@ class DeepSeaForSequencePrediction(DeepSeaPreTrainedModel):
                 return_dict=True,
                 **kwargs,
             )
-            reverse_output = self.sequence_head(reverse_outputs, labels=None)
-            probabilities = (torch.sigmoid(logits) + torch.sigmoid(reverse_output.logits)) / 2
-            probabilities = probabilities.clamp(min=1e-7, max=1.0 - 1e-7)
-            logits = torch.logit(probabilities)
+            reverse_logits = self.sequence_head(reverse_outputs, labels=None).logits
+            # Compute the log odds of the mean probability without rounding either strand to 0 or 1.
+            positive = torch.logaddexp(F.logsigmoid(logits), F.logsigmoid(reverse_logits))
+            negative = torch.logaddexp(F.logsigmoid(-logits), F.logsigmoid(-reverse_logits))
+            logits = positive - negative
 
-        loss = self._compute_loss(logits, labels)
+        loss = compute_loss(self.sequence_head.criterion, logits, labels, self.sequence_head.loss_weight)
 
         return SequencePredictorOutput(
             loss=loss,
@@ -238,19 +232,6 @@ class DeepSeaForSequencePrediction(DeepSeaPreTrainedModel):
         channels = torch.arange(inputs_embeds.size(-1) - 1, -1, -1, device=inputs_embeds.device)
         return inputs_embeds.flip(1).index_select(-1, channels)
 
-    def _compute_loss(self, logits: Tensor, labels: Tensor | None) -> torch.FloatTensor | None:
-        # Use sequence_head.criterion directly rather than calling sequence_head(outputs, labels) again:
-        # when reverse_complement_average is True the logits already encode the averaged probability in
-        # logit space (after both branches are run and merged), so the criterion must receive those final
-        # re-logited values — not recompute them from the raw encoder output a second time.
-        if labels is None:
-            return None
-        loss = self.sequence_head.criterion(logits, labels)
-        loss_weight = getattr(self.sequence_head, "loss_weight", None)
-        if loss_weight is not None:
-            loss = loss * loss_weight
-        return cast(torch.FloatTensor, loss)
-
 
 class DeepSeaEmbedding(nn.Module):
     """One-hot embedding layer for DeepSEA.
@@ -263,8 +244,7 @@ class DeepSeaEmbedding(nn.Module):
         super().__init__()
         self.vocab_size = config.vocab_size
         self.sequence_length = config.sequence_length
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
     def forward(
@@ -278,10 +258,7 @@ class DeepSeaEmbedding(nn.Module):
             if input_ids is None:
                 raise ValueError("You have to specify input_ids when inputs_embeds is not provided")
             self._check_sequence_length(input_ids.size(-1))
-            inputs_embeds = F.one_hot(input_ids.clamp(min=0, max=self.vocab_size - 1), self.vocab_size).to(dtype)
-            invalid = (input_ids < 0) | (input_ids >= self.vocab_size)
-            if invalid.any():
-                inputs_embeds = inputs_embeds * (~invalid).unsqueeze(-1).to(dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             self._check_sequence_length(inputs_embeds.size(1))
             inputs_embeds = inputs_embeds.to(dtype)
@@ -407,8 +384,7 @@ class DeepSeaModelOutput(ModelOutput):
             when `config.output_hidden_states=True`):
             Tuple containing the one-hot embedding output and the final encoder feature vector.
         attentions:
-            Always `None`; DeepSEA is a convolutional model and has no attention layers. Provided for compatibility
-            with the Transformers output convention.
+            Always `None`.
     """
 
     last_hidden_state: torch.FloatTensor | None = None

@@ -27,22 +27,13 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class EnformerConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`EnformerModel`][multimolecule.models.EnformerModel]. It is used to instantiate an Enformer model according to
-    the specified arguments, defining the model architecture. Instantiating a configuration with the defaults will
-    yield a similar configuration to that of the Enformer
+    Configuration for [`EnformerModel`][multimolecule.models.EnformerModel].
+
+    Defaults follow the Enformer
     [deepmind/enformer](https://github.com/google-deepmind/deepmind-research/tree/master/enformer) architecture.
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
-
-    Enformer is the successor of Basenji. It replaces Basenji's dilated convolution tower with a
-    convolution stem followed by a Transformer trunk so it can model long-range genomic
-    interactions. A long DNA window of `sequence_length` base pairs is downsampled by the
-    convolution stem (`2 ** num_downsamples`, i.e. 128 bp per bin by default), processed by the
-    Transformer trunk, cropped to `target_length` bins, and projected to genomic coverage tracks.
-    The output has shape `(batch_size, target_length, num_labels)`.
+    Enformer predicts genomic coverage for the central `target_length` bins of a DNA window.
+    The default bin width is 128 bp. Output shape is `(batch_size, target_length, num_labels)`.
 
     Args:
         vocab_size:
@@ -65,7 +56,8 @@ class EnformerConfig(PreTrainedConfig):
             Total number of 2x downsampling steps applied by the convolution stem. The binning
             factor is `2 ** num_downsamples` (128 bp per bin by default).
         dim_divisible_by:
-            The conv-tower channel sizes are rounded to a multiple of this value.
+            Convolution tower widths are rounded to this multiple.
+            The final width matches `hidden_size` when the tower feeds a Transformer.
         stem_kernel_size:
             Kernel size of the first (stem) convolution.
         conv_tower_kernel_size:
@@ -109,11 +101,8 @@ class EnformerConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import EnformerConfig, EnformerModel
-        >>> # Initializing an Enformer multimolecule/enformer style configuration
         >>> configuration = EnformerConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/enformer style configuration
         >>> model = EnformerModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -209,8 +198,6 @@ class EnformerConfig(PreTrainedConfig):
                 f"({self.hidden_size // self.num_attention_heads}) must be divisible by 6 so the "
                 f"relative positional features are well defined."
             )
-        if self.pool_factor <= 0:
-            raise ValueError(f"pool_factor must be positive, got {self.pool_factor}")
         if self.sequence_length % self.pool_factor != 0:
             raise ValueError(
                 f"sequence_length ({self.sequence_length}) must be divisible by the total pooling "

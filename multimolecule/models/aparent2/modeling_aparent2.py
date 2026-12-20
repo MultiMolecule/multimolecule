@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import math
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,27 +33,25 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
-from multimolecule.modules import Criterion, HeadConfig, preserve_batch_norm_stats
+from multimolecule.modules import Criterion, HeadConfig
+from multimolecule.modules.context import checkpoint_with_batch_norm
+from multimolecule.modules.functional import compute_loss, one_hot_embeddings
 
 from ..modeling_outputs import SequencePredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_aparent2 import Aparent2Config
 
 
 class Aparent2PreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = Aparent2Config
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
+    _input_embed_layer = "embeddings"
     _can_record_outputs: dict[str, Any] | None = None
     _no_split_modules = ["Aparent2Block"]
 
@@ -209,7 +206,7 @@ class Aparent2ForSequencePrediction(Aparent2PreTrainedModel):
         )
 
         logits = outputs.logits
-        loss = self.criterion(logits, labels) if labels is not None else None
+        loss = compute_loss(self.criterion, logits, labels, self.head_config.loss_weight)
 
         return SequencePredictorOutput(
             loss=loss,
@@ -228,8 +225,7 @@ class Aparent2Embedding(nn.Module):
         super().__init__()
         self.vocab_size = config.vocab_size
         self.sequence_length = config.sequence_length
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
     def forward(
@@ -242,10 +238,7 @@ class Aparent2Embedding(nn.Module):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("You have to specify either input_ids or inputs_embeds")
-            valid = (input_ids >= 0) & (input_ids < self.vocab_size)
-            inputs_embeds = F.one_hot(input_ids.clamp(min=0, max=self.vocab_size - 1), self.vocab_size).to(dtype=dtype)
-            if not valid.all():
-                inputs_embeds = inputs_embeds * valid.unsqueeze(-1).to(dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             inputs_embeds = inputs_embeds.to(dtype=dtype)
         if inputs_embeds.size(1) != self.sequence_length:
@@ -275,10 +268,8 @@ class Aparent2Encoder(nn.Module):
         group_skips = []
         for group in self.groups:
             if self.gradient_checkpointing and self.training:
-                hidden_state, group_skip = self._gradient_checkpointing_func(
-                    group.__call__,
-                    hidden_state,
-                    context_fn=lambda group=group: (nullcontext(), preserve_batch_norm_stats(group)),
+                hidden_state, group_skip = checkpoint_with_batch_norm(
+                    self._gradient_checkpointing_func, group, hidden_state
                 )
             else:
                 hidden_state, group_skip = group(hidden_state)
@@ -343,31 +334,21 @@ class Aparent2LibraryBias(nn.Module):
 
     The upstream model appends a zero "no-cleavage" position to the per-position score (extending it to
     `sequence_length + 1`), then adds a position-specific affine transform of a one-hot training-sub-library
-    indicator. The library indicator is a deterministic constant (the variant-effect workflow always uses
-    `library_index`), rebuilt in `forward`; only the locally-connected `weight` and `bias` are learned/persistent.
+    indicator selected by `library_index`.
     """
 
     def __init__(self, config: Aparent2Config):
         super().__init__()
         self.num_positions = config.sequence_length + 1
-        self.num_libraries = config.num_libraries
         self.library_index = config.library_index
         self.weight = nn.Parameter(torch.empty(self.num_positions, config.num_libraries))
         self.bias = nn.Parameter(torch.empty(self.num_positions))
 
     def forward(self, sequence_score: Tensor) -> Tensor:
-        batch_size = sequence_score.size(0)
-        # Append a trailing "no-cleavage" position initialized to 0. Rebuilt each forward
-        # because the leading dimension is batch_size — cannot be a static buffer.
-        zeros = torch.zeros(batch_size, 1, device=sequence_score.device, dtype=sequence_score.dtype)
-        extended = torch.cat([sequence_score, zeros], dim=1)
-        # Deterministic one-hot training-sub-library indicator, rebuilt every forward pass.
-        # Cannot be a static registered buffer: it must match the active dtype (e.g. fp16/bf16)
-        # and device, which may change after `.to()` / `.half()` calls.
-        library = torch.zeros(self.num_libraries, device=sequence_score.device, dtype=sequence_score.dtype)
-        library[self.library_index] = 1.0
-        library_bias = self.weight.to(dtype=sequence_score.dtype) @ library + self.bias.to(dtype=sequence_score.dtype)
-        return extended + library_bias.unsqueeze(0)
+        # The last position represents no cleavage.
+        extended = F.pad(sequence_score, (0, 1))
+        library_bias = self.weight[:, self.library_index].to(sequence_score.dtype) + self.bias.to(sequence_score.dtype)
+        return extended + library_bias
 
 
 @dataclass
@@ -377,7 +358,7 @@ class Aparent2ModelOutput(ModelOutput):
 
     Args:
         loss (`torch.FloatTensor` of shape `(1,)`, *optional*):
-            Not produced by the bare model; present for API compatibility.
+            Always `None` for the base model.
         logits (`torch.FloatTensor` of shape `(batch_size, sequence_length + 1)`):
             APA cleavage scores (before SoftMax) for each position plus a trailing "no cleavage in window" bucket.
         pooler_output (`torch.FloatTensor` of shape `(batch_size, sequence_length + 1)`):

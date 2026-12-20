@@ -29,31 +29,12 @@ from ..configuration_utils import PreTrainedConfig
 
 class ChromBpNetConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`ChromBpNetModel`][multimolecule.models.ChromBpNetModel]. It is used to instantiate a ChromBPNet model according to
-    the specified arguments, defining the model architecture. Instantiating a configuration with the defaults will
-    yield a similar configuration to that of the ChromBPNet
-    [HEK293T-GFP](https://zenodo.org/records/16295014) architecture.
+    Configuration for [`ChromBpNetModel`][multimolecule.models.ChromBpNetModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the ChromBPNet [HEK293T-GFP](https://zenodo.org/records/16295014) architecture.
 
-    ChromBPNet predicts base-resolution chromatin accessibility (ATAC-seq / DNase-seq) with explicit enzyme-bias
-    correction. It internally composes two BPNet-style dilated-convolution sub-models:
-
-    - a *bias* sub-model that captures the Tn5/DNase enzyme cleavage bias on chromatin background;
-    - an *accessibility* sub-model that learns the bias-corrected accessibility signal.
-
-    The final prediction is a single base-resolution task whose output is factorized into two terminal branches that
-    share their respective backbones:
-
-    - a *profile* branch producing per-position multinomial logits of shape
-      `(batch_size, profile_length, num_tasks * num_strands)`;
-    - a *count* branch producing a scalar per task and strand of shape `(batch_size, num_tasks * num_strands)`.
-
-    The bias and accessibility sub-models are composed *internally*: their profile logits are added, and their count
-    logits are combined in log/exp space (`logsumexp`). They are not a user-facing split.
+    ChromBPNet combines enzyme bias and chromatin accessibility to predict ATAC-seq or DNase-seq profiles.
+    Each task and strand has a profile over the central `profile_length` bases and a log count.
 
     Args:
         vocab_size:
@@ -94,11 +75,8 @@ class ChromBpNetConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import ChromBpNetConfig, ChromBpNetModel
-        >>> # Initializing a ChromBPNet multimolecule/chrombpnet style configuration
         >>> configuration = ChromBpNetConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/chrombpnet style configuration
         >>> model = ChromBpNetModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -136,25 +114,19 @@ class ChromBpNetConfig(PreTrainedConfig):
             raise ValueError(f"num_dilated_layers ({num_dilated_layers}) must be at least 1.")
         if bias_num_dilated_layers < 1:
             raise ValueError(f"bias_num_dilated_layers ({bias_num_dilated_layers}) must be at least 1.")
+        self.stem_kernel_size = stem_kernel_size
+        self.dilated_kernel_size = dilated_kernel_size
         required_profile_features = profile_length + profile_kernel_size - 1
         for name, layers in (
             ("num_dilated_layers", num_dilated_layers),
             ("bias_num_dilated_layers", bias_num_dilated_layers),
         ):
-            receptive_field = (stem_kernel_size - 1) + sum(
-                (dilated_kernel_size - 1) * 2 ** (i + 1) for i in range(layers)
-            )
-            valid_feature_length = sequence_length - receptive_field
+            valid_feature_length = sequence_length - self.valid_trim(layers)
             if valid_feature_length < required_profile_features:
                 raise ValueError(
                     f"{name} leaves {valid_feature_length} valid positions, but the profile head needs at least "
                     f"{required_profile_features}."
                 )
-        if sequence_length < required_profile_features:
-            raise ValueError(
-                "sequence_length must be at least profile_length + profile_kernel_size - 1 "
-                f"({required_profile_features}), but got {sequence_length}."
-            )
         if profile_length < 1:
             raise ValueError(f"profile_length ({profile_length}) must be at least 1.")
         if num_tasks < 1:
@@ -166,10 +138,8 @@ class ChromBpNetConfig(PreTrainedConfig):
         self.profile_length = profile_length
         self.hidden_size = hidden_size
         self.bias_hidden_size = bias_hidden_size
-        self.stem_kernel_size = stem_kernel_size
         self.num_dilated_layers = num_dilated_layers
         self.bias_num_dilated_layers = bias_num_dilated_layers
-        self.dilated_kernel_size = dilated_kernel_size
         self.profile_kernel_size = profile_kernel_size
         self.hidden_act = hidden_act
         self.count_loss_weight = count_loss_weight
@@ -181,6 +151,10 @@ class ChromBpNetConfig(PreTrainedConfig):
                 head.problem_type = "regression"
         self.head = head
         self.output_hidden_states = output_hidden_states
+
+    def valid_trim(self, layers: int) -> int:
+        """Total positions lost to the stem and the dilated convolutions."""
+        return self.stem_kernel_size - 1 + (self.dilated_kernel_size - 1) * (2 ** (layers + 1) - 2)
 
     @property
     def num_labels(self) -> int:

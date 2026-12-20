@@ -33,24 +33,20 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import Criterion, HeadConfig
+from multimolecule.modules.functional import compute_loss, one_hot_embeddings
 
 from ..modeling_outputs import SequencePredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_aparent import AparentConfig
 
 
 class AparentPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = AparentConfig
     base_model_prefix = "model"
     _can_record_outputs: dict[str, Any] | None = None
@@ -127,17 +123,8 @@ class AparentModel(AparentPreTrainedModel):
 
         pooled_output = self.encoder(embedding_output)
 
-        batch_size = pooled_output.size(0)
-        # The upstream default encoder feeds an all-zero library one-hot before the output
-        # layers. It is a deterministic constant rebuilt here rather than stored in the
-        # checkpoint; it cannot be a static buffer because its leading dimension is batch_size.
-        library = torch.zeros(
-            batch_size,
-            self.config.library_size,
-            device=pooled_output.device,
-            dtype=pooled_output.dtype,
-        )
-        shared = torch.cat([pooled_output, library], dim=-1)
+        # The default library indicator is all zeros.
+        shared = F.pad(pooled_output, (0, self.config.library_size))
         isoform_logits = self.isoform_decoder(shared)
         cleavage_logits = self.cleavage_decoder(shared)
 
@@ -166,8 +153,8 @@ class AparentForSequencePrediction(AparentPreTrainedModel):
         >>> output = model(**input, labels=torch.tensor([[1.0]]))
         >>> output["logits"].shape
         torch.Size([1, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<MseLossBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: AparentConfig):
@@ -207,7 +194,7 @@ class AparentForSequencePrediction(AparentPreTrainedModel):
         )
 
         logits = outputs.isoform_logits
-        loss = self.criterion(logits, labels) if labels is not None else None
+        loss = compute_loss(self.criterion, logits, labels, self.head_config.loss_weight)
 
         return SequencePredictorOutput(loss=loss, logits=logits)
 
@@ -222,8 +209,7 @@ class AparentEmbedding(nn.Module):
         super().__init__()
         self.vocab_size = config.vocab_size
         self.sequence_length = config.sequence_length
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
     def forward(
@@ -236,10 +222,7 @@ class AparentEmbedding(nn.Module):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("You have to specify either input_ids or inputs_embeds")
-            valid = (input_ids >= 0) & (input_ids < self.vocab_size)
-            inputs_embeds = F.one_hot(input_ids.clamp(min=0, max=self.vocab_size - 1), self.vocab_size).to(dtype=dtype)
-            if not valid.all():
-                inputs_embeds = inputs_embeds * valid.unsqueeze(-1).to(dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             inputs_embeds = inputs_embeds.to(dtype=dtype)
         if attention_mask is not None:

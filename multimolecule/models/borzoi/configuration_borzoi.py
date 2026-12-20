@@ -27,25 +27,13 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class BorzoiConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`BorzoiModel`][multimolecule.models.BorzoiModel]. It is used to instantiate a Borzoi model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    configuration that reproduces the upstream Borzoi human architecture
-    ([calico/borzoi](https://github.com/calico/borzoi), `examples/params_pred.json`).
+    Configuration for [`BorzoiModel`][multimolecule.models.BorzoiModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the Borzoi human architecture ([calico/borzoi](https://github.com/calico/borzoi),
+    `examples/params_pred.json`).
 
-    Borzoi is the successor of Enformer. It extends the Enformer recipe (convolution stem + Transformer trunk +
-    binned multi-track output) to a 524,288 bp input window and 32 bp output bins, and adds a U-Net style
-    upsampling tail so the binned positional axis matches a higher-resolution coverage prediction. A long DNA
-    window of `sequence_length` base pairs is downsampled by a convolution stem and a width-growing residual
-    convolution tower, projected to `hidden_size` channels by a U-Net bottleneck, processed by the Transformer
-    trunk with Transformer-XL style relative positional encoding, then upsampled by two skip-connected U-Net
-    stages with depthwise-separable convolutions, center-cropped to `target_length` bins, and projected to
-    per-species coverage tracks with a softplus activation. The output has shape
-    `(batch_size, target_length, num_labels)`.
+    Borzoi predicts genomic coverage for the central `target_length` bins of a DNA window.
+    The default window spans 524,288 bp with 32 bp bins. Output shape is `(batch_size, target_length, num_labels)`.
 
     Args:
         vocab_size:
@@ -116,11 +104,8 @@ class BorzoiConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import BorzoiConfig, BorzoiModel
-        >>> # Initializing a Borzoi human-track style configuration
         >>> configuration = BorzoiConfig()
-        >>> # Initializing a model (with random weights) from the human-track style configuration
         >>> model = BorzoiModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -221,8 +206,6 @@ class BorzoiConfig(PreTrainedConfig):
             raise ValueError(f"num_attention_heads must be >= 1, got {self.num_attention_heads}")
         if self.target_length <= 0 and self.target_length != -1:
             raise ValueError(f"target_length must be positive (or -1 to skip cropping), got {self.target_length}")
-        if self.pool_factor <= 0:
-            raise ValueError(f"pool_factor must be positive, got {self.pool_factor}")
         if self.sequence_length % self.pool_factor != 0:
             raise ValueError(
                 f"sequence_length ({self.sequence_length}) must be divisible by the total pooling factor "

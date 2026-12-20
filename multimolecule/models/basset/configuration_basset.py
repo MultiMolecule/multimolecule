@@ -27,14 +27,9 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class BassetConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`BassetModel`][multimolecule.models.BassetModel]. It is used to instantiate a Basset model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the Basset [davek44/Basset](https://github.com/davek44/Basset) architecture.
+    Configuration for [`BassetModel`][multimolecule.models.BassetModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the Basset [davek44/Basset](https://github.com/davek44/Basset) architecture.
 
     Args:
         vocab_size:
@@ -67,16 +62,13 @@ class BassetConfig(PreTrainedConfig):
             Number of output labels. Basset predicts DNase I hypersensitivity across 164 cell types.
             Defaults to 164.
         head:
-            The configuration of the prediction head. Defaults to a multi-label binary classification head
+            Prediction head configuration. Defaults to a multi-label binary classification head
             (`problem_type="multilabel"`), matching Basset's DNase I hypersensitivity prediction task.
 
     Examples:
         >>> from multimolecule import BassetConfig, BassetModel
-        >>> # Initializing a Basset multimolecule/basset style configuration
         >>> configuration = BassetConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/basset style configuration
         >>> model = BassetModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

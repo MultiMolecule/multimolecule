@@ -33,24 +33,20 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import TokenPredictionHead
+from multimolecule.modules.functional import one_hot_embeddings
 
 from ..modeling_outputs import TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_bpnet import BpNetConfig
 
 
 class BpNetPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = BpNetConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -115,7 +111,7 @@ class BpNetModel(BpNetPreTrainedModel):
             attention_mask=attention_mask,
             inputs_embeds=inputs_embeds,
         )
-        encoder_output = self.encoder(embedding_output, **kwargs)
+        encoder_output = self.encoder(embedding_output, attention_mask=attention_mask, **kwargs)
         last_hidden_state = encoder_output.last_hidden_state.transpose(1, 2)
 
         return BpNetModelOutput(
@@ -190,6 +186,10 @@ class BpNetForProfilePrediction(BpNetPreTrainedModel):
         #         or a (profile, count) tuple in the same order.
         **kwargs: Unpack[TransformersKwargs],
     ) -> BpNetProfilePredictorOutput:
+        inputs = input_ids if input_ids is not None else inputs_embeds
+        if isinstance(inputs, NestedTensor) and attention_mask is not None:
+            attention_mask = inputs.mask & attention_mask.bool()
+
         outputs = self.model(
             input_ids,
             attention_mask=attention_mask,
@@ -198,7 +198,7 @@ class BpNetForProfilePrediction(BpNetPreTrainedModel):
             **kwargs,
         )
 
-        head_output = self.profile_count_head(outputs.last_hidden_state, labels)
+        head_output = self.profile_count_head(outputs.last_hidden_state, labels, attention_mask=attention_mask)
 
         return BpNetProfilePredictorOutput(
             loss=head_output.loss,
@@ -223,8 +223,10 @@ class BpNetForProfilePrediction(BpNetPreTrainedModel):
         """
         profile_logits = outputs["profile_logits"]
         count_logits = outputs["count_logits"]
-        profile = F.softmax(profile_logits, dim=1)
-        return profile * torch.exp(count_logits).unsqueeze(1)
+        # The total count can overflow even when each position's signal is representable.
+        log_track = F.log_softmax(profile_logits, dim=1) + count_logits.unsqueeze(1)
+        padding = profile_logits == torch.finfo(profile_logits.dtype).min
+        return log_track.masked_fill(padding, -torch.inf).exp()
 
 
 class BpNetForTokenPrediction(BpNetPreTrainedModel):
@@ -293,8 +295,7 @@ class BpNetEmbedding(nn.Module):
     def __init__(self, config: BpNetConfig):
         super().__init__()
         self.vocab_size = config.vocab_size
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
     def forward(
@@ -307,10 +308,7 @@ class BpNetEmbedding(nn.Module):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("You have to specify input_ids when inputs_embeds is not provided")
-            inputs_embeds = F.one_hot(input_ids.clamp(min=0, max=self.vocab_size - 1), self.vocab_size).to(dtype)
-            invalid = (input_ids < 0) | (input_ids >= self.vocab_size)
-            if invalid.any():
-                inputs_embeds = inputs_embeds * (~invalid).unsqueeze(-1).to(dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             inputs_embeds = inputs_embeds.to(dtype=dtype)
         if attention_mask is not None:
@@ -331,12 +329,17 @@ class BpNetEncoder(nn.Module):
     def forward(
         self,
         hidden_state: Tensor,
+        attention_mask: Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BpNetEncoderOutput:
         output_hidden_states = kwargs.get("output_hidden_states", self.config.output_hidden_states)
         all_hidden_states: tuple[Tensor, ...] | None = () if output_hidden_states else None
 
+        # Convolutions can populate padded positions and leak them back into the next layer.
+        padding = ~attention_mask.bool().unsqueeze(-2) if attention_mask is not None else None
         hidden_state = self.stem(hidden_state)
+        if padding is not None:
+            hidden_state = hidden_state.masked_fill(padding, 0)
         if output_hidden_states:
             all_hidden_states = all_hidden_states + (hidden_state.transpose(1, 2),)  # type: ignore[operator]
         for layer_module in self.layer:
@@ -344,6 +347,8 @@ class BpNetEncoder(nn.Module):
                 hidden_state = self._gradient_checkpointing_func(layer_module.__call__, hidden_state)
             else:
                 hidden_state = layer_module(hidden_state)
+            if padding is not None:
+                hidden_state = hidden_state.masked_fill(padding, 0)
             if output_hidden_states:
                 all_hidden_states = all_hidden_states + (hidden_state.transpose(1, 2),)  # type: ignore[operator]
 
@@ -406,6 +411,7 @@ class BpNetProfileCountHead(nn.Module):
         super().__init__()
         self.num_tasks = config.num_tasks
         self.num_strands = config.num_strands
+        self.profile_kernel_size = config.profile_kernel_size
         self.count_loss_weight = config.count_loss_weight
         self.profile = nn.ModuleList(
             [
@@ -424,15 +430,30 @@ class BpNetProfileCountHead(nn.Module):
         self,
         hidden_state: Tensor,
         labels: dict[str, Tensor] | tuple[Tensor, Tensor] | None = None,
+        attention_mask: Tensor | None = None,
     ) -> BpNetHeadOutput:
         features = hidden_state.transpose(1, 2)
         profile_logits = torch.cat([branch(features) for branch in self.profile], dim=1).transpose(1, 2)
-        pooled = features.mean(dim=2)
+        # An even transposed-convolution kernel produces one extra position.
+        if self.profile_kernel_size % 2 == 0:
+            profile_logits = profile_logits[:, :-1]
+        if attention_mask is None:
+            pooled = features.mean(dim=2)
+        else:
+            attention_mask = attention_mask.bool().expand(hidden_state.shape[:2])
+            padding = ~attention_mask.unsqueeze(-1)
+            profile_logits = profile_logits.masked_fill(padding, torch.finfo(profile_logits.dtype).min)
+            total = features.sum(dim=2, dtype=torch.float32 if features.dtype == torch.float16 else None)
+            pooled = (total / attention_mask.sum(dim=1, keepdim=True).clamp_min(1)).to(features.dtype)
         count_logits = torch.cat([branch(pooled) for branch in self.count], dim=1)
 
         loss = None
         if labels is not None:
             profile_labels, count_labels = _unpack_labels(labels)
+            if isinstance(profile_logits, NestedTensor) and not isinstance(profile_labels, NestedTensor):
+                profile_labels = profile_logits.nested_like(profile_labels)
+            if attention_mask is not None:
+                profile_labels = profile_labels.masked_fill(padding, 0)
             profile_loss = _multinomial_nll(profile_logits, profile_labels)
             count_loss = F.mse_loss(count_logits, count_labels.to(count_logits.dtype))
             loss = profile_loss + self.count_loss_weight * count_loss
@@ -455,7 +476,8 @@ def _multinomial_nll(logits: Tensor, observed: Tensor) -> Tensor:
     `logits` and `observed` are `(batch_size, sequence_length, num_labels)`; the multinomial distribution is over the
     `sequence_length` positions for each `(batch, label)` pair.
     """
-    log_probs = F.log_softmax(logits, dim=1)
+    # A zero count contributes nothing even when its log probability is -inf.
+    log_probs = F.log_softmax(logits, dim=1).masked_fill(observed == 0, 0)
     total = observed.sum(dim=1)
     log_fact_total = torch.lgamma(total + 1)
     log_fact_counts = torch.lgamma(observed + 1).sum(dim=1)
@@ -493,7 +515,7 @@ class BpNetHeadOutput(ModelOutput):
     Output of the factorized BPNet profile/count head.
 
     Args:
-        loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+        loss (`torch.FloatTensor`, *optional*, returned when `labels` are provided):
             Composite multinomial-NLL + weighted count-MSE loss.
         profile_logits (`torch.FloatTensor` of shape `(batch_size, sequence_length, num_labels)`):
             Per-position multinomial logits.
@@ -516,7 +538,7 @@ class BpNetProfilePredictorOutput(ModelOutput):
     [`postprocess`][multimolecule.models.BpNetForProfilePrediction.postprocess] to recombine them.
 
     Args:
-        loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+        loss (`torch.FloatTensor`, *optional*, returned when `labels` are provided):
             Composite multinomial-NLL (profile) + weighted count-MSE (count) loss.
         profile_logits (`torch.FloatTensor` of shape `(batch_size, sequence_length, num_labels)`):
             Per-position multinomial logits, where `num_labels = num_tasks * num_strands`.

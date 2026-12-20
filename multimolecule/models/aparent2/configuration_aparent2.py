@@ -27,15 +27,9 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class Aparent2Config(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`Aparent2Model`][multimolecule.models.Aparent2Model]. It is used to instantiate an APARENT2 model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the APARENT2 [johli/aparent-resnet](https://github.com/johli/aparent-resnet)
-    architecture.
+    Configuration for [`Aparent2Model`][multimolecule.models.Aparent2Model].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the APARENT2 [johli/aparent-resnet](https://github.com/johli/aparent-resnet) architecture.
 
     APARENT2 is a residual convolutional network that predicts human 3' UTR Alternative Polyadenylation (APA) and
     cleavage magnitude at nucleotide resolution. The network is fully convolutional plus a position-wise
@@ -74,16 +68,13 @@ class Aparent2Config(PreTrainedConfig):
             Number of output labels. APARENT2 predicts a cleavage distribution over `sequence_length + 1` positions
             (the extra position is the "no cleavage in window" bucket), so this defaults to 206.
         head:
-            The configuration of the prediction head. Defaults to a regression head
+            Prediction head configuration. Defaults to a regression head
             (`problem_type="regression"`), matching APARENT2's cleavage-distribution prediction task.
 
     Examples:
         >>> from multimolecule import Aparent2Config, Aparent2Model
-        >>> # Initializing an APARENT2 multimolecule/aparent2 style configuration
         >>> configuration = Aparent2Config()
-        >>> # Initializing a model (with random weights) from the multimolecule/aparent2 style configuration
         >>> model = Aparent2Model(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

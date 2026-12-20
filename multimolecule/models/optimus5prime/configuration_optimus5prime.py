@@ -27,15 +27,10 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class Optimus5PrimeConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`Optimus5PrimeModel`][multimolecule.models.Optimus5PrimeModel]. It is used to instantiate an Optimus 5-Prime model
-    according to the specified arguments, defining the model architecture. Instantiating a configuration with the
-    defaults will yield a similar configuration to that of the Optimus 5-Prime main MRL model from
-    [pjsample/human_5utr_modeling](https://github.com/pjsample/human_5utr_modeling).
+    Configuration for [`Optimus5PrimeModel`][multimolecule.models.Optimus5PrimeModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the Optimus 5-Prime main MRL model from
+    [pjsample/human_5utr_modeling](https://github.com/pjsample/human_5utr_modeling).
 
     Args:
         vocab_size:
@@ -68,11 +63,8 @@ class Optimus5PrimeConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import Optimus5PrimeConfig, Optimus5PrimeModel
-        >>> # Initializing an Optimus 5-Prime style configuration
         >>> configuration = Optimus5PrimeConfig()
-        >>> # Initializing a model (with random weights) from the configuration
         >>> model = Optimus5PrimeModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

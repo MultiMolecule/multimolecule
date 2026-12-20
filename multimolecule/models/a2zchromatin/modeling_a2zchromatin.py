@@ -28,27 +28,23 @@ from typing import Any
 import torch
 from danling import NestedTensor
 from torch import Tensor, nn
-from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import ModelOutput, TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import SequencePredictionHead
+from multimolecule.modules.functional import one_hot_embeddings
 
+from ..configuration_utils import output_channel_names
 from ..modeling_outputs import SequencePredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_a2zchromatin import A2zChromatinConfig
 
 
 class A2zChromatinPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = A2zChromatinConfig
     base_model_prefix = "model"
     _can_record_outputs: dict[str, Any] | None = None
@@ -141,8 +137,8 @@ class A2zChromatinForSequencePrediction(A2zChromatinPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (2, 1)))
         >>> output["logits"].shape
         torch.Size([2, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<...>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: A2zChromatinConfig):
@@ -156,12 +152,7 @@ class A2zChromatinForSequencePrediction(A2zChromatinPreTrainedModel):
 
     @property
     def output_channels(self) -> list[str]:
-        id2label = getattr(self.config, "id2label", None)
-        if id2label is not None:
-            labels = [str(id2label.get(index, f"chromatin_{index}")) for index in range(self.config.num_labels)]
-            if any(label != f"LABEL_{index}" for index, label in enumerate(labels)):
-                return labels
-        return [f"chromatin_{index}" for index in range(self.config.num_labels)]
+        return output_channel_names(self.sequence_head.num_labels, self.config.id2label, "chromatin")
 
     @can_return_tuple
     def forward(
@@ -206,8 +197,7 @@ class A2zChromatinEmbedding(nn.Module):
         super().__init__()
         self.vocab_size = config.vocab_size
         self.sequence_length = config.sequence_length
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
     def forward(
@@ -221,10 +211,7 @@ class A2zChromatinEmbedding(nn.Module):
             if input_ids is None:
                 raise ValueError("You have to specify input_ids when inputs_embeds is not provided")
             self._check_sequence_length(input_ids.size(-1))
-            inputs_embeds = F.one_hot(input_ids.clamp(min=0, max=self.vocab_size - 1), self.vocab_size).to(dtype)
-            invalid = (input_ids < 0) | (input_ids >= self.vocab_size)
-            if invalid.any():
-                inputs_embeds = inputs_embeds * (~invalid).unsqueeze(-1).to(dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             self._check_sequence_length(inputs_embeds.size(1))
             inputs_embeds = inputs_embeds.to(dtype)
@@ -306,9 +293,9 @@ class A2zChromatinModelOutput(ModelOutput):
             Alias of `last_hidden_state`; this is the tensor consumed by
             [`SequencePredictionHead`][multimolecule.modules.SequencePredictionHead].
         hidden_states (`tuple(torch.FloatTensor)`, *optional*):
-            Always `None`; a2z-chromatin does not record intermediate hidden states.
+            Always `None`.
         attentions (`tuple(torch.FloatTensor)`, *optional*):
-            Always `None`; a2z-chromatin is a convolutional/recurrent model without attention.
+            Always `None`.
     """
 
     last_hidden_state: torch.FloatTensor | None = None

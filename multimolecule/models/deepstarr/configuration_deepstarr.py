@@ -27,15 +27,10 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class DeepStarrConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`DeepStarrModel`][multimolecule.models.DeepStarrModel]. It is used to instantiate a DeepSTARR model according to
-    the specified arguments, defining the model architecture. Instantiating a configuration with the defaults will
-    yield a similar configuration to that of the DeepSTARR
-    [bernardo-de-almeida/DeepSTARR](https://github.com/bernardo-de-almeida/DeepSTARR) architecture.
+    Configuration for [`DeepStarrModel`][multimolecule.models.DeepStarrModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the DeepSTARR [bernardo-de-almeida/DeepSTARR](https://github.com/bernardo-de-almeida/DeepSTARR)
+    architecture.
 
     Args:
         vocab_size:
@@ -69,16 +64,13 @@ class DeepStarrConfig(PreTrainedConfig):
         num_labels:
             Number of regression outputs. DeepSTARR predicts developmental and housekeeping enhancer activity.
         head:
-            The configuration of the prediction head. Defaults to a regression head
+            Prediction head configuration. Defaults to a regression head
             (`problem_type="regression"`), matching DeepSTARR's enhancer activity prediction task.
 
     Examples:
         >>> from multimolecule import DeepStarrConfig, DeepStarrModel
-        >>> # Initializing a DeepSTARR multimolecule/deepstarr style configuration
         >>> configuration = DeepStarrConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/deepstarr style configuration
         >>> model = DeepStarrModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

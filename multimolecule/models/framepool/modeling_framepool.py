@@ -33,23 +33,19 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import Criterion, HeadConfig
+from multimolecule.modules.functional import compute_loss, one_hot_embeddings
 
+from ..modeling_utils import PreTrainedModel
 from .configuration_framepool import FramepoolConfig
 
 
 class FramepoolPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = FramepoolConfig
     base_model_prefix = "model"
     _can_record_outputs: dict[str, Any] | None = None
@@ -118,7 +114,7 @@ class FramepoolModel(FramepoolPreTrainedModel):
         )
 
         hidden_state = self.encoder(embedding_output, pad_mask)
-        pooled_output = self.pooler(hidden_state, pad_mask)
+        pooled_output = self.pooler(hidden_state, pad_mask, attention_mask)
 
         return FramepoolModelOutput(
             pooler_output=pooled_output,
@@ -203,7 +199,7 @@ class FramepoolForSequencePrediction(FramepoolPreTrainedModel):
             alternative_logits = self.prediction(alternative.pooler_output, library_indicator=library_indicator)
             # ``log2(alt / ref)`` matches the Kipoi `UTRVariantEffectModel.predict_on_batch` MRL fold-change output.
             delta = torch.log2(alternative_logits / reference_logits)
-            loss = self.criterion(delta, labels) if labels is not None else None
+            loss = compute_loss(self.criterion, delta, labels, self.head_config.loss_weight)
             return FramepoolForSequencePredictorOutput(
                 loss=loss,
                 logits=reference_logits,
@@ -211,7 +207,7 @@ class FramepoolForSequencePrediction(FramepoolPreTrainedModel):
                 delta=delta,
             )
 
-        loss = self.criterion(reference_logits, labels) if labels is not None else None
+        loss = compute_loss(self.criterion, reference_logits, labels, self.head_config.loss_weight)
         return FramepoolForSequencePredictorOutput(loss=loss, logits=reference_logits)
 
 
@@ -222,8 +218,7 @@ class FramepoolEmbedding(nn.Module):
         super().__init__()
         self.vocab_size = config.vocab_size
         self.null_channel_id = config.null_channel_id
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
     def forward(
@@ -236,10 +231,7 @@ class FramepoolEmbedding(nn.Module):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("You have to specify either input_ids or inputs_embeds")
-            valid = (input_ids >= 0) & (input_ids < self.vocab_size)
-            inputs_embeds = F.one_hot(input_ids.clamp(min=0, max=self.vocab_size - 1), self.vocab_size).to(dtype=dtype)
-            if not valid.all():
-                inputs_embeds = inputs_embeds * valid.unsqueeze(-1).to(dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             inputs_embeds = inputs_embeds.to(dtype=dtype)
         if self.null_channel_id is not None:
@@ -334,18 +326,16 @@ class FramepoolPooler(nn.Module):
         super().__init__()
         self.only_max_pool = config.only_max_pool
 
-    def forward(self, hidden_state: Tensor, pad_mask: Tensor) -> Tensor:
-        # Reverse along the length axis so that frame membership is anchored to the canonical start codon
-        # (the right-most position of the upstream-encoded 5'UTR), matching the upstream ``FrameSliceLayer``.
+    def forward(self, hidden_state: Tensor, pad_mask: Tensor, attention_mask: Tensor | None = None) -> Tensor:
         reversed_features = torch.flip(hidden_state, dims=(-1,))
         reversed_mask = torch.flip(pad_mask, dims=(-1,))
         pooled = []
         for offset in range(3):
             # ``frame_features``: (batch, channels, frame_length).
             frame_features = reversed_features[..., offset::3]
-            # Global max pool over positions; tokens are non-negative after the encoder's ReLU + mask, so
-            # zeroed positions never beat real activations for the max.
-            pooled.append(frame_features.amax(dim=-1))
+            frame_mask = reversed_mask[..., offset::3].bool()
+            maximum = frame_features.masked_fill(~frame_mask.unsqueeze(1), -torch.inf).amax(dim=-1)
+            pooled.append(maximum.masked_fill(~frame_mask.any(dim=-1, keepdim=True), 0))
         if not self.only_max_pool:
             eps = torch.finfo(reversed_features.dtype).eps
             for offset in range(3):
@@ -353,7 +343,17 @@ class FramepoolPooler(nn.Module):
                 frame_mask = reversed_mask[..., offset::3]
                 denominator = frame_mask.sum(dim=-1, keepdim=True).clamp_min(eps)
                 pooled.append(frame_features.sum(dim=-1) / denominator)
-        return torch.cat(pooled, dim=-1)
+
+        output = torch.stack(pooled, dim=1)
+        if attention_mask is not None:
+            # Right padding rotates the three frames. Valid N tokens still count toward the 3' end.
+            if isinstance(pad_mask, NestedTensor) and not isinstance(attention_mask, NestedTensor):
+                attention_mask = pad_mask.nested_like(attention_mask.expand(pad_mask.shape))
+            padding = attention_mask.int().flip(-1).argmax(-1, keepdim=True)
+            frames = (torch.arange(3, device=output.device) + padding) % 3
+            output = output.unflatten(1, (-1, 3))
+            output = output.gather(2, frames[..., None, :, None].expand_as(output))
+        return output.flatten(1)
 
 
 class FramepoolMrlHead(nn.Module):
@@ -437,7 +437,7 @@ class FramepoolForSequencePredictorOutput(ModelOutput):
     Base class for outputs of [`FramepoolForSequencePrediction`].
 
     Args:
-        loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+        loss (`torch.FloatTensor`, *optional*, returned when `labels` are provided):
             Regression loss.
         logits (`torch.FloatTensor` of shape `(batch_size, num_labels)`):
             Mean ribosome load (MRL) prediction of the (reference) sequence.

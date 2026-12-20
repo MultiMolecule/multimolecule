@@ -32,24 +32,22 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import BaseModelOutput, ModelOutput
-from transformers.modeling_utils import OutputRecorder, PreTrainedModel
+from transformers.modeling_utils import OutputRecorder
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import HeadConfig, TokenPredictionHead
+from multimolecule.modules.functional import compute_loss, one_hot_embeddings
 
+from ..configuration_utils import output_channel_names
 from ..modeling_outputs import TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_enformer import EnformerConfig
 
 
 class EnformerPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = EnformerConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -197,15 +195,7 @@ class EnformerForTokenPrediction(EnformerPreTrainedModel):
 
     @property
     def output_channels(self) -> list[str]:
-        id2label = getattr(self.config, "id2label", None)
-        if id2label is not None:
-            labels = [
-                str(id2label.get(index, f"{self.config.species}_track_{index}"))
-                for index in range(self.config.num_labels)
-            ]
-            if any(label != f"LABEL_{index}" for index, label in enumerate(labels)):
-                return labels
-        return [f"{self.config.species}_track_{index}" for index in range(self.config.num_labels)]
+        return output_channel_names(self.token_head.num_labels, self.config.id2label, f"{self.config.species}_track")
 
     def postprocess(self, outputs: TokenPredictorOutput | ModelOutput | Tensor) -> tuple[Tensor, list[str]]:
         r"""Return the non-negative per-track coverage prediction with track channel names."""
@@ -241,7 +231,7 @@ class EnformerForTokenPrediction(EnformerPreTrainedModel):
         loss = None
         if labels is not None:
             activated = self.output_act(logits) if self.output_act is not None else logits
-            loss = self.token_head.criterion(activated, labels)
+            loss = compute_loss(self.token_head.criterion, activated, labels, self.token_head.loss_weight)
 
         return TokenPredictorOutput(
             loss=loss,
@@ -257,8 +247,7 @@ class EnformerEmbedding(nn.Module):
     def __init__(self, config: EnformerConfig):
         super().__init__()
         self.vocab_size = config.vocab_size
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
     def forward(
@@ -271,12 +260,7 @@ class EnformerEmbedding(nn.Module):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("You have to specify input_ids when inputs_embeds is not provided")
-            invalid = (input_ids < 0) | (input_ids >= self.vocab_size)
-            inputs_embeds = F.one_hot(input_ids.clamp(min=0, max=self.vocab_size - 1), num_classes=self.vocab_size).to(
-                dtype=dtype
-            )
-            if invalid.any():
-                inputs_embeds = inputs_embeds * (~invalid).unsqueeze(-1).to(dtype=dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             inputs_embeds = inputs_embeds.to(dtype=dtype)
         if attention_mask is not None:
@@ -297,6 +281,8 @@ class EnformerEncoder(nn.Module):
         filter_list = _exponential_linspace_int(
             half_dim, config.hidden_size, num=config.num_downsamples - 1, divisible_by=config.dim_divisible_by
         )
+        if config.num_hidden_layers:
+            filter_list[-1] = config.hidden_size
         filter_list = [half_dim, *filter_list]
         self.conv_tower = nn.ModuleList(
             [EnformerConvLayer(config, dim_in, dim_out) for dim_in, dim_out in zip(filter_list[:-1], filter_list[1:])]
@@ -572,15 +558,10 @@ def _resolve_activation(name: str | None):
 
 
 def _exponential_linspace_int(start: int, end: int, num: int, divisible_by: int = 1) -> list[int]:
-    def _round(x: float) -> int:
-        return int(round(x / divisible_by) * divisible_by)
-
-    if num < 1:
-        return []
     if num == 1:
-        return [_round(end)]
+        return [round(end / divisible_by) * divisible_by]
     base = math.exp(math.log(end / start) / (num - 1))
-    return [_round(start * base**i) for i in range(num)]
+    return [round(start * base**i / divisible_by) * divisible_by for i in range(num)]
 
 
 def _get_positional_features_exponential(

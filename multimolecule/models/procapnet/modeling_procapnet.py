@@ -33,24 +33,20 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import TokenPredictionHead
+from multimolecule.modules.functional import one_hot_embeddings
 
 from ..modeling_outputs import TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_procapnet import ProCapNetConfig
 
 
 class ProCapNetPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = ProCapNetConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -290,8 +286,7 @@ class ProCapNetEmbedding(nn.Module):
     def __init__(self, config: ProCapNetConfig):
         super().__init__()
         self.vocab_size = config.vocab_size
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
     def forward(
@@ -304,13 +299,7 @@ class ProCapNetEmbedding(nn.Module):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("input_ids must be provided when inputs_embeds is None")
-            invalid = (input_ids < 0) | (input_ids >= self.vocab_size)
-            inputs_embeds = F.one_hot(
-                input_ids.clamp(min=0, max=self.vocab_size - 1),
-                num_classes=self.vocab_size,
-            ).to(dtype=dtype)
-            if invalid.any():
-                inputs_embeds = inputs_embeds * (~invalid).unsqueeze(-1).to(dtype=dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             inputs_embeds = inputs_embeds.to(dtype=dtype)
         if attention_mask is not None:
@@ -435,7 +424,8 @@ class ProCapNetProfileCountHead(nn.Module):
         if labels is not None:
             profile_labels, count_labels = _unpack_labels(labels)
             profile_loss = _multinomial_nll(profile_logits, profile_labels)
-            count_loss = F.mse_loss(count_logits, _log1p(count_labels).to(count_logits.dtype))
+            count_target = torch.log1p(count_labels)
+            count_loss = F.mse_loss(count_logits, count_target.to(count_logits.dtype))
             loss = profile_loss + self.count_loss_weight * count_loss
 
         return ProCapNetHeadOutput(profile_logits=profile_logits, count_logits=count_logits, loss=loss)
@@ -458,11 +448,6 @@ def _center_crop_for_profile(hidden_state: Tensor, profile_length: int, profile_
         )
     left = (sequence_length - target_length) // 2
     return hidden_state[..., left : left + target_length]
-
-
-def _log1p(counts: Tensor) -> Tensor:
-    """`log(count + 1)` matching the upstream ProCapNet ``log1pMSELoss`` target transform."""
-    return torch.log(counts.to(torch.get_default_dtype()) + 1)
 
 
 def _multinomial_nll(logits: Tensor, observed: Tensor) -> Tensor:
@@ -515,7 +500,7 @@ class ProCapNetHeadOutput(ModelOutput):
     Output of the factorized ProCapNet profile/count head.
 
     Args:
-        loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+        loss (`torch.FloatTensor`, *optional*, returned when `labels` are provided):
             Composite multinomial-NLL + weighted count-MSE loss.
         profile_logits (`torch.FloatTensor` of shape `(batch_size, profile_length, num_strands)`):
             Per-position, two-stranded multinomial logits.
@@ -539,7 +524,7 @@ class ProCapNetProfilePredictorOutput(ModelOutput):
     [`postprocess`][multimolecule.models.ProCapNetForProfilePrediction.postprocess] to recombine them.
 
     Args:
-        loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+        loss (`torch.FloatTensor`, *optional*, returned when `labels` are provided):
             Composite multinomial-NLL (profile) + weighted count-MSE (count) loss.
         profile_logits (`torch.FloatTensor` of shape `(batch_size, profile_length, num_strands)`):
             Per-position, two-stranded multinomial logits.

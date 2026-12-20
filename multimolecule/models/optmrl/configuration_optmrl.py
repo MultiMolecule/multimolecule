@@ -27,18 +27,13 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class OptMrlConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`OptMrlModel`][multimolecule.models.OptMrlModel]. It is used to instantiate an OptMRL model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the OptMRL [ohlerlab/mlcis](https://github.com/ohlerlab/mlcis) architecture.
+    Configuration for [`OptMrlModel`][multimolecule.models.OptMrlModel].
+
+    Defaults follow the OptMRL [ohlerlab/mlcis](https://github.com/ohlerlab/mlcis) architecture.
 
     OptMRL predicts the mean ribosome load (MRL) of an mRNA from the 50 nucleotides immediately upstream of the coding
     sequence. The published architecture is a three-layer 1D convolutional stack (same padding, length preserved)
     followed by a flattening dense bottleneck and a scalar regression head.
-
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
 
     Args:
         vocab_size:
@@ -70,11 +65,8 @@ class OptMrlConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import OptMrlConfig, OptMrlModel
-        >>> # Initializing an OptMRL ohlerlab/mlcis style configuration
         >>> configuration = OptMrlConfig()
-        >>> # Initializing a model (with random weights) from the configuration
         >>> model = OptMrlModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

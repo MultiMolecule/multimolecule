@@ -27,16 +27,11 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class A2zChromatinConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of an
-    [`A2zChromatinModel`][multimolecule.models.A2zChromatinModel]. It is used to instantiate an a2z-chromatin model
-    according to the specified arguments, defining the model architecture. Instantiating a configuration with the
-    defaults will yield a similar configuration to that of the a2z-chromatin
-    [twrightsman/a2z-regulatory](https://github.com/twrightsman/a2z-regulatory) architecture (DanQ topology trained on
-    angiosperm chromatin data, distributed via Kipoi as `a2z-accessibility` and `a2z-methylation`).
+    Configuration for [`A2zChromatinModel`][multimolecule.models.A2zChromatinModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the a2z-chromatin [twrightsman/a2z-regulatory](https://github.com/twrightsman/a2z-regulatory)
+    architecture (DanQ topology trained on angiosperm chromatin data, distributed via Kipoi as `a2z-accessibility` and
+    `a2z-methylation`).
 
     Args:
         vocab_size:
@@ -77,16 +72,13 @@ class A2zChromatinConfig(PreTrainedConfig):
             `a2z-accessibility` variant, lack of DNA methylation for the `a2z-methylation` variant).
             Defaults to 1.
         head:
-            The configuration of the prediction head. Defaults to a binary classification head
+            Prediction head configuration. Defaults to a binary classification head
             (`problem_type="binary"`), matching a2z-chromatin's per-window accessibility / unmethylation task.
 
     Examples:
         >>> from multimolecule import A2zChromatinConfig, A2zChromatinModel
-        >>> # Initializing an a2z-chromatin multimolecule/a2zchromatin-accessibility style configuration
         >>> configuration = A2zChromatinConfig()
-        >>> # Initializing a random-weight model from the multimolecule/a2zchromatin-accessibility style configuration
         >>> model = A2zChromatinModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

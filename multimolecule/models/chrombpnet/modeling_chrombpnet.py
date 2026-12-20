@@ -33,23 +33,19 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 
 from multimolecule.modules import TokenPredictionHead
+from multimolecule.modules.functional import one_hot_embeddings
 
 from ..modeling_outputs import TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_chrombpnet import ChromBpNetConfig
 
 
 class ChromBpNetPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = ChromBpNetConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -75,17 +71,10 @@ class ChromBpNetPreTrainedModel(PreTrainedModel):
 
 class ChromBpNetModel(ChromBpNetPreTrainedModel):
     """
-    The bare ChromBPNet model: an enzyme-bias sub-model composed with a bias-corrected accessibility sub-model.
+    ChromBPNet predicts base-resolution ATAC-seq or DNase-seq profiles and total counts from DNA sequences.
 
-    ChromBPNet predicts base-resolution chromatin accessibility (ATAC-seq / DNase-seq) with explicit enzyme-bias
-    correction. It internally owns two BPNet-style dilated-convolution sub-models and composes them so the model
-    exposes a single clean factorized profile/count output:
-
-    - the *bias* sub-model captures the Tn5/DNase enzyme cleavage bias on chromatin background;
-    - the *accessibility* sub-model learns the bias-corrected accessibility signal.
-
-    The two sub-models are composed internally: their per-position profile logits are added, and their count logits are
-    combined in log/exp space via `logsumexp`. The sub-model split is an implementation detail, not a user-facing API.
+    The model combines a bias-corrected accessibility signal with Tn5 or DNase cleavage bias. It adds the
+    two branches' per-position profile logits and combines their count logits with `logsumexp`.
 
     Examples:
         >>> from multimolecule import ChromBpNetConfig, ChromBpNetModel, DnaTokenizer
@@ -328,8 +317,7 @@ class ChromBpNetEmbedding(nn.Module):
     def __init__(self, config: ChromBpNetConfig):
         super().__init__()
         self.vocab_size = config.vocab_size
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
     def forward(
@@ -342,10 +330,7 @@ class ChromBpNetEmbedding(nn.Module):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("You have to specify input_ids when inputs_embeds is not provided")
-            inputs_embeds = F.one_hot(input_ids.clamp(min=0, max=self.vocab_size - 1), self.vocab_size).to(dtype)
-            invalid = (input_ids < 0) | (input_ids >= self.vocab_size)
-            if invalid.any():
-                inputs_embeds = inputs_embeds * (~invalid).unsqueeze(-1).to(dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             inputs_embeds = inputs_embeds.to(dtype=dtype)
         if attention_mask is not None:
@@ -369,7 +354,7 @@ class ChromBpNetBranch(nn.Module):
         self.num_strands = config.num_strands
         self.profile_length = config.profile_length
         self.profile_kernel_size = config.profile_kernel_size
-        self.valid_trim = _valid_trim(config, num_dilated_layers)
+        self.valid_trim = config.valid_trim(num_dilated_layers)
         self.stem = ChromBpNetStem(config, hidden_size=hidden_size)
         self.layer = nn.ModuleList(
             [ChromBpNetLayer(config, hidden_size=hidden_size, dilation=2 ** (i + 1)) for i in range(num_dilated_layers)]
@@ -518,12 +503,6 @@ def _center_crop_for_count(hidden_state: Tensor, valid_trim: int) -> Tensor:
     return hidden_state[..., left : left + target_length]
 
 
-def _valid_trim(config: ChromBpNetConfig, num_dilated_layers: int) -> int:
-    return (config.stem_kernel_size - 1) + sum(
-        (config.dilated_kernel_size - 1) * 2 ** (i + 1) for i in range(num_dilated_layers)
-    )
-
-
 def _multinomial_nll(logits: Tensor, observed: Tensor) -> Tensor:
     r"""
     Per-position multinomial negative log-likelihood, averaged over the batch and label channels.
@@ -580,7 +559,7 @@ class ChromBpNetHeadOutput(ModelOutput):
     Output of the factorized ChromBPNet profile/count head.
 
     Args:
-        loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+        loss (`torch.FloatTensor`, *optional*, returned when `labels` are provided):
             Composite multinomial-NLL + weighted count-MSE loss.
         profile_logits (`torch.FloatTensor` of shape `(batch_size, profile_length, num_labels)`):
             Per-position multinomial logits.
@@ -604,7 +583,7 @@ class ChromBpNetProfilePredictorOutput(ModelOutput):
     [`postprocess`][multimolecule.models.ChromBpNetForProfilePrediction.postprocess] to recombine them.
 
     Args:
-        loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+        loss (`torch.FloatTensor`, *optional*, returned when `labels` are provided):
             Composite multinomial-NLL (profile) + weighted count-MSE (count) loss.
         profile_logits (`torch.FloatTensor` of shape `(batch_size, profile_length, num_labels)`):
             Per-position multinomial logits, where `num_labels = num_tasks * num_strands`.

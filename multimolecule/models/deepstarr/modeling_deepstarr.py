@@ -23,37 +23,33 @@
 from __future__ import annotations
 
 import math
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 from danling import NestedTensor
 from torch import Tensor, nn
-from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import ModelOutput, TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
-from multimolecule.modules import SequencePredictionHead, preserve_batch_norm_stats
+from multimolecule.modules import SequencePredictionHead
+from multimolecule.modules.context import checkpoint_with_batch_norm
+from multimolecule.modules.functional import one_hot_embeddings
 
 from ..modeling_outputs import SequencePredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_deepstarr import DeepStarrConfig
 
 
 class DeepStarrPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = DeepStarrConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
+    _input_embed_layer = "embeddings"
     _can_record_outputs: dict[str, Any] | None = None
     _no_split_modules = ["DeepStarrBlock"]
 
@@ -160,9 +156,9 @@ class DeepStarrForSequencePrediction(DeepStarrPreTrainedModel):
 
     @property
     def output_channels(self) -> list[str]:
-        if self.config.num_labels == 2:
+        if self.sequence_head.num_labels == 2:
             return ["developmental", "housekeeping"]
-        return [f"enhancer_activity_{index}" for index in range(self.config.num_labels)]
+        return [f"enhancer_activity_{index}" for index in range(self.sequence_head.num_labels)]
 
     @can_return_tuple
     def forward(
@@ -197,8 +193,7 @@ class DeepStarrEmbedding(nn.Module):
         super().__init__()
         self.vocab_size = config.vocab_size
         self.input_length = config.input_length
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self._dtype_reference: Tensor
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
@@ -213,10 +208,7 @@ class DeepStarrEmbedding(nn.Module):
             if input_ids is None:
                 raise ValueError("input_ids must be specified when inputs_embeds is not provided")
             self._check_input_length(input_ids.size(-1))
-            inputs_embeds = F.one_hot(input_ids.clamp(min=0, max=self.vocab_size - 1), self.vocab_size).to(dtype)
-            invalid = (input_ids < 0) | (input_ids >= self.vocab_size)
-            if invalid.any():
-                inputs_embeds = inputs_embeds * (~invalid).unsqueeze(-1).to(dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             self._check_input_length(inputs_embeds.size(1))
             inputs_embeds = inputs_embeds.to(dtype)
@@ -247,11 +239,7 @@ class DeepStarrEncoder(nn.Module):
     def forward(self, hidden_state: Tensor) -> Tensor:
         for block in self.blocks:
             if self.gradient_checkpointing and self.training:
-                hidden_state = self._gradient_checkpointing_func(
-                    block.__call__,
-                    hidden_state,
-                    context_fn=lambda block=block: (nullcontext(), preserve_batch_norm_stats(block)),
-                )
+                hidden_state = checkpoint_with_batch_norm(self._gradient_checkpointing_func, block, hidden_state)
             else:
                 hidden_state = block(hidden_state)
         return self.flatten(hidden_state)
@@ -322,7 +310,7 @@ class DeepStarrModelOutput(ModelOutput):
             when `config.output_hidden_states=True`):
             Hidden-states of the model at the output of each layer.
         attentions (`tuple(torch.FloatTensor)`, *optional*):
-            Always `None`; DeepSTARR is a convolutional model without attention.
+            Always `None`.
     """
 
     last_hidden_state: torch.FloatTensor | None = None

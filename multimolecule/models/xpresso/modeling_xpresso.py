@@ -33,27 +33,24 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import SequencePredictionHead
+from multimolecule.modules.functional import one_hot_embeddings, unpad_sequences
 
 from ..modeling_outputs import SequencePredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_xpresso import XpressoConfig
 
 
 class XpressoPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = XpressoConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
+    _input_embed_layer = "embeddings"
     _can_record_outputs: dict[str, Any] | None = None
     _no_split_modules = ["XpressoBlock"]
 
@@ -127,22 +124,20 @@ class XpressoModel(XpressoPreTrainedModel):
         """
         if input_ids is not None and inputs_embeds is not None:
             raise ValueError("You cannot specify both input_ids and inputs_embeds at the same time")
-        if input_ids is None and inputs_embeds is None:
+        inputs = input_ids if input_ids is not None else inputs_embeds
+        if inputs is None:
             raise ValueError("You have to specify either input_ids or inputs_embeds")
 
-        if isinstance(input_ids, NestedTensor):
-            attention_mask = input_ids.mask
-            input_ids = input_ids.tensor
-        if isinstance(inputs_embeds, NestedTensor):
-            attention_mask = inputs_embeds.mask
-            inputs_embeds = inputs_embeds.tensor
-        if input_ids is not None:
-            batch_size = input_ids.size(0)
-        else:
-            if inputs_embeds is None:
-                raise ValueError("You have to specify either input_ids or inputs_embeds")
-            batch_size = inputs_embeds.size(0)
-        self._validate_features(features, batch_size)
+        if isinstance(attention_mask, NestedTensor):
+            attention_mask = attention_mask.tensor
+        if isinstance(inputs, NestedTensor):
+            inputs, mask = inputs.tensor_mask
+            attention_mask = mask if attention_mask is None else mask & attention_mask.bool()
+            if input_ids is not None:
+                input_ids = inputs
+            else:
+                inputs_embeds = inputs
+        self._validate_features(features, inputs.size(0))
 
         embedding_output = self.embeddings(
             input_ids=input_ids,
@@ -211,9 +206,9 @@ class XpressoForSequencePrediction(XpressoPreTrainedModel):
 
     @property
     def output_channels(self) -> list[str]:
-        if self.config.num_labels == 1:
+        if self.sequence_head.num_labels == 1:
             return ["expression"]
-        return [f"expression_{index}" for index in range(self.config.num_labels)]
+        return [f"expression_{index}" for index in range(self.sequence_head.num_labels)]
 
     @can_return_tuple
     def forward(
@@ -250,8 +245,7 @@ class XpressoEmbedding(nn.Module):
         super().__init__()
         self.vocab_size = config.vocab_size
         self.input_length = config.input_length
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
     def forward(
@@ -264,30 +258,25 @@ class XpressoEmbedding(nn.Module):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("You have to specify either input_ids or inputs_embeds")
-            inputs_embeds = F.one_hot(input_ids.clamp(min=0, max=self.vocab_size - 1), self.vocab_size).to(dtype)
-            invalid = (input_ids < 0) | (input_ids >= self.vocab_size)
-            if invalid.any():
-                inputs_embeds = inputs_embeds * (~invalid).unsqueeze(-1).to(dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             inputs_embeds = inputs_embeds.to(dtype=dtype)
         if attention_mask is not None:
             inputs_embeds = (inputs_embeds * attention_mask.unsqueeze(-1)).to(inputs_embeds.dtype)
+            if inputs_embeds.size(1) > self.input_length:
+                inputs_embeds = unpad_sequences(inputs_embeds, attention_mask)
         inputs_embeds = inputs_embeds.transpose(1, 2)
-        # Xpresso consumes a fixed promoter window: right-pad or center-crop to `input_length`.
-        length = inputs_embeds.size(2)
+        if isinstance(inputs_embeds, NestedTensor):
+            return torch.stack([self._window(row) for row in inputs_embeds])
+        return self._window(inputs_embeds)
+
+    def _window(self, inputs_embeds: Tensor) -> Tensor:
+        # Right-pad short promoters and center-crop longer ones.
+        length = inputs_embeds.size(-1)
         if length < self.input_length:
-            pad = torch.zeros(
-                inputs_embeds.size(0),
-                self.vocab_size,
-                self.input_length - length,
-                device=inputs_embeds.device,
-                dtype=inputs_embeds.dtype,
-            )
-            inputs_embeds = torch.cat([inputs_embeds, pad], dim=2)
-        elif length > self.input_length:
-            start = (length - self.input_length) // 2
-            inputs_embeds = inputs_embeds[:, :, start : start + self.input_length]
-        return inputs_embeds
+            return F.pad(inputs_embeds, (0, self.input_length - length))
+        start = (length - self.input_length) // 2
+        return inputs_embeds[..., start : start + self.input_length]
 
 
 class XpressoEncoder(nn.Module):
@@ -439,9 +428,8 @@ class XpressoModelOutput(ModelOutput):
             when `config.output_hidden_states=True`):
             Tuple of `torch.FloatTensor` (one for the embedding output plus one after each convolutional block) of
             shape `(batch_size, length, channels)`. Convolutional feature maps recorded along the encoder stack.
-        attentions (always `None`):
-            Xpresso is a purely convolutional architecture and has no attention; this field is always `None` and is
-            present only for compatibility with the Transformers output convention.
+        attentions:
+            Always `None`.
     """
 
     last_hidden_state: torch.FloatTensor | None = None

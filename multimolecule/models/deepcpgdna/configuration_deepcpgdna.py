@@ -27,24 +27,15 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class DeepCpgDnaConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`DeepCpgDnaModel`][multimolecule.models.DeepCpgDnaModel]. It is used to instantiate a DeepCpG-DNA model according
-    to the specified arguments, defining the model architecture. Instantiating a configuration with the defaults will
-    yield a similar configuration to that of the DeepCpG DNA submodule
-    ([cangermueller/deepcpg](https://github.com/cangermueller/deepcpg)) `CnnL2h128` architecture as distributed for the
-    Smallwood2014 serum mESC checkpoint.
+    Configuration for [`DeepCpgDnaModel`][multimolecule.models.DeepCpgDnaModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the DeepCpG DNA submodule ([cangermueller/deepcpg](https://github.com/cangermueller/deepcpg))
+    `CnnL2h128` architecture as distributed for the Smallwood2014 serum mESC checkpoint.
 
     Args:
         vocab_size:
-            Vocabulary size of the DeepCpG-DNA model. DeepCpG consumes a one-hot encoding of DNA nucleotides, so this
-            also defines the number of input channels of the first convolution. Defaults to 5 to match the
-            MultiMolecule `streamline` DNA alphabet (`A`, `C`, `G`, `T`, `N`); the upstream four-channel kernel is
-            reordered into this slot layout in the converter, leaving the `N` channel zero.
-            Defaults to 5.
+            Number of one-hot input channels. The default alphabet is `ACGTN`, with zero weights for `N`
+            in the converted checkpoint.
         sequence_length:
             The fixed length of the DNA window (in base pairs) centered on a CpG site.
             Defaults to 1001.
@@ -67,16 +58,13 @@ class DeepCpgDnaConfig(PreTrainedConfig):
             single cells in the training dataset and is **dataset-specific**.
             Defaults to 18 to match the Smallwood2014 serum mESC checkpoint.
         head:
-            The configuration of the prediction head. Defaults to a per-cell binary methylation head
+            Prediction head configuration. Defaults to a per-cell binary methylation head
             (`problem_type="binary"`), matching DeepCpG-DNA's per-cell methylation task.
 
     Examples:
         >>> from multimolecule import DeepCpgDnaConfig, DeepCpgDnaModel
-        >>> # Initializing a DeepCpG-DNA multimolecule/deepcpgdna style configuration
         >>> configuration = DeepCpgDnaConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/deepcpgdna style configuration
         >>> model = DeepCpgDnaModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

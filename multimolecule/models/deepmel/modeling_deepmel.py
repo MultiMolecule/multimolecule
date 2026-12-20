@@ -39,17 +39,13 @@ from transformers.utils.generic import can_return_tuple, merge_with_config_defau
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import HeadConfig, HeadOutput
+from multimolecule.modules.functional import compute_loss, one_hot_embeddings
 
 from ..modeling_outputs import SequencePredictorOutput
 from .configuration_deepmel import DeepMelConfig
 
 
 class DeepMelPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = DeepMelConfig
     base_model_prefix = "model"
     # LSTM state is not trivially recomputable (hard-sigmoid custom cell + variational dropout), so gradient
@@ -261,13 +257,10 @@ class DeepMelSequencePredictionHead(nn.Module):
         probabilities = (forward_probs + reverse_probs) / 2.0
         probabilities = probabilities.clamp(min=1e-7, max=1.0 - 1e-7)
         logits = torch.logit(probabilities)
-        loss: Tensor | None = None
+        loss = None
         if labels is not None:
-            # BCE on the averaged probability (not on re-logited logits): the shared Criterion expects
-            # raw logits and would apply sigmoid again, producing incorrect gradients for this model.
-            loss = F.binary_cross_entropy(
-                probabilities,
-                labels.to(probabilities.dtype),
+            loss = compute_loss(
+                F.binary_cross_entropy, probabilities, labels.to(probabilities.dtype), self.config.loss_weight
             )
         return HeadOutput(logits, loss)
 
@@ -284,8 +277,7 @@ class DeepMelEmbedding(nn.Module):
         super().__init__()
         self.vocab_size = config.vocab_size
         self.input_length = config.input_length
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16) so F.one_hot output
-        # (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
         # Reverse-complement permutation for the MultiMolecule DNA alphabet (`ACGTN...`). The first four channels
         # represent A, C, G, T and are swapped pairwise (A<->T, C<->G); any additional channels (e.g. `N` or IUPAC
@@ -303,10 +295,7 @@ class DeepMelEmbedding(nn.Module):
             if input_ids is None:
                 raise ValueError("input_ids must be specified when inputs_embeds is not provided")
             self._check_input_length(input_ids.size(-1))
-            inputs_embeds = F.one_hot(input_ids.clamp(min=0, max=self.vocab_size - 1), self.vocab_size).to(dtype)
-            invalid = (input_ids < 0) | (input_ids >= self.vocab_size)
-            if invalid.any():
-                inputs_embeds = inputs_embeds * (~invalid).unsqueeze(-1).to(dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             self._check_input_length(inputs_embeds.size(1))
             inputs_embeds = inputs_embeds.to(dtype)
@@ -532,7 +521,7 @@ class DeepMelModelOutput(ModelOutput):
             is passed or when `config.output_hidden_states=True`):
             Tuple of encoder outputs captured from both the forward and reverse-complement branches.
         attentions (`tuple(torch.FloatTensor)`, *optional*):
-            Always `None`; DeepMEL is a convolutional + recurrent model without explicit attention layers.
+            Always `None`.
     """
 
     last_hidden_state: torch.FloatTensor | None = None

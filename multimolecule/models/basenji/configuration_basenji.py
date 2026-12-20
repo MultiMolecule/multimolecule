@@ -66,15 +66,10 @@ class BasenjiBlockConfig(FlatDict):
 
 class BasenjiConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`BasenjiModel`][multimolecule.models.BasenjiModel]. It is used to instantiate a Basenji model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    configuration that faithfully reproduces the upstream Basenji2 human graph
-    ([calico/basenji](https://github.com/calico/basenji), `manuscripts/cross2020/params_human.json`).
+    Configuration for [`BasenjiModel`][multimolecule.models.BasenjiModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the Basenji2 human graph ([calico/basenji](https://github.com/calico/basenji),
+    `manuscripts/cross2020/params_human.json`).
 
     Basenji2 predicts genomic coverage tracks at a *binned* resolution. A long DNA window of
     `sequence_length` base pairs is downsampled by the convolution + pooling stem and tower, then
@@ -131,11 +126,8 @@ class BasenjiConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import BasenjiConfig, BasenjiModel
-        >>> # Initializing a Basenji multimolecule/basenji style configuration
         >>> configuration = BasenjiConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/basenji style configuration
         >>> model = BasenjiModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -210,8 +202,6 @@ class BasenjiConfig(PreTrainedConfig):
             raise ValueError(f"blocks.bottleneck_size must be >= 1, got {self.blocks.bottleneck_size}")
         if self.crop_bins < 0:
             raise ValueError(f"crop_bins must be >= 0, got {self.crop_bins}")
-        if self.pool_factor <= 0:
-            raise ValueError(f"pool_factor must be positive, got {self.pool_factor}")
         if self.sequence_length % self.pool_factor != 0:
             raise ValueError(
                 f"sequence_length ({self.sequence_length}) must be divisible by the total pooling "

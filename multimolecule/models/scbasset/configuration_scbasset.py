@@ -27,15 +27,10 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class ScBassetConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`ScBassetModel`][multimolecule.models.ScBassetModel]. It is used to instantiate a scBasset model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the scBasset [calico/scBasset](https://github.com/calico/scBasset) architecture as
-    distributed for the Buenrostro2018 hematopoiesis tutorial checkpoint.
+    Configuration for [`ScBassetModel`][multimolecule.models.ScBassetModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the scBasset [calico/scBasset](https://github.com/calico/scBasset) architecture as distributed for
+    the Buenrostro2018 hematopoiesis tutorial checkpoint.
 
     Args:
         vocab_size:
@@ -86,16 +81,13 @@ class ScBassetConfig(PreTrainedConfig):
             hematopoiesis checkpoint has 2034 cells.
             Defaults to 2034.
         head:
-            The configuration of the prediction head. Defaults to a per-cell binary accessibility head
+            Prediction head configuration. Defaults to a per-cell binary accessibility head
             (`problem_type="binary"`), matching scBasset's per-cell accessibility task.
 
     Examples:
         >>> from multimolecule import ScBassetConfig, ScBassetModel
-        >>> # Initializing a scBasset multimolecule/scbasset style configuration
         >>> configuration = ScBassetConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/scbasset style configuration
         >>> model = ScBassetModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

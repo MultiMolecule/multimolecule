@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,27 +31,26 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import ModelOutput, TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
-from multimolecule.modules import SequencePredictionHead, preserve_batch_norm_stats
+from multimolecule.modules import SequencePredictionHead
+from multimolecule.modules.context import checkpoint_with_batch_norm
+from multimolecule.modules.functional import one_hot_embeddings
 
+from ..configuration_utils import output_channel_names
 from ..modeling_outputs import SequencePredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_scbasset import ScBassetConfig
 
 
 class ScBassetPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = ScBassetConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
+    _input_embed_layer = "embeddings"
     _can_record_outputs: dict[str, Any] | None = None
     _no_split_modules = ["ScBassetConvLayer"]
 
@@ -143,8 +141,8 @@ class ScBassetForSequencePrediction(ScBassetPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (2, 2034)))
         >>> output["logits"].shape
         torch.Size([2, 2034])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<...>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: ScBassetConfig):
@@ -158,12 +156,7 @@ class ScBassetForSequencePrediction(ScBassetPreTrainedModel):
 
     @property
     def output_channels(self) -> list[str]:
-        id2label = getattr(self.config, "id2label", None)
-        if id2label is not None:
-            labels = [str(id2label.get(index, f"cell_{index}")) for index in range(self.config.num_labels)]
-            if any(label != f"LABEL_{index}" for index, label in enumerate(labels)):
-                return labels
-        return [f"cell_{index}" for index in range(self.config.num_labels)]
+        return output_channel_names(self.sequence_head.num_labels, self.config.id2label, "cell")
 
     @can_return_tuple
     def forward(
@@ -207,8 +200,7 @@ class ScBassetEmbedding(nn.Module):
         super().__init__()
         self.vocab_size = config.vocab_size
         self.sequence_length = config.sequence_length
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
     def forward(
@@ -222,10 +214,7 @@ class ScBassetEmbedding(nn.Module):
             if input_ids is None:
                 raise ValueError("You have to specify input_ids when inputs_embeds is not provided")
             self._check_sequence_length(input_ids.size(-1))
-            inputs_embeds = F.one_hot(input_ids.clamp(min=0, max=self.vocab_size - 1), self.vocab_size).to(dtype)
-            invalid = (input_ids < 0) | (input_ids >= self.vocab_size)
-            if invalid.any():
-                inputs_embeds = inputs_embeds * (~invalid).unsqueeze(-1).to(dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype)
         else:
             self._check_sequence_length(inputs_embeds.size(1))
             inputs_embeds = inputs_embeds.to(dtype)
@@ -286,7 +275,6 @@ class ScBassetEncoder(nn.Module):
 
     @staticmethod
     def _conv_output_size(config: ScBassetConfig) -> int:
-        # Keras MaxPool1D(padding="same") is ceil-mode pooling.
         length = -(-config.sequence_length // config.stem_pool_size)
         for _ in config.tower_channels:
             length = -(-length // config.tower_pool_size)
@@ -295,11 +283,7 @@ class ScBassetEncoder(nn.Module):
     def forward(self, hidden_state: Tensor) -> Tensor:
         for layer in self.layers:
             if self.gradient_checkpointing and self.training:
-                hidden_state = self._gradient_checkpointing_func(
-                    layer.__call__,
-                    hidden_state,
-                    context_fn=lambda layer=layer: (nullcontext(), preserve_batch_norm_stats(layer)),
-                )
+                hidden_state = checkpoint_with_batch_norm(self._gradient_checkpointing_func, layer, hidden_state)
             else:
                 hidden_state = layer(hidden_state)
         # Upstream dense_block applies its activation BEFORE flattening; the flatten then uses Keras
@@ -328,14 +312,7 @@ class ScBassetConvLayer(nn.Module):
     ):
         super().__init__()
         self.activation = ACT2FN[config.hidden_act]
-        # Keras Conv1D padding="same" with stride 1 == torch padding=kernel_size // 2 for odd kernels.
-        self.conv = nn.Conv1d(
-            in_channels,
-            out_channels,
-            kernel_size=kernel_size,
-            padding=kernel_size // 2,
-            bias=False,
-        )
+        self.conv = nn.Conv1d(in_channels, out_channels, kernel_size=kernel_size, padding="same", bias=False)
         self.batch_norm = nn.BatchNorm1d(out_channels, config.batch_norm_eps, config.batch_norm_momentum)
         self.pool_size = pool_size
 
@@ -373,18 +350,12 @@ class ScBassetBottleneck(nn.Module):
 
 
 def _same_max_pool1d(hidden_state: Tensor, pool_size: int) -> Tensor:
-    """Keras `MaxPool1D(pool_size, padding="same")`.
-
-    TensorFlow "same" pooling produces `ceil(L / pool_size)` outputs and pads the right edge so the final
-    window is full; the pad value does not affect the max because TF excludes padded positions. We replicate
-    that by padding the right edge with `-inf` and using ceil-mode would double-count, so pad explicitly.
-    """
-    length = hidden_state.shape[-1]
-    output_length = -(-length // pool_size)
-    pad = output_length * pool_size - length
-    if pad > 0:
-        hidden_state = F.pad(hidden_state, (0, pad), value=float("-inf"))
-    return F.max_pool1d(hidden_state, kernel_size=pool_size, stride=pool_size)
+    """Keras SAME pooling splits padding evenly and puts any extra position on the right."""
+    pad = -hidden_state.size(-1) % pool_size
+    if pad:
+        left = pad // 2
+        hidden_state = F.pad(hidden_state, (left, pad - left), value=float("-inf"))
+    return F.max_pool1d(hidden_state, pool_size)
 
 
 @dataclass
@@ -401,8 +372,7 @@ class ScBassetModelOutput(ModelOutput):
             when `config.output_hidden_states=True`):
             Tuple containing the one-hot embedding output and the final bottleneck embedding.
         attentions:
-            Always `None`; scBasset is a convolutional model and has no attention layers. Provided for compatibility
-            with the Transformers output convention.
+            Always `None`.
     """
 
     last_hidden_state: torch.FloatTensor | None = None

@@ -27,15 +27,9 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class XpressoConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`XpressoModel`][multimolecule.models.XpressoModel]. It is used to instantiate a Xpresso model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the Xpresso
-    [vagarwal87/Xpresso](https://github.com/vagarwal87/Xpresso) architecture.
+    Configuration for [`XpressoModel`][multimolecule.models.XpressoModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the Xpresso [vagarwal87/Xpresso](https://github.com/vagarwal87/Xpresso) architecture.
 
     Args:
         vocab_size:
@@ -66,16 +60,13 @@ class XpressoConfig(PreTrainedConfig):
         num_labels:
             Number of output labels. Xpresso predicts a single scalar mRNA expression value.
         head:
-            The configuration of the prediction head. Defaults to a regression head
+            Prediction head configuration. Defaults to a regression head
             (`problem_type="regression"`), matching Xpresso's mRNA abundance prediction task.
 
     Examples:
         >>> from multimolecule import XpressoConfig, XpressoModel
-        >>> # Initializing a Xpresso multimolecule/xpresso style configuration
         >>> configuration = XpressoConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/xpresso style configuration
         >>> model = XpressoModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -127,9 +118,6 @@ class XpressoConfig(PreTrainedConfig):
         self.hidden_act = hidden_act
         self.hidden_dropout = hidden_dropout
         self.num_labels = num_labels
-        # `hidden_size` is the dimensionality of the pooled representation consumed by
-        # `SequencePredictionHead`; it equals the width of the last fully-connected layer.
-        self.hidden_size = self.fc_dims[-1]
         if head is None:
             head = HeadConfig(problem_type="regression")
         else:
@@ -138,6 +126,7 @@ class XpressoConfig(PreTrainedConfig):
                 head.problem_type = "regression"
         self.head = head
         self._validate()
+        self.hidden_size = self.fc_dims[-1]
 
     def _validate(self) -> None:
         per_layer = {

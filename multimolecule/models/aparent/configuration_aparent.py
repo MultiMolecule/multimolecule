@@ -27,14 +27,9 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class AparentConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`AparentModel`][multimolecule.models.AparentModel]. It is used to instantiate an APARENT model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the APARENT [johli/aparent](https://github.com/johli/aparent) architecture.
+    Configuration for [`AparentModel`][multimolecule.models.AparentModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the APARENT [johli/aparent](https://github.com/johli/aparent) architecture.
 
     Args:
         vocab_size:
@@ -75,11 +70,8 @@ class AparentConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import AparentConfig, AparentModel
-        >>> # Initializing an APARENT johli/aparent style configuration
         >>> configuration = AparentConfig()
-        >>> # Initializing a model (with random weights) from the configuration
         >>> model = AparentModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

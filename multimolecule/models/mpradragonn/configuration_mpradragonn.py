@@ -27,15 +27,10 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class MpraDragoNnConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`MpraDragoNnModel`][multimolecule.models.MpraDragoNnModel]. It is used to instantiate an MPRA-DragoNN model
-    according to the specified arguments, defining the model architecture. Instantiating a configuration with the
-    defaults will yield a similar configuration to that of the MPRA-DragoNN
-    [kundajelab/MPRA-DragoNN](https://github.com/kundajelab/MPRA-DragoNN) ConvModel architecture.
+    Configuration for [`MpraDragoNnModel`][multimolecule.models.MpraDragoNnModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the MPRA-DragoNN [kundajelab/MPRA-DragoNN](https://github.com/kundajelab/MPRA-DragoNN) ConvModel
+    architecture.
 
     Args:
         vocab_size:
@@ -66,16 +61,13 @@ class MpraDragoNnConfig(PreTrainedConfig):
             lines, each with minP and SV40p reporter promoters, each measured as two replicates plus a pooled "avg"
             track (2 cells x 2 promoters x 3 measurements = 12 tasks).
         head:
-            The configuration of the prediction head. Defaults to a regression head
+            Prediction head configuration. Defaults to a regression head
             (`problem_type="regression"`), matching MPRA-DragoNN's MPRA activity prediction task.
 
     Examples:
         >>> from multimolecule import MpraDragoNnConfig, MpraDragoNnModel
-        >>> # Initializing an MPRA-DragoNN multimolecule/mpradragonn style configuration
         >>> configuration = MpraDragoNnConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/mpradragonn style configuration
         >>> model = MpraDragoNnModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -107,22 +99,17 @@ class MpraDragoNnConfig(PreTrainedConfig):
             raise ValueError(f"conv_kernel_sizes must have {num_conv_layers} entries, got {len(conv_kernel_sizes)}.")
         if input_length <= 0:
             raise ValueError(f"input_length must be positive, got {input_length}.")
-        trimmed = input_length
-        for kernel_size in conv_kernel_sizes:
-            trimmed = trimmed - kernel_size + 1
-            if trimmed <= 0:
-                raise ValueError(
-                    f"input_length={input_length} is too short for the configured conv stack; "
-                    f"the feature map collapses after kernel sizes {conv_kernel_sizes}."
-                )
         self.vocab_size = vocab_size
         self.input_length = input_length
         self.num_conv_layers = num_conv_layers
         self.conv_channels = conv_channels
         self.conv_kernel_sizes = conv_kernel_sizes
+        pooled_length = self.pooled_length
+        if pooled_length <= 0:
+            raise ValueError(f"input_length={input_length} is too short for kernel sizes {conv_kernel_sizes}.")
         # `hidden_size` is the dimensionality of the pooled feature vector that the prediction
         # head consumes (the flattened conv feature map), since MPRA-DragoNN has no learned pooler.
-        self.hidden_size = trimmed * conv_channels[-1]
+        self.hidden_size = pooled_length * conv_channels[-1]
         self.hidden_act = hidden_act
         self.hidden_dropout = hidden_dropout
         self.batch_norm_eps = batch_norm_eps
@@ -137,7 +124,4 @@ class MpraDragoNnConfig(PreTrainedConfig):
 
     @property
     def pooled_length(self) -> int:
-        length = self.input_length
-        for kernel_size in self.conv_kernel_sizes:
-            length = length - kernel_size + 1
-        return length
+        return self.input_length - sum(kernel_size - 1 for kernel_size in self.conv_kernel_sizes)

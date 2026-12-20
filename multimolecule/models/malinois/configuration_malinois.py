@@ -27,14 +27,9 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class MalinoisConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`MalinoisModel`][multimolecule.models.MalinoisModel]. It is used to instantiate a Malinois model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the Malinois [sjgosai/boda2](https://github.com/sjgosai/boda2) architecture.
+    Configuration for [`MalinoisModel`][multimolecule.models.MalinoisModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the Malinois [sjgosai/boda2](https://github.com/sjgosai/boda2) architecture.
 
     Args:
         vocab_size:
@@ -74,16 +69,13 @@ class MalinoisConfig(PreTrainedConfig):
             Number of regression outputs. Malinois predicts cell-type-informed cis-regulatory activity for three
             human cell lines: K562, HepG2 and SK-N-SH (in that order).
         head:
-            The configuration of the prediction head. Defaults to a regression head
+            Prediction head configuration. Defaults to a regression head
             (`problem_type="regression"`), matching Malinois's CRE activity prediction task.
 
     Examples:
         >>> from multimolecule import MalinoisConfig, MalinoisModel
-        >>> # Initializing a Malinois multimolecule/malinois style configuration
         >>> configuration = MalinoisConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/malinois style configuration
         >>> model = MalinoisModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

@@ -27,14 +27,9 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class DeepSeaConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`DeepSeaModel`][multimolecule.models.DeepSeaModel]. It is used to instantiate a DeepSEA model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the DeepSEA architecture from Zhou & Troyanskaya (Nat. Methods 2015).
+    Configuration for [`DeepSeaModel`][multimolecule.models.DeepSeaModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the DeepSEA architecture from Zhou & Troyanskaya (Nat. Methods 2015).
 
     Args:
         vocab_size:
@@ -71,16 +66,13 @@ class DeepSeaConfig(PreTrainedConfig):
             transcription-factor binding, and histone-mark peaks across multiple cell types).
             Defaults to 919.
         head:
-            The configuration of the prediction head. Defaults to a multi-label binary classification head
+            Prediction head configuration. Defaults to a multi-label binary classification head
             (`problem_type="multilabel"`), matching DeepSEA's chromatin-feature prediction task.
 
     Examples:
         >>> from multimolecule import DeepSeaConfig, DeepSeaModel
-        >>> # Initializing a DeepSEA multimolecule/deepsea style configuration
         >>> configuration = DeepSeaConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/deepsea style configuration
         >>> model = DeepSeaModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

@@ -42,6 +42,14 @@ def validate_attention_dimensions(hidden_size: int, num_attention_heads: int) ->
         )
 
 
+def output_channel_names(num_labels: int, id2label: dict[int, str] | None, prefix: str) -> list[str]:
+    """Name the head's output channels, replacing default Transformers labels with model-specific names."""
+    indices = range(num_labels)
+    if id2label and any(i in id2label and id2label[i] != f"LABEL_{i}" for i in indices):
+        return [str(id2label.get(i, f"{prefix}_{i}")) for i in indices]
+    return [f"{prefix}_{i}" for i in indices]
+
+
 class PreTrainedConfig(PretrainedConfig):
     r"""
     Base class for all model configuration classes.

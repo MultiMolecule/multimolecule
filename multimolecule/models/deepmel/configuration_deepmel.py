@@ -27,14 +27,9 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class DeepMelConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`DeepMelModel`][multimolecule.models.DeepMelModel]. It is used to instantiate a DeepMEL model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the DeepMEL [aertslab/DeepMEL](https://github.com/aertslab/DeepMEL) architecture.
+    Configuration for [`DeepMelModel`][multimolecule.models.DeepMelModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the DeepMEL [aertslab/DeepMEL](https://github.com/aertslab/DeepMEL) architecture.
 
     Args:
         vocab_size:
@@ -80,16 +75,13 @@ class DeepMelConfig(PreTrainedConfig):
             Number of multi-label binary topics. DeepMEL predicts 24 melanoma topics (4 MEL + 7 MES + others).
             Defaults to 24.
         head:
-            The configuration of the prediction head. Defaults to a multi-label binary classification head
+            Prediction head configuration. Defaults to a multi-label binary classification head
             (`problem_type="multilabel"`), matching DeepMEL's chromatin-topic prediction task.
 
     Examples:
         >>> from multimolecule import DeepMelConfig, DeepMelModel
-        >>> # Initializing a DeepMEL multimolecule/deepmel style configuration
         >>> configuration = DeepMelConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/deepmel style configuration
         >>> model = DeepMelModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
