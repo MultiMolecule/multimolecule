@@ -268,7 +268,6 @@ def _undirected_path(
     order = distances.argsort()
     order = order[reachable[order]]
     path = nodes[torch.cat((start.reshape(1), arcs[order, 1]))]
-    valid &= torch.isin(path, component).all()
     return valid, path.masked_select(valid)
 
 
@@ -367,10 +366,10 @@ class EdgeTable:
         self.__dict__.update(state)
         self._owners = WeakSet()
 
-    def _notify_owners(self, origin: _BaseGraph | None = None) -> None:
+    def _notify_owners(self, origin: _BaseGraph | None = None, *, force: bool = False) -> None:
         for owner in tuple(self._owners):
             if owner is not origin:
-                owner._synchronize_edges()
+                owner._synchronize_edges(force=force)
 
     def __post_init__(self) -> None:
         if self.edge_index.numel() == 0:
@@ -430,8 +429,6 @@ class EdgeTable:
         """Append a batch, validating features before updating any tensors."""
         if edge_indices.ndim != 2 or edge_indices.shape[1] != 2:
             raise ValueError("edge indices must have shape (E,2)")
-        if edge_indices.dtype.is_floating_point or edge_indices.dtype.is_complex or edge_indices.dtype == torch.bool:
-            raise TypeError("edge indices must use an integer dtype")
         new_edges = _integer_tensor(edge_indices, self.edge_index)
         features = features or None
         normalized = None
@@ -650,10 +647,8 @@ class _BaseGraph:
         are canonicalized without removing loops, duplicate rows or features.
         Other graphs sharing the edge table are also notified.
         """
-        self._synchronize_edges(force=True)
         self._edges._revision += 1
-        self._acknowledge_edges()
-        self._edges._notify_owners(self)
+        self._edges._notify_owners(force=True)
 
     @property
     def nodes(self) -> torch.Tensor:
@@ -758,8 +753,6 @@ class _BaseGraph:
         """Add multiple edges, optionally with attributes; skips duplicates unless multi-edges are allowed."""
         if edges.ndim != 2 or edges.shape[1] != 2:
             raise ValueError("edges must have shape (E,2)")
-        if edges.dtype.is_floating_point or edges.dtype.is_complex or edges.dtype == torch.bool:
-            raise TypeError("edges must use an integer dtype")
         edges = self._canonical_edges(_integer_tensor(edges, self.edge_index))
         if attrs is not None:
             for key, tensor in attrs.items():
@@ -786,13 +779,11 @@ class _BaseGraph:
         return edges
 
     def reindex_nodes(self, mapping: torch.Tensor) -> None:
-        """Relabel nodes simultaneously in one pass over the original edge endpoints."""
+        """Relabel nodes simultaneously using ``(old_id, new_id)`` pairs."""
         if mapping.ndim != 2 or mapping.shape[1] != 2:
             raise ValueError("mapping must have shape (K,2)")
         if mapping.shape[0] == 0:
             return
-        if mapping.dtype.is_floating_point or mapping.dtype.is_complex or mapping.dtype == torch.bool:
-            raise TypeError("mapping must use an integer dtype")
         mapping = _integer_tensor(mapping, self.edge_index)
         mapping = mapping[mapping[:, 0].argsort()]
         if torch.unique(mapping[:, 0]).numel() != mapping.shape[0]:
@@ -830,15 +821,11 @@ class _BaseGraph:
 
 
 class UndirectedGraph(_BaseGraph):
-    """Minimal undirected graph helper backed by torch edge indices.
+    """Undirected graph with integer node IDs and optional edge features.
 
-    Nodes are identified by integer ids. Edges are stored as an (E, 2) torch.LongTensor
-    with (u, v) where u <= v. A sorted node tensor tracks isolated vertices.
-    Pass ``num_nodes=N`` for the node universe ``0..N-1`` to skip ID sorting;
-    otherwise ``nodes`` can supply arbitrary IDs and isolated vertices.
-    CPU neighbor queries reuse an adjacency index built on demand. Mutations
-    clear the index; subsequent queries rebuild it from the current edge table.
-    Single-node CUDA neighbor queries use vectorized edge scans.
+    Each row of ``edge_index`` stores a pair ``(u, v)`` with ``u <= v``.
+    Pass ``num_nodes=N`` for IDs ``0..N-1`` or ``nodes`` for arbitrary IDs.
+    The sorted ``nodes`` tensor includes isolated vertices.
     """
 
     allow_self_loops = False
@@ -867,7 +854,7 @@ class UndirectedGraph(_BaseGraph):
     def degrees(
         self, nodes: int | Sequence[int] | torch.Tensor | None = None, edge_type: int | None = None
     ) -> torch.Tensor:
-        """Count unique neighbors for many nodes using a reusable adjacency index.
+        """Count unique neighbors for each requested node.
 
         By default, return counts aligned with ``self.nodes``. Explicit query IDs
         retain their shape and order, including repeats and nodes absent from the
@@ -915,12 +902,10 @@ class UndirectedGraph(_BaseGraph):
         return torch.stack((types.to(torch.long), counts), dim=1)
 
     def connected_components(self) -> NestedTensor:
-        """Return sorted component tensors on the graph device, packed in a NestedTensor.
+        """Return connected components as a ``NestedTensor`` on the graph device.
 
-        Parent hooking and pointer jumping operate on sparse edge tensors, with
-        a scalar convergence check each round. Component sizes are copied to CPU
-        once for tensor-backed ragged metadata; packed node data stay on device.
-        Explicit isolated nodes and all edge endpoints are included.
+        Each component contains sorted node IDs. Isolated nodes form singleton
+        components.
         """
         return _connected_components(self.edge_index, node_ids=self.nodes)
 
@@ -947,13 +932,11 @@ class UndirectedGraph(_BaseGraph):
 
 
 class DirectedGraph(_BaseGraph):
-    """Minimal directed graph helper backed by torch edge indices.
+    """Directed graph with integer node IDs and optional edge features.
 
-    CPU successor and predecessor lookups reuse sparse adjacency indices, built
-    on demand and invalidated by graph mutations. Single-node CUDA lookups use
-    vectorized edge scans.
-    ``num_nodes=N`` declares the node universe ``0..N-1`` without ID sorting;
-    ``nodes`` instead supplies arbitrary IDs and isolated vertices.
+    Each row of ``edge_index`` stores a pair ``(source, target)``.
+    Pass ``num_nodes=N`` for IDs ``0..N-1`` or ``nodes`` for arbitrary IDs.
+    The sorted ``nodes`` tensor includes isolated vertices.
     """
 
     def successors(self, node: int | torch.Tensor, edge_type: int | None = None) -> torch.Tensor:
@@ -984,7 +967,11 @@ class DirectedGraph(_BaseGraph):
         return _connected_components(self.edge_index, node_ids=self.nodes)
 
     def is_path_component(self, component: Sequence[int] | torch.Tensor) -> torch.Tensor:
-        """Return a scalar bool tensor for the successor path check on the graph device."""
+        """Test whether a successor walk from the smallest ID visits exactly ``component``.
+
+        The walk must visit at least two nodes and end at a cycle or a branch.
+        Returns a scalar boolean tensor on the graph device.
+        """
         nodes = torch.unique(_integer_tensor(component, self.edge_index))
         false = self.edge_index.new_tensor(False, dtype=torch.bool)
         if nodes.numel() <= 1:
@@ -1000,14 +987,10 @@ class DirectedGraph(_BaseGraph):
         return (path.sort().values == nodes).all() & (relevant[:, 0] == path[-1]).any()
 
     def walk_successor_path(self, start: int | torch.Tensor) -> torch.Tensor:
-        """
-        Walk a successor-only path starting at ``start`` until a branch, cycle, or dead end.
+        """Follow unique successors from ``start`` until a branch, cycle or dead end.
 
-        Returns a node tensor on the graph device, including ``start``. Stops
-        when out-degree != 1 or the next node was already visited. Sparse
-        successor doubling avoids a Python loop and device sync per node.
-        Functional component membership is prepared once and reused, so later
-        walks only double the component containing ``start``.
+        Returns the visited node IDs in order on the graph device, including
+        ``start``. The walk stops before revisiting a node.
         """
         start_node = _integer_tensor(start, self.edge_index).reshape(())
         adjacent = self._adjacency_index()

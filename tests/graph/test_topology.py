@@ -212,17 +212,21 @@ class TestUndirectedGraph:
         assert graph.edge_features["type"].reshape(-1).tolist() == [3]
         assert graph.neighbors(1).tolist() == []
 
-    def test_synchronize_makes_direct_edits_visible_to_shared_graphs(self, device):
+    def test_synchronize_shared_graphs(self, device):
         edges = torch.tensor([[0, 1]], device=device)
-        graph = UndirectedGraph(edges, edge_features={"type": edges.new_tensor([1])})
+        graph = UndirectedGraph(edges, num_nodes=3, edge_features={"type": edges.new_tensor([1])})
         other = copy.copy(graph)
+        graph.nodes[2] = -1
+        graph.synchronize_()
+        assert graph.nodes.tolist() == other.nodes.tolist() == [-1, 0, 1]
+
         assert other.degrees([0, 1], 1).tolist() == [1, 1]
         assert other.degree_by_type(0).tolist() == [[1, 1]]
         graph.edge_index[0] = edges.new_tensor([3, 2])
         graph.edge_features["type"][0] = 2
         graph.synchronize_()
         assert graph.edge_index.tolist() == [[2, 3]]
-        assert graph.nodes.tolist() == [0, 1, 2, 3]
+        assert graph.nodes.tolist() == other.nodes.tolist() == [-1, 0, 1, 2, 3]
         assert other.neighbors(0).tolist() == []
         assert other.degrees([0, 1, 2, 3], 1).tolist() == [0, 0, 0, 0]
         assert other.degrees([0, 1, 2, 3], 2).tolist() == [0, 0, 1, 1]
