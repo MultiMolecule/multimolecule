@@ -29,11 +29,73 @@ import torch.nn.attention.flex_attention as flex_attn
 from danling import NestedTensor
 from danling.tensors import nn_functions
 from torch import Tensor, nn
+from transformers.cache_utils import Cache, EncoderDecoderCache
+from transformers.configuration_utils import PretrainedConfig
+from transformers.masking_utils import create_bidirectional_mask, create_causal_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 
+from .embeddings import RotaryEmbedding
 from .functional import attention_positions, eager_attention_forward
+
+
+def nested_cache_positions(ids: NestedTensor, cache: Cache | None, past_length: int) -> NestedTensor:
+    positions = torch.cumsum(torch.ones_like(ids, dtype=torch.long), dim=1) - 1
+    if cache is None or not past_length:
+        return positions
+    if isinstance(cache, EncoderDecoderCache):
+        cache = cache.self_attention_cache
+    keys = cache.layers[0].keys
+    offsets = keys.element_sizes(device=ids.device)[:, -2, None] if isinstance(keys, NestedTensor) else past_length
+    return positions + offsets
+
+
+def prepare_attention_inputs(
+    config: PretrainedConfig,
+    embedding_output: Tensor,
+    attention_mask: Tensor | None,
+    encoder_attention_mask: Tensor | None,
+    encoder_hidden_states: Tensor | None,
+    past_key_values: Cache | None,
+    cache_position: Tensor | None,
+):
+    """Use the decoder's query positions for both self-attention and cross-attention."""
+    if cache_position is None and (config.is_decoder or past_key_values is not None):
+        past_length = past_key_values.get_seq_length() if past_key_values is not None else 0
+        if isinstance(embedding_output, NestedTensor):
+            cache_position = nested_cache_positions(embedding_output[..., 0], past_key_values, past_length)
+        else:
+            cache_position = torch.arange(embedding_output.size(1), device=embedding_output.device) + past_length
+
+    if isinstance(embedding_output, NestedTensor):
+        # A batch-wide causal mask would use the longest prefix for every sequence.
+        # attention_forward intersects the original key mask with each query's own position.
+        return attention_mask, encoder_attention_mask, cache_position
+
+    if config.is_decoder:
+        attention_mask = create_causal_mask(config, embedding_output, attention_mask, past_key_values)
+    else:
+        attention_mask = create_bidirectional_mask(config, embedding_output, attention_mask)
+    if encoder_attention_mask is not None:
+        encoder_attention_mask = create_bidirectional_mask(
+            config, embedding_output, encoder_attention_mask, encoder_hidden_states=encoder_hidden_states
+        )
+    return attention_mask, encoder_attention_mask, cache_position
+
+
+def apply_rotary_embeddings(
+    embedding: RotaryEmbedding, query: Tensor, key: Tensor, cache_position: Tensor | None
+) -> tuple[Tensor, Tensor]:
+    """Rotate the new queries and keys together before appending keys to the cache."""
+    if cache_position is None:
+        return embedding(query, key)
+    positions = cache_position.unsqueeze(0) if cache_position.ndim == 1 else cache_position
+    cos, sin = embedding.cos_sin_tables(positions, dtype=query.dtype)
+    return (
+        embedding.apply_rotary(query, cos, sin, interleaved=embedding.interleaved),
+        embedding.apply_rotary(key, cos, sin, interleaved=embedding.interleaved),
+    )
 
 
 def attention_forward_function(attn_implementation: str | None) -> Callable:
