@@ -37,7 +37,7 @@ _Adjacency: TypeAlias = list[list[tuple[int, int]]]
 
 
 class ResourceLimitError(RuntimeError):
-    """An exact graph search exceeded a resource budget; its result is unknown."""
+    """Graph search exceeded a limit before it could return a complete result."""
 
     def __init__(self, resource: str, limit: int) -> None:
         self.resource = resource
@@ -65,44 +65,39 @@ def isomorphisms(
     Args:
         graph: Source directed or undirected graph, including isolated nodes.
         other: Target graph. Directed and undirected graphs are not isomorphic.
-        node_labels: Hashable labels aligned with ``graph.nodes``. Pass a whole
-            Tensor or a sequence of Python hashable values; Tensor items inside
-            sequences, including nested tuples/frozensets, are invalid. Whole
-            Tensors are converted to Python values, with rows becoming tuples.
-            Labels must compare equal to themselves (NaN is invalid).
-        other_node_labels: Labels aligned with ``other.nodes``. Provide both
-            node label arguments, or omit both to disable node label constraints.
-            ``None`` entries inside a label sequence remain valid label values.
+        node_labels: Labels aligned with ``graph.nodes``. Pass a tensor (scalar
+            entries retain their values, rows become tuples) or a sequence
+            of hashable Python values.
+            Sequences may contain ``None`` but cannot contain tensors, even
+            inside tuples or frozensets. Labels must equal themselves, so
+            ``NaN`` is invalid.
+        other_node_labels: Labels aligned with ``other.nodes``.
         edge_labels: Hashable labels aligned with ``graph.edge_index`` rows,
             following the same value rules as ``node_labels``.
-        other_edge_labels: Labels aligned with ``other.edge_index`` rows. Provide
-            both edge label arguments, or omit both to disable edge label
-            constraints. The paired-input rule also applies to empty sequences.
+        other_edge_labels: Labels aligned with ``other.edge_index`` rows.
         fixed_mapping: Required source-to-target pairs of actual node IDs.
-        max_mappings: Maximum number of structural mappings. Discovering one
-            more raises ``ResourceLimitError`` instead of returning a prefix.
-        max_states: Maximum number of search states, including the root and
-            states rejected by refinement. Both budgets must be positive ints.
+        max_mappings: Positive integer limit on the number of mappings.
+        max_states: Positive integer limit on search states, including the
+            root and states rejected by refinement.
 
     Returns:
         A tensor of shape ``(K, N)`` with target node IDs in source ``nodes``
-        order, using the target nodes' dtype and device. No matches yields
-        ``(0, N)``; two empty graphs have the unique mapping of shape ``(1, 0)``.
-        Traversal is deterministic for the same input; rows are not sorted.
+        order, using the target nodes' dtype and device. The shape is
+        ``(0, N)`` for no matches and ``(1, 0)`` for two empty graphs.
+        Row order is deterministic but unsorted.
 
-    Joint color refinement and individualization use an explicit search stack
-    on CPU. Inputs are copied to CPU once, including CUDA tensors. Edges retain
-    their direction, self-loops and multiplicity, including repeated/reversed
-    rows of an undirected graph. Graph features are ignored unless explicitly
-    passed as labels. There is no chemical interpretation of labels.
-    Graphs with different node/edge counts or direction return immediately,
-    without inspecting labels or fixed constraints. Reuse graph instances and
-    label sequences when comparing the same fragments repeatedly.
-    EdgeTable mutation methods keep the graph's node universe synchronized.
-    Call ``graph.synchronize_()`` after editing tensor values directly in place.
+    Provide node labels for both graphs or neither, including for empty graphs.
+    The same rule applies to edge labels. To match graph features, pass
+    them explicitly as labels. The search runs on CPU and preserves edge
+    direction, self-loops and multiplicity. Repeated and reversed rows of an
+    undirected edge count separately.
+
+    Graphs with different node counts, edge counts or directedness yield no
+    matches before labels and fixed mappings are checked. Call
+    ``graph.synchronize_()`` after editing graph tensors in place.
 
     Raises:
-        ResourceLimitError: A budget is exceeded; no partial result is returned.
+        ResourceLimitError: A limit was exceeded. No partial result is returned.
         TypeError: Graphs, labels, constraints or budgets have invalid types.
         ValueError: Only one graph's node or edge labels are supplied, labels
             have wrong lengths, constraints reference unknown nodes or repeat a
@@ -144,9 +139,9 @@ def automorphisms(
 ) -> Tensor:
     """Return every automorphism of a graph that fixes the given node IDs.
 
-    Labels, output layout and exact resource budgets follow ``isomorphisms``.
-    The identity is included. ``fixed_nodes`` is a sequence of actual node IDs,
-    each required to map to itself; repeated fixed nodes are harmless.
+    Labels, output layout and limits follow :func:`isomorphisms`. The result
+    includes the identity mapping. Each ID in ``fixed_nodes`` must map to
+    itself. Duplicate IDs are allowed.
     """
     if isinstance(fixed_nodes, Tensor):
         if (
@@ -188,13 +183,12 @@ def is_isomorphic(
 ) -> bool:
     """Test whether a label-preserving isomorphism exists, stopping at the first.
 
-    Arguments and mapping layout follow ``isomorphisms``. ``mapping_filter``
-    may reject complete structural mappings using domain-specific semantics.
-    It receives a target-ID tensor in source node order. Only ``max_states``
-    limits this existence search, including candidates rejected by the filter;
-    the enumeration interfaces' result limit does not apply. ``False`` means
-    the search was exhausted; budget exhaustion raises ``ResourceLimitError``.
-    Exceptions raised by the filter propagate to the caller.
+    Arguments and mapping layout follow :func:`isomorphisms`. If provided,
+    ``mapping_filter`` receives target IDs in source node order. The search
+    stops at the first mapping it accepts. Filter exceptions propagate.
+
+    Returns ``False`` when no mapping qualifies. Exceeding ``max_states``
+    raises ``ResourceLimitError``. Rejected candidates count toward this limit.
     """
     if mapping_filter is not None and not callable(mapping_filter):
         raise TypeError("mapping_filter must be callable.")
@@ -306,12 +300,10 @@ def _refine(
     cells: dict[int, set[int]] = {}
     for node, color in enumerate(colors):
         cells.setdefault(color, set()).add(node)
-    pending = set(cells) if splitter is None else {splitter}
-    active = deque(sorted(pending))
+    active = deque(sorted(cells) if splitter is None else [splitter])
     next_color = max(cells, default=-1) + 1
     while active:
         color = active.popleft()
-        pending.remove(color)
         counts: dict[int, Counter[tuple[int, int]]] = {}
         for node in cells[color]:
             group, local = divmod(node, size)
@@ -344,7 +336,6 @@ def _refine(
                 for node in part:
                     colors[node] = next_color
                 active.append(next_color)
-                pending.add(next_color)
                 next_color += 1
     return colors[:size], colors[size:]
 
@@ -398,10 +389,10 @@ def _search(
         else _labels(other_edge_labels, len(other.edge_index))
     )
     edge_first, edge_second = _encode(labels, other_labels)
-    pins, other_pins = [-1] * len(nodes), [-1] * len(other_nodes)
-    if fixed_mapping is not None:
-        if not isinstance(fixed_mapping, Mapping):
-            raise TypeError("fixed_mapping must be a mapping of source to target node IDs.")
+    if fixed_mapping is not None and not isinstance(fixed_mapping, Mapping):
+        raise TypeError("fixed_mapping must be a mapping of source to target node IDs.")
+    if fixed_mapping:
+        pins, other_pins = [-1] * len(nodes), [-1] * len(other_nodes)
         indices, other_indices = {node: i for i, node in enumerate(nodes)}, {
             node: i for i, node in enumerate(other_nodes)
         }
@@ -413,7 +404,7 @@ def _search(
             if other_pins[other_indices[target]] != -1:
                 raise ValueError("fixed_mapping must have distinct target node IDs.")
             pins[indices[source]] = other_pins[other_indices[target]] = pin
-    first, second = _encode(list(zip(first, pins)), list(zip(second, other_pins)))
+        first, second = _encode(list(zip(first, pins)), list(zip(second, other_pins)))
     initial_adjacency = _adjacency(graph, nodes, edge_first)
     adjacency = (
         initial_adjacency,
