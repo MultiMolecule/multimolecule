@@ -122,31 +122,42 @@ def _calculate_ops(
     hooks = []
 
     def _make_hook(ops_fn: Callable):
-        def hook(module, input, output):
+        def hook(module, input, kwargs, output):
             nonlocal total_flops, total_macs
+            if ops_fn is _mha_ops and len(input) < 3:
+                if len(input) < 2 and "key" not in kwargs:
+                    # Single-input self-attention preserves the query shape.
+                    query = input[0] if input else _get_output_tensor(output)
+                    input = (query, query, query)
+                else:
+                    input += tuple(kwargs[name] for name in ("query", "key", "value")[len(input) :])
             f, m = ops_fn(module, input, output)
             total_flops += f
             total_macs += m
 
         return hook
 
-    for module in model.modules():
-        if isinstance(module, _IGNORED_MODULES):
-            continue
-        if excluded_modules and isinstance(module, excluded_modules):
-            continue
-        ops_fn = _resolve_module_ops(module, ops_registry)
-        if ops_fn is not None:
-            hooks.append(module.register_forward_hook(_make_hook(ops_fn)))
+    # Restoring a parent's mode also changes its children, including shared children.
+    training = [(module, module.training) for _, module in model.named_modules(remove_duplicate=False)]
+    try:
+        for module in model.modules():
+            if isinstance(module, _IGNORED_MODULES):
+                continue
+            if excluded_modules and isinstance(module, excluded_modules):
+                continue
+            ops_fn = _resolve_module_ops(module, ops_registry)
+            if ops_fn is not None:
+                hooks.append(module.register_forward_hook(_make_hook(ops_fn), with_kwargs=True))
 
-    training = model.training
-    model.eval()
-    with torch.no_grad():
-        output = model(*args, **kwargs)  # noqa: F841
-    model.train(training)
-
-    for h in hooks:
-        h.remove()
+        model.eval()
+        with torch.no_grad():
+            model(*args, **kwargs)
+    finally:
+        for hook in hooks:
+            hook.remove()
+        for module, was_training in training:
+            if module.training != was_training:
+                module.train(was_training)
 
     # Estimate attention ops not captured by hooks
     seq_length = 0
@@ -178,10 +189,8 @@ def calculate_flops(
     """
     Calculate the number of FLOPs (floating point operations) in a PyTorch model.
 
-    This performs a single forward pass with hooks attached to count operations
-    per module. For HuggingFace transformer models, attention matrix operations
-    (Q@K^T and attn@V) that use raw torch.matmul are automatically estimated
-    from the model config.
+    Counts operations from module hooks during one forward pass. Attention
+    operations are estimated from the HuggingFace model config.
 
     Args:
         model (torch.nn.Module): The model for which to calculate the FLOPs.
@@ -192,9 +201,7 @@ def calculate_flops(
         excluded_modules (type | tuple[type, ...], optional): Module types to
             exclude from the calculation.
         format_spec (str, optional): A format specifier to format the output.
-            If is None, the number of FLOPs is returned as an int.
-            If is not None, the number of FLOPs is returned as a str formatted
-            according to the format specifier. Default to None.
+            If provided, formats the result as a string. Otherwise returns an int.
         **kwargs: Keyword arguments forwarded to ``model.forward()``.
 
     Returns:
@@ -226,10 +233,8 @@ def calculate_macs(
     """
     Calculate the number of MACs (multiply-accumulate operations) in a PyTorch model.
 
-    This performs a single forward pass with hooks attached to count operations
-    per module. For HuggingFace transformer models, attention matrix operations
-    (Q@K^T and attn@V) that use raw torch.matmul are automatically estimated
-    from the model config.
+    Counts operations from module hooks during one forward pass. Attention
+    operations are estimated from the HuggingFace model config.
 
     Args:
         model (torch.nn.Module): The model for which to calculate the MACs.
@@ -240,9 +245,7 @@ def calculate_macs(
         excluded_modules (type | tuple[type, ...], optional): Module types to
             exclude from the calculation.
         format_spec (str, optional): A format specifier to format the output.
-            If is None, the number of MACs is returned as an int.
-            If is not None, the number of MACs is returned as a str formatted
-            according to the format specifier. Default to None.
+            If provided, formats the result as a string. Otherwise returns an int.
         **kwargs: Keyword arguments forwarded to ``model.forward()``.
 
     Returns:
@@ -377,20 +380,15 @@ def _adaptive_avgpool_ops(module, input, output):
 
 @_register(nn.MultiheadAttention)
 def _mha_ops(module, input, output):
-    q = input[0] if isinstance(input, tuple) else input
-    batch_seq = q.numel() // module.embed_dim
-    embed_dim = module.embed_dim
-    # Q, K, V projections: 3 linear transforms
-    proj_macs = 3 * batch_seq * embed_dim * embed_dim
-    # Attention: Q@K^T and attn@V
-    head_dim = embed_dim // module.num_heads
-    seq_len = q.shape[0] if q.dim() == 3 else q.shape[1]
-    attn_macs = 2 * module.num_heads * seq_len * seq_len * head_dim
-    # Output projection
-    out_proj_macs = batch_seq * embed_dim * embed_dim
-    macs = proj_macs + attn_macs + out_proj_macs
-    flops = 2 * macs
-    return flops, macs
+    query, key, value = input[:3]
+    seq_dim = 1 if query.dim() == 3 and module.batch_first else 0
+    query_tokens = query.numel() // module.embed_dim
+    source_length = key.size(seq_dim) + int(module.add_zero_attn) + int(module.bias_k is not None)
+    # Query and output projections, then key and value projections.
+    projections = (2 * query.numel() + key.numel() + value.numel()) * module.embed_dim
+    attention = 2 * query_tokens * source_length * module.embed_dim
+    macs = projections + attention
+    return 2 * macs, macs
 
 
 @_register(nn.LSTM)
