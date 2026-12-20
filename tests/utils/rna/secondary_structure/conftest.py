@@ -28,11 +28,6 @@ import torch
 PAIR_BACKENDS = ("list", "numpy", "torch")
 ARRAY_BACKENDS = ("numpy", "torch")
 CROSSING_PAIRS = [(0, 2), (1, 3)]
-DOT_BRACKET_ERROR_CASES = [
-    pytest.param(")", "Unmatched symbol", id="unmatched_close"),
-    pytest.param("1", "Invalid symbol", id="invalid_symbol"),
-    pytest.param("(", "Unmatched symbol", id="unmatched_open"),
-]
 
 
 @pytest.fixture(params=PAIR_BACKENDS, ids=PAIR_BACKENDS)
@@ -92,27 +87,4 @@ def make_indices(values, backend: str):
         return np.array(values, dtype=int)
     if backend == "torch":
         return torch.tensor(values, dtype=torch.long)
-    raise ValueError(f"Unknown backend: {backend}")
-
-
-def make_contact_map(data, backend: str, dtype=None):
-    if backend == "list":
-        return [list(row) for row in data]
-    if backend == "numpy":
-        if isinstance(dtype, torch.dtype):
-            if dtype == torch.bool:
-                dtype = bool
-            elif dtype.is_floating_point:
-                dtype = float
-            elif dtype in (torch.int32, torch.int64):
-                dtype = int
-        return np.array(data, dtype=dtype)
-    if backend == "torch":
-        if dtype is bool:
-            dtype = torch.bool
-        elif dtype is float:
-            dtype = torch.float
-        elif dtype is int:
-            dtype = torch.long
-        return torch.tensor(data, dtype=dtype)
     raise ValueError(f"Unknown backend: {backend}")

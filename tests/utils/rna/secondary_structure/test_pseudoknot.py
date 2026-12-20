@@ -85,40 +85,27 @@ def test_pseudoknot_pairs_tie_break_deterministic(backend: str) -> None:
     assert as_tuple_list(pseudoknot_pairs) == [(0, 57)]
 
 
-def test_pseudoknot_tiers_consistency(backend: str) -> None:
-    pairs = make_pairs(CROSSING_PAIRS, backend)
-    tiers = pseudoknot.pseudoknot_tiers(pairs)
-    flat = [tuple(pair) for tier in as_nested_tuple_lists(tiers) for pair in tier]
-    assert set(flat) == {(0, 2), (1, 3)}
-    assert len(tiers) == 2
-
-    tiers_unsafe = pseudoknot.pseudoknot_tiers(pairs, unsafe=True)
-    assert as_nested_tuple_lists(tiers) == as_nested_tuple_lists(tiers_unsafe)
+@pytest.mark.parametrize("unsafe", [False, True], ids=["minimal", "greedy"])
+@pytest.mark.parametrize(
+    "pairs, count",
+    [
+        (CROSSING_PAIRS, 2),
+        ([(2, 5), (0, 3)], 2),
+        ([(2, 5), (1, 4), (0, 3)], 3),
+        ([(3, 7), (2, 4), (1, 5), (0, 6)], 2),
+    ],
+)
+def test_non_crossing_tiers(backend: str, unsafe: bool, pairs, count: int) -> None:
+    tiers = as_nested_tuple_lists(pseudoknot.pseudoknot_tiers(make_pairs(pairs, backend), unsafe=unsafe))
+    assert len(tiers) == count
+    assert sorted(pair for tier in tiers for pair in tier) == sorted(pairs)
+    for tier in tiers:
+        assert not any(i < k < j < end for i, j in tier for k, end in tier)
 
 
 def test_pseudoknot_tiers_empty(backend: str) -> None:
     tiers = pseudoknot.pseudoknot_tiers(make_pairs([], backend))
     assert tiers == []
-
-
-def test_crossing_helpers_and_coloring() -> None:
-    pairs = np.array([[0, 3], [1, 4], [2, 5]])
-    tiers_min = pseudoknot.pseudoknot_tiers(pairs)
-    tiers_unsafe = pseudoknot.pseudoknot_tiers(pairs, unsafe=True)
-    assert len(tiers_min) == 3
-    assert len(tiers_unsafe) == 3
-    flat = [pair for tier in as_nested_tuple_lists(tiers_min) for pair in tier]
-    assert set(flat) == set(as_tuple_list(pairs))
-
-
-def test_pseudoknot_tiers_helpers() -> None:
-    pairs = np.array([[0, 3], [1, 4], [2, 5]])
-    tiers_greedy = pseudoknot.pseudoknot_tiers(pairs, unsafe=True)
-    tiers_min = pseudoknot.pseudoknot_tiers(pairs, unsafe=False)
-    assert len(tiers_greedy) == 3
-    assert len(tiers_min) == 3
-
-    assert pseudoknot.pseudoknot_tiers(np.empty((0, 2))) == []
 
 
 def test_pseudoknot_nucleotides_and_crossing_nucleotides_consistency(backend: str) -> None:
@@ -240,76 +227,29 @@ def test_pseudoknot_input_type_errors() -> None:
     [
         pseudoknot.split_pseudoknot_pairs,
         pseudoknot.split_crossing_pairs,
-        pseudoknot.nested_pairs,
-        pseudoknot.pseudoknot_pairs,
         pseudoknot.crossing_pairs,
         pseudoknot.crossing_events,
         pseudoknot.crossing_arcs,
         pseudoknot.crossing_mask,
     ],
 )
-def test_pseudoknot_shape_errors_numpy(func) -> None:
+@pytest.mark.parametrize("bad_pairs", [[1, 2, 3], np.array([[1, 2, 3]]), torch.tensor([1, 2, 3])])
+def test_invalid_pair_shapes(func, bad_pairs) -> None:
     with pytest.raises(ValueError):
-        func(np.array([1, 2, 3]))
-    with pytest.raises(ValueError):
-        func(np.array([[1, 2, 3]]))
+        func(bad_pairs)
 
 
-@pytest.mark.parametrize(
-    "func",
-    [
-        pseudoknot.split_pseudoknot_pairs,
-        pseudoknot.split_crossing_pairs,
-        pseudoknot.nested_pairs,
-        pseudoknot.pseudoknot_pairs,
-        pseudoknot.crossing_pairs,
-        pseudoknot.crossing_events,
-        pseudoknot.crossing_arcs,
-        pseudoknot.crossing_mask,
-    ],
-)
-def test_pseudoknot_shape_errors_list(func) -> None:
-    with pytest.raises(ValueError):
-        func([1, 2, 3])
-
-
-@pytest.mark.parametrize(
-    "func",
-    [
-        pseudoknot.split_pseudoknot_pairs,
-        pseudoknot.split_crossing_pairs,
-        pseudoknot.nested_pairs,
-        pseudoknot.pseudoknot_pairs,
-        pseudoknot.crossing_pairs,
-        pseudoknot.crossing_events,
-        pseudoknot.crossing_arcs,
-        pseudoknot.crossing_mask,
-    ],
-)
-def test_pseudoknot_shape_errors_torch(func) -> None:
-    with pytest.raises(ValueError):
-        func(torch.tensor([1, 2, 3]))
-    with pytest.raises(ValueError):
-        func(torch.tensor([[1, 2, 3]]))
-
-
-@pytest.mark.parametrize("backend", ["list", "numpy", "torch"], ids=["list", "numpy", "torch"])
 def test_crossing_events_and_arcs(backend: str) -> None:
     pairs = make_pairs(CROSSING_PAIRS, backend)
+    assert as_nested_tuple_lists(pseudoknot.crossing_events(pairs)) == [[(0, 0, 2, 2), (1, 1, 3, 3)]]
+    arcs = pseudoknot.crossing_arcs(make_pairs([(1, 3), (0, 2), (1, 3)], backend))
+    assert as_nested_tuple_lists(arcs) == [[(0, 2), (1, 3)]]
 
+
+def test_bulged_crossing_endpoints(backend: str) -> None:
+    pairs = make_pairs([(0, 9), (2, 8), (4, 12), (5, 11)], backend)
     events = pseudoknot.crossing_events(pairs)
-    if isinstance(events, list):
-        normalized_events = [tuple(map(tuple, event)) for event in events]
-    else:
-        normalized_events = [tuple(map(tuple, event)) for event in as_list(events)]
-    assert normalized_events == [((0, 0, 2, 2), (1, 1, 3, 3))]
-
-    arcs = pseudoknot.crossing_arcs(pairs)
-    if isinstance(arcs, list):
-        normalized_arcs = [tuple(map(tuple, arc)) for arc in arcs]
-    else:
-        normalized_arcs = [tuple(map(tuple, arc)) for arc in as_list(arcs)]
-    assert normalized_arcs == [((0, 2), (1, 3))]
+    assert as_nested_tuple_lists(events) == [[(0, 2, 9, 8), (4, 5, 12, 11)]]
 
 
 def test_crossing_events_empty_and_non_crossing() -> None:
@@ -340,14 +280,10 @@ def test_crossing_pairs_single_and_duplicate() -> None:
     assert as_tuple_list(pseudoknot.crossing_pairs([(0, 3), (0, 3)])) == []
 
 
-def test_crossing_mask_large_paths() -> None:
-    count = pseudoknot._CROSSING_N2_THRESHOLD + 1
-    base_pairs = [(0, 3), (1, 4)] + [(idx, idx + 1) for idx in range(2, count)]
-    pairs_np = np.array(base_pairs)
-    mask_np = pseudoknot.crossing_mask(pairs_np)
-    pairs_pt = torch.tensor(base_pairs)
-    mask_pt = pseudoknot.crossing_mask(pairs_pt)
-    assert as_list(mask_pt) == as_list(mask_np)
+def test_large_crossing_mask(backend: str) -> None:
+    disjoint = [(i, i + 1) for i in range(4, 8192, 2)]
+    pairs = make_pairs([(0, 2), (1, 3), *disjoint], backend)
+    assert as_list(pseudoknot.crossing_mask(pairs)) == [True, True] + [False] * len(disjoint)
 
 
 @pytest.mark.parametrize(

@@ -17,7 +17,6 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import pytest
-import torch
 
 from multimolecule.utils.rna.secondary_structure.types import (
     EndSide,
@@ -25,7 +24,6 @@ from multimolecule.utils.rna.secondary_structure.types import (
     Loop,
     LoopRole,
     LoopSegment,
-    LoopSegmentContext,
     LoopSegmentType,
     LoopSpan,
     LoopType,
@@ -40,6 +38,7 @@ def test_types_loop_helpers_and_ordering() -> None:
     spans = (LoopSpan(2, 4), LoopSpan(10, 10))
     helix1 = HelixSegment(1, 2, 5, 4, ((1, 5), (2, 4)), 0)
     helix2 = HelixSegment(11, 11, 9, 9, ((11, 9),), 1)
+    assert helix1.key == (1, 2, 5, 4)
     loop = Loop(
         LoopType.INTERNAL,
         spans,
@@ -89,6 +88,8 @@ def test_types_loop_helpers_and_ordering() -> None:
     )
     assert orphan_loop.ordered_anchor_helices()[0] == helix_orphan
 
+
+def test_view_parsing() -> None:
     assert StructureView.parse(None) == StructureView.ALL
     assert StructureView.parse("nested") == StructureView.NESTED
     with pytest.raises(ValueError):
@@ -96,10 +97,10 @@ def test_types_loop_helpers_and_ordering() -> None:
     assert LoopView.parse(LoopView.Taxonomy) == LoopView.Taxonomy
     assert LoopView.parse(LoopView.Topological.value) == LoopView.Topological
 
-    segment = LoopSegment(LoopSegmentType.END, 5, 6, tier=1, side=EndSide.THREE_PRIME)
-    assert len(segment) == 2
-    assert LoopSegmentContext(segment, torch.zeros(0, dtype=torch.long), torch.zeros(0, dtype=torch.long))
+
+def test_segment_fields() -> None:
+    segment = LoopSegment(LoopSegmentType.END, 5, 10, tier=1, side=EndSide.THREE_PRIME)
+    assert len(segment) == 6
     stem = StemSegment(0, 1, 6, 5, 0)
     assert stem.key == (0, 1, 6, 5)
     assert len(stem) == 2
-    assert helix1.key == (1, 2, 5, 4)

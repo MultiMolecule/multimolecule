@@ -25,6 +25,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Sequence
 from functools import cached_property
+from itertools import chain
 from typing import Dict, Generic, Iterator, List, Set, Tuple, TypeVar, overload
 
 import numpy as np
@@ -43,8 +44,6 @@ from .pairs import (
     ensure_pairs_list,
     normalize_pairs,
     pairs_to_helix_segment_arrays,
-    pairs_to_stem_segment_arrays,
-    stem_segment_arrays_to_stem_segment_list,
 )
 from .pseudoknot import (
     crossing_arcs,
@@ -198,51 +197,26 @@ class RnaSecondaryStructureTopology(UndirectedGraph):
 
     @cached_property
     def crossing_events(self) -> Tensor:
-        if self._all_pairs.shape[0] < 2:
-            return self._all_pairs.new_empty((0, 2))
         return crossing_events(self._all_pairs)
 
     @cached_property
     def crossing_arcs(self) -> Tensor:
-        if self._all_pairs.shape[0] < 2:
-            return self._all_pairs.new_empty((0, 2))
         return crossing_arcs(self._all_pairs)
 
     @cached_property
     def crossing_pairs(self) -> Tensor:
-        if self._all_pairs.shape[0] < 2:
-            return self._all_pairs.new_empty((0, 2))
         return crossing_pairs(self._all_pairs)
 
     @cached_property
     def crossing_nucleotides(self) -> Tensor:
-        if self._all_pairs.shape[0] < 2:
-            return self._all_pairs.new_empty((0, 2))
         return crossing_nucleotides(self._all_pairs)
 
     @cached_property
     def tiers(self) -> List[Tier]:
         if len(self) == 0:
             return []
-        pairs = self._all_pairs
-        nested_pairs = self._nested_pairs
-        pseudoknot_pairs = self._pseudoknot_pairs
-        empty = pairs.new_empty((0, 2), dtype=torch.long)
-        pair_tiers: List[Tensor] = [nested_pairs if nested_pairs.numel() else empty]
-        if pseudoknot_pairs.numel() == 0:
-            return [Tier(0, pair_tiers[0], len(self))]
-        pk_tiers = pseudoknot_tiers(pseudoknot_pairs)
-        for tier in pk_tiers:
-            if isinstance(tier, Tensor):
-                pair_tiers.append(tier)
-            else:
-                pair_tiers.append(torch.tensor(tier, dtype=torch.long, device=pairs.device))
-        out: List[Tier] = []
-        for idx, tier_pairs in enumerate(pair_tiers):
-            if not isinstance(tier_pairs, Tensor):
-                tier_pairs = torch.tensor(tier_pairs, dtype=torch.long, device=self._all_pairs.device)
-            out.append(Tier(idx, tier_pairs, len(self)))
-        return out
+        pair_tiers = [self._nested_pairs, *pseudoknot_tiers(self._pseudoknot_pairs)]
+        return [Tier(idx, pairs, len(self)) for idx, pairs in enumerate(pair_tiers)]
 
     @cached_property
     def nested_stem_segments(self) -> StemSegments:
@@ -380,16 +354,7 @@ class RnaSecondaryStructureTopology(UndirectedGraph):
         return None if partner < 0 else partner
 
     def paired_positions(self, view: StructureView | str | None = None) -> List[int]:
-        view = StructureView.parse(view)
-        pairs = self.pairs(view=view)
-        if isinstance(pairs, Tensor):
-            return StemSegments._paired_positions_from_pairs(pairs)
-        pairs_list = ensure_pairs_list(pairs)
-        if not pairs_list:
-            return []
-        positions = {i for i, j in pairs_list}
-        positions.update(j for i, j in pairs_list)
-        return sorted(positions)
+        return StemSegments._paired_positions_from_pairs(self.pairs(view=view))
 
     def unpaired_positions(self, view: StructureView | str | None = None) -> List[int]:
         view = StructureView.parse(view)
@@ -642,22 +607,20 @@ class RnaSecondaryStructureTopology(UndirectedGraph):
         view: StructureView | str | None,
         mode: LoopView | str | None,
         pairs: Tensor | np.ndarray | Pairs | None,
-    ) -> Tuple[Tensor | np.ndarray | Pairs, LoopView]:
-        if mode is None:
-            mode = LoopView.Topological
-        mode = LoopView.parse(mode)
-        if pairs is None:
+    ) -> Tuple[Tensor | np.ndarray | Pairs, StructureView, Loops]:
+        mode = LoopView.Topological if mode is None else LoopView.parse(mode)
+        if pairs is not None:
+            if view is not None:
+                raise ValueError("view and pairs are mutually exclusive")
+            pairs = normalize_pairs(pairs)
+        else:
             if mode == LoopView.Nested:
-                if view is None:
-                    view = StructureView.NESTED
-                else:
-                    view = StructureView.parse(view)
-                    if view != StructureView.NESTED:
-                        raise ValueError("mode 'nested' requires view='nested'")
+                if view is not None and view != StructureView.NESTED:
+                    raise ValueError("mode 'nested' requires view='nested'")
+                view = StructureView.NESTED
             pairs = self.pairs(view=view)
-        elif view is not None:
-            raise ValueError("view and pairs are mutually exclusive")
-        return pairs, mode
+        factory = Loops.taxonomy_from_pairs if mode == LoopView.Taxonomy else Loops.from_pairs
+        return pairs, StructureView.parse(view), factory(pairs, len(self))
 
     def tier_at(self, level: int) -> Tier:
         if level < 0 or level >= len(self.tiers):
@@ -697,10 +660,13 @@ class RnaSecondaryStructureTopology(UndirectedGraph):
         pairs: Tensor | np.ndarray | Pairs | None = None,
         mode: LoopView | str | None = None,
     ) -> Loops:
-        pairs, mode = self._resolve_loop_inputs(view=view, mode=mode, pairs=pairs)
-        if mode == LoopView.Taxonomy:
-            return Loops.taxonomy_from_pairs(pairs, len(self))
-        return Loops.from_pairs(pairs, len(self))
+        """Group unpaired spans along the boundaries of the selected base pairs.
+
+        The default follows the backbone across each pair. Use ``mode="nested"`` to omit
+        pseudoknot pairs or ``mode="taxonomy"`` to distinguish pseudoknot loop roles.
+        """
+        _, _, loops = self._resolve_loop_inputs(view=view, mode=mode, pairs=pairs)
+        return loops
 
     def loop_helix_graph(
         self,
@@ -710,18 +676,10 @@ class RnaSecondaryStructureTopology(UndirectedGraph):
         mode: LoopView | str | None = None,
         level: int | None = None,
     ) -> LoopHelixGraph:
-        pairs, mode = self._resolve_loop_inputs(view=view, mode=mode, pairs=pairs)
-        pairs = normalize_pairs(pairs)
-        pairs_list = ensure_pairs_list(pairs)
-        device = pairs.device if isinstance(pairs, Tensor) else None
-        if device is None:
-            device = self._all_pairs.device
-        if mode == LoopView.Taxonomy:
-            loops = Loops.taxonomy_from_pairs(pairs, len(self))
-        else:
-            loops = Loops.from_pairs(pairs, len(self))
+        pairs, _, loops = self._resolve_loop_inputs(view=view, mode=mode, pairs=pairs)
+        device = pairs.device if isinstance(pairs, Tensor) else self._all_pairs.device
         level_indices = None if level is None else (level,)
-        helices = HelixSegments.segments_by_tier(pairs_list, tiers=level_indices, device=device)
+        helices = HelixSegments.segments_by_tier(pairs, tiers=level_indices, device=device)
 
         loop_count = len(loops)
         loop_nodes = torch.arange(loop_count, dtype=torch.long, device=device)
@@ -800,15 +758,17 @@ class RnaSecondaryStructureTopology(UndirectedGraph):
         """
         if paired not in ("stem", "helix"):
             raise ValueError("paired must be 'stem' or 'helix'")
-        view = StructureView.parse(view)
-        loops = self.loops(view=view, mode=mode)
+        pairs, view, loops = self._resolve_loop_inputs(view=view, mode=mode, pairs=None)
         loop_index_map = loops._position_to_loop_index
-        segments = self.helices(view=view) if paired == "helix" else self.stems(view=view)
-        segment_index_map = {segment: idx for idx, segment in enumerate(segments)}
+        segments: Sequence[HelixSegment | StemSegment] = (
+            self.helices(view=view) if paired == "helix" else self.stems(view=view)
+        )
+        segment_by_pair = {pair: idx for idx, segment in enumerate(segments) for pair in segment.pairs}
+        partners = PairMap(pairs)
 
         annotations: List[Dict[str, object]] = []
         for pos in range(len(self)):
-            partner = self.partner_at(pos, view=view)
+            partner = partners.get(pos)
             is_paired = partner is not None
             segment: StemSegment | HelixSegment | None = None
             segment_index: int | None = None
@@ -820,14 +780,10 @@ class RnaSecondaryStructureTopology(UndirectedGraph):
             tier: int | None = None
 
             if is_paired:
-                if paired == "helix":
-                    segment = self.helix_at(pos, view=view)
-                    segment_type = "helix"
-                else:
-                    segment = self.stem_at(pos, view=view)
-                    segment_type = "stem"
-                if segment is not None:
-                    segment_index = segment_index_map.get(segment)
+                segment_type = paired
+                segment_index = segment_by_pair.get((min(pos, partner), max(pos, partner)))
+                if segment_index is not None:
+                    segment = segments[segment_index]
                     tier = segment.tier
             else:
                 loop_segment = self.loop_segment_at(pos, view=view, tier_preference=tier_preference)
@@ -1037,6 +993,8 @@ class Loops:
         has_crossing: bool | None = None,
         pseudoknot_type: PseudoknotType | None = None,
         is_nested: bool | None = None,
+        h_type_stems: Tuple[StemSegment, StemSegment] | None = None,
+        pk_bounds: List[int] | None = None,
     ) -> Loops:
         if has_crossing is None:
             has_crossing = bool(crossing_pairs(pairs_list)) if pairs_list else False
@@ -1044,8 +1002,7 @@ class Loops:
             pseudoknot_type = PseudoknotType.NONE if not has_crossing else PseudoknotType.UNKNOWN
         if is_nested is None:
             is_nested = not has_crossing
-        partner_by_pos = PairMap(pairs_list, length=length).to_list()
-        face_groups = cls._loop_face_groups(length, pairs_list, partner_by_pos)
+        pair_map = PairMap(pairs_list, length=length)
 
         if pair_to_helix is None:
             if not has_crossing:
@@ -1054,24 +1011,54 @@ class Loops:
                 pair_to_helix = HelixSegments._pair_map_for_segments(helix_segments)
             else:
                 pair_to_helix = cls._helix_pair_map_by_tiers(pairs_list)
+
+        cuts: Dict[int, LoopRole | None] = {}
+        bypass: Dict[int, int] = {}
+        if h_type_stems is not None:
+            # Each linker starts just after the indicated stem end. The fourth path lies outside the knot.
+            first, second = h_type_stems
+            cuts = {
+                first.stop_5p: LoopRole.L1,
+                second.stop_5p: LoopRole.L2,
+                first.start_3p: LoopRole.L3,
+                second.start_3p: None,
+            }
+            # Count stems in the complete pairing, independent of how crossings were assigned to tiers.
+            stem_ids = {pair: i for i, stem in enumerate(pair_map.segments) for pair in stem}
+        elif pk_bounds is not None:
+            # Follow each knot from the first jump to the last. The outside path skips the knot.
+            for left, right in zip(pk_bounds[::2], pk_bounds[1::2]):
+                entry = pair_map[left]
+                cuts[entry] = cuts[right] = None
+                bypass[entry] = right
+
         loops: List[Loop] = []
-        for outer_pair, (segments, anchor_pairs) in face_groups.items():
-            anchor_pairs_list = sorted(anchor_pairs)
-            anchor_helices = cls._anchor_helices(anchor_pairs_list, pair_to_helix)
-            anchor_tiers = tuple(sorted({segment.tier for segment in anchor_helices}))
-            loop_spans = tuple(LoopSpan(start, stop) for start, stop in segments)
-            kind = cls._classify_loop(outer_pair is None, len(loop_spans), len(anchor_helices))
-            loop_anchor_pairs = tuple(anchor_pairs_list)
+        for start, external, spans, anchors in cls._loop_boundaries(pair_map.to_list(), cuts, bypass):
+            role = cuts.get(start)
+            outside = (h_type_stems is not None and role is None) or (
+                pk_bounds is not None and bisect_right(pk_bounds, start) % 2 == 0
+            )
+            if outside and start in cuts:
+                # Only knot ends flanking an outside span anchor that fragment.
+                flanks = {i for span in spans for i in (span.start - 1, span.stop + 1)}
+                anchors = {pair for pair in anchors if cuts.keys().isdisjoint(pair) or not flanks.isdisjoint(pair)}
+
+            anchor_pairs = tuple(sorted(anchors))
+            anchor_helices = cls._anchor_helices(anchor_pairs, pair_to_helix)
+            branches = len(anchor_helices)
+            if role is not None:
+                branches = len({stem_ids[pair] for pair in anchor_pairs})
             loops.append(
                 Loop(
-                    kind,
-                    loop_spans,
-                    loop_anchor_pairs,
-                    tuple(anchor_helices),
-                    anchor_tiers,
-                    outer_pair is None,
-                    pseudoknot_type=pseudoknot_type,
-                    is_nested=is_nested,
+                    cls._classify_loop(external, len(spans), branches),
+                    spans,
+                    anchor_pairs,
+                    anchor_helices,
+                    sorted({segment.tier for segment in anchor_helices}),
+                    external,
+                    role=role,
+                    pseudoknot_type=PseudoknotType.NONE if outside else pseudoknot_type,
+                    is_nested=is_nested or outside,
                 )
             )
         return cls(cls._sorted_loops(loops, length), length)
@@ -1089,62 +1076,14 @@ class Loops:
         nested_pairs: Tensor | np.ndarray | Pairs | None = None,
         pseudoknot_pairs: Tensor | np.ndarray | Pairs | None = None,
     ) -> Loops:
-        return cls._taxonomy_from_pairs_list(
-            ensure_pairs_list(pairs),
-            length,
-            pair_to_helix=pair_to_helix,
-            crossing=crossing,
-            helix_segments=helix_segments,
-            helix_edges=helix_edges,
-            nested_pairs=nested_pairs,
-            pseudoknot_pairs=pseudoknot_pairs,
-        )
-
-    @classmethod
-    def _taxonomy_from_pairs_list(
-        cls,
-        pairs_list: List[Pair],
-        length: int,
-        *,
-        pair_to_helix: Dict[Pair, HelixSegment] | None = None,
-        crossing: List[Pair] | None = None,
-        helix_segments: List[HelixSegment] | None = None,
-        helix_edges: List[StemEdge] | None = None,
-        nested_pairs: Tensor | np.ndarray | Pairs | None = None,
-        pseudoknot_pairs: Tensor | np.ndarray | Pairs | None = None,
-    ) -> Loops:
-        pairs_list = ensure_pairs_list(normalize_pairs(pairs_list))
-        if nested_pairs is not None and pseudoknot_pairs is not None:
-            if isinstance(pseudoknot_pairs, Tensor):
-                has_pseudoknot = pseudoknot_pairs.numel() > 0
-            elif isinstance(pseudoknot_pairs, np.ndarray):
-                has_pseudoknot = pseudoknot_pairs.size > 0
-            else:
-                has_pseudoknot = bool(pseudoknot_pairs)
-            if not has_pseudoknot:
-                return cls._from_pairs_list(
-                    pairs_list,
-                    length,
-                    pair_to_helix=pair_to_helix,
-                    has_crossing=False,
-                    pseudoknot_type=PseudoknotType.NONE,
-                    is_nested=True,
-                )
+        pairs_list = normalize_pairs(ensure_pairs_list(pairs))
+        if nested_pairs is not None and pseudoknot_pairs is not None and len(pseudoknot_pairs) == 0:
+            return cls._from_pairs_list(pairs_list, length, pair_to_helix=pair_to_helix, has_crossing=False)
         if crossing is None:
             crossing = crossing_pairs(pairs_list)
         has_crossing = bool(crossing)
 
-        def _build_loops(pseudoknot_type: PseudoknotType, is_nested: bool) -> Loops:
-            return cls._from_pairs_list(
-                pairs_list,
-                length,
-                pair_to_helix=pair_to_helix,
-                has_crossing=has_crossing,
-                pseudoknot_type=pseudoknot_type,
-                is_nested=is_nested,
-            )
-
-        pk_type, h_type_stems, kissing, pk_span = cls._classify_pseudoknot(
+        pk_type, h_type_stems, kissing, pk_bounds = cls._classify_pseudoknot(
             pairs_list,
             length,
             crossing=crossing,
@@ -1153,61 +1092,18 @@ class Loops:
             nested_pairs=nested_pairs,
             pseudoknot_pairs=pseudoknot_pairs,
         )
-        if pk_type == PseudoknotType.NONE:
-            return _build_loops(PseudoknotType.NONE, True)
         if pk_type == PseudoknotType.KISSING_HAIRPIN and kissing is not None:
             return kissing
-        if pk_type in (PseudoknotType.M_TYPE, PseudoknotType.COMPLEX):
-            topological = _build_loops(PseudoknotType.NONE, True)
-            if pk_span is None:
-                return _build_loops(pk_type, False)
-            pk_loops: List[Loop] = []
-            for loop in topological:
-                if loop.overlaps_span(pk_span[0], pk_span[1]):
-                    pk_loops.append(loop.with_taxonomy(pk_type, False))
-                else:
-                    pk_loops.append(loop)
-            return cls(cls._sorted_loops(pk_loops, length), length)
-        if pk_type != PseudoknotType.H_TYPE or h_type_stems is None:
-            return _build_loops(PseudoknotType.UNKNOWN, False)
-
-        stem1, stem2 = h_type_stems
-        span_map = cls._h_type_loop_spans(stem1, stem2)
-        topological = _build_loops(PseudoknotType.NONE, True)
-        pk_start = stem1.start_5p
-        pk_stop = stem2.start_3p
-        h_loops: List[Loop] = []
-        for loop in topological:
-            if loop.overlaps_span(pk_start, pk_stop):
-                continue
-            h_loops.append(loop)
-
-        if pair_to_helix is None:
-            pair_to_helix = cls._helix_pair_map_by_tiers(pairs_list)
-        pair_to_stem = cls._pair_to_stem_map(pair_to_helix)
-        partner_by_pos = PairMap(pairs_list, length=length).to_list()
-        for role, loop_span in span_map.items():
-            loop_anchor_pairs = tuple(
-                sorted(cls._anchor_pairs([(loop_span.start, loop_span.stop)], partner_by_pos, length, None))
-            )
-            anchor_helices = tuple(cls._anchor_helices(loop_anchor_pairs, pair_to_helix))
-            anchor_stems = {pair_to_stem[pair] for pair in loop_anchor_pairs if pair in pair_to_stem}
-            anchor_tiers = tuple(sorted({segment.tier for segment in anchor_helices}))
-            kind = cls._classify_loop(False, 1, len(anchor_stems))
-            h_loops.append(
-                Loop(
-                    kind,
-                    (loop_span,),
-                    loop_anchor_pairs,
-                    anchor_helices,
-                    anchor_tiers,
-                    False,
-                    role=role,
-                    pseudoknot_type=PseudoknotType.H_TYPE,
-                    is_nested=True,
-                )
-            )
-        return cls(cls._sorted_loops(h_loops, length), length)
+        return cls._from_pairs_list(
+            pairs_list,
+            length,
+            pair_to_helix=pair_to_helix,
+            has_crossing=has_crossing,
+            pseudoknot_type=pk_type,
+            is_nested=pk_type in (PseudoknotType.NONE, PseudoknotType.H_TYPE),
+            h_type_stems=h_type_stems,
+            pk_bounds=pk_bounds,
+        )
 
     @cached_property
     def hairpin_loops(self) -> List[Loop]:
@@ -1284,214 +1180,50 @@ class Loops:
         return loops
 
     @staticmethod
-    def _outermost_pair_index(pairs: List[Pair], length: int) -> Tuple[List[int], List[int]]:
-        max_j_by_i = [-1] * length
-        for i, j in pairs:
-            if i > j:
-                i, j = j, i
-            if j > max_j_by_i[i]:
-                max_j_by_i[i] = j
-        prefix_max: List[int] = []
-        current = -1
-        for j in max_j_by_i:
-            if j > current:
-                current = j
-            prefix_max.append(current)
-        return max_j_by_i, prefix_max
-
-    @staticmethod
-    def _outermost_pair_from_index(
-        start: int,
-        stop: int,
-        max_j_by_i: List[int],
-        prefix_max: List[int],
-    ) -> Pair | None:
-        if start <= 0:
-            return None
-        upper = start - 1
-        idx = bisect_right(prefix_max, stop, 0, upper + 1)
-        if idx > upper:
-            return None
-        j = max_j_by_i[idx]
-        if j <= stop:
-            return None
-        return idx, j
-
-    @staticmethod
-    def _anchor_pairs(
-        segments: List[Pair],
-        partner_by_pos: List[int],
-        length: int,
-        outer_pair: Pair | None,
-    ) -> Set[Pair]:
-        closing: Set[Pair] = set()
-        for start, stop in segments:
-            if start > 0 and partner_by_pos[start - 1] != -1:
-                i = start - 1
-                j = partner_by_pos[i]
-                if i > j:
-                    i, j = j, i
-                closing.add((i, j))
-            if stop + 1 < length and partner_by_pos[stop + 1] != -1:
-                i = stop + 1
-                j = partner_by_pos[i]
-                if i > j:
-                    i, j = j, i
-                closing.add((i, j))
-        if outer_pair is not None:
-            closing.add(outer_pair)
-        return closing
-
-    @staticmethod
-    def _face_segments(
-        length: int,
-        pairs: List[Pair],
-        partner_by_pos: List[int],
-    ) -> Dict[int, List[Pair]]:
-        if length == 0:
-            return {}
-        if length == 1:
-            if partner_by_pos[0] == -1:
-                return {0: [(0, 0)]}
-            return {}
-        edges = [(idx, idx + 1) for idx in range(length - 1)]
-        if pairs:
-            edges.extend((i, j) for i, j in pairs if j != i + 1)
-
-        degree = [0] * length
-        neighbor0 = [-1] * length
-        neighbor1 = [-1] * length
-        neighbor2 = [-1] * length
-        for idx in range(length):
-            prev_idx = idx - 1 if idx - 1 >= 0 else None
-            next_idx = idx + 1 if idx + 1 < length else None
-            pair = partner_by_pos[idx]
-            neighbors: List[int] = []
-            if pair == -1:
-                if prev_idx is not None:
-                    neighbors.append(prev_idx)
-                if next_idx is not None:
-                    neighbors.append(next_idx)
-            elif idx < pair:
-                if prev_idx is not None:
-                    neighbors.append(prev_idx)
-                neighbors.append(pair)
-                if next_idx is not None:
-                    neighbors.append(next_idx)
-            else:
-                if next_idx is not None:
-                    neighbors.append(next_idx)
-                neighbors.append(pair)
-                if prev_idx is not None:
-                    neighbors.append(prev_idx)
-            deg = len(neighbors)
-            degree[idx] = deg
-            if deg:
-                neighbor0[idx] = neighbors[0]
-                if deg > 1:
-                    neighbor1[idx] = neighbors[1]
-                    if deg > 2:
-                        neighbor2[idx] = neighbors[2]
-
-        half_to_face: Dict[int, int] = {}
-        face_count = 0
-        for u, v in edges:
-            for src, dst in ((u, v), (v, u)):
-                key = src * length + dst
-                if key in half_to_face:
-                    continue
-                face_id = face_count
-                face_count += 1
-                cur_src = src
-                cur_dst = dst
-                while True:
-                    cur_key = cur_src * length + cur_dst
-                    if cur_key in half_to_face:
-                        break
-                    half_to_face[cur_key] = face_id
-                    deg = degree[cur_dst]
-                    if deg == 0:
-                        break
-                    n0 = neighbor0[cur_dst]
-                    if deg == 1:
-                        next_dst = n0
-                    elif deg == 2:
-                        n1 = neighbor1[cur_dst]
-                        if cur_src == n0:
-                            next_dst = n1
-                        elif cur_src == n1:
-                            next_dst = n0
-                        else:
-                            break
-                    else:
-                        n1 = neighbor1[cur_dst]
-                        n2 = neighbor2[cur_dst]
-                        if cur_src == n0:
-                            next_dst = n1
-                        elif cur_src == n1:
-                            next_dst = n2
-                        elif cur_src == n2:
-                            next_dst = n0
-                        else:
-                            break
-                    cur_src, cur_dst = cur_dst, next_dst
-
-        face_positions: Dict[int, List[int]] = {}
-        for idx, partner in enumerate(partner_by_pos):
-            if partner != -1:
+    def _loop_boundaries(
+        partners: List[int], cuts: Dict[int, LoopRole | None], bypass: Dict[int, int]
+    ) -> Iterator[Tuple[int, bool, List[LoopSpan], Set[Pair]]]:
+        """Walk each boundary along the backbone, crossing a pair before taking the next step."""
+        length = len(partners)
+        seen = bytearray(length)
+        # Start at cuts before walking any remaining closed boundaries.
+        for start in chain(cuts, range(length)):
+            if seen[start]:
                 continue
-            if idx < length - 1:
-                edge = (idx, idx + 1)
-            else:
-                edge = (length - 2, length - 1)
-            face_key = half_to_face.get(edge[0] * length + edge[1])
-            if face_key is None:
-                continue
-            face_positions.setdefault(face_key, []).append(idx)
+            pos = start
+            external = False
+            spans: List[LoopSpan] = []
+            anchors: Set[Pair] = set()
+            while True:
+                partner = partners[pos]
+                if partner != -1:
+                    anchors.add((pos, partner) if pos < partner else (partner, pos))
+                if pos != start and pos in cuts:
+                    if pos not in bypass:
+                        break
+                    pos = bypass[pos]
+                    partner = partners[pos]
+                    anchors.add((partner, pos))
+                if seen[pos]:
+                    break
+                seen[pos] = 1
+                if partner == -1:
+                    left = pos
+                    while pos + 1 < length and partners[pos + 1] == -1:
+                        pos += 1
+                        seen[pos] = 1
+                    spans.append(LoopSpan(left, pos))
 
-        face_segments: Dict[int, List[Pair]] = {}
-        for face_idx, positions in face_positions.items():
-            positions = sorted(set(positions))
-            segments: List[Pair] = []
-            seg_start: int | None = None
-            seg_prev: int | None = None
-            for pos in positions:
-                if seg_start is None:
-                    seg_start = pos
-                    seg_prev = pos
-                    continue
-                if seg_prev is not None and pos == seg_prev + 1:
-                    seg_prev = pos
-                    continue
-                if seg_start is not None and seg_prev is not None:
-                    segments.append((seg_start, seg_prev))
-                seg_start = pos
-                seg_prev = pos
-            if seg_start is not None and seg_prev is not None:
-                segments.append((seg_start, seg_prev))
-            face_segments[face_idx] = segments
-        return face_segments
-
-    @classmethod
-    def _loop_face_groups(
-        cls,
-        length: int,
-        pairs: List[Pair],
-        partner_by_pos: List[int],
-    ) -> Dict[Pair | None, Tuple[List[Pair], Set[Pair]]]:
-        max_j_by_i, prefix_max = cls._outermost_pair_index(pairs, length)
-        face_segments = cls._face_segments(length, pairs, partner_by_pos)
-
-        groups: Dict[Pair | None, List[Pair]] = {}
-        for segments in face_segments.values():
-            for start, stop in segments:
-                outer = cls._outermost_pair_from_index(start, stop, max_j_by_i, prefix_max)
-                groups.setdefault(outer, []).append((start, stop))
-        grouped: Dict[Pair | None, Tuple[List[Pair], Set[Pair]]] = {}
-        for outer_pair, segments in groups.items():
-            segments = sorted(segments)
-            grouped[outer_pair] = (segments, cls._anchor_pairs(segments, partner_by_pos, length, outer_pair))
-        return grouped
+                # The step from the last position back to the first is on the exterior.
+                pos += 1
+                if pos == length:
+                    external = True
+                    pos = 0
+                if partners[pos] != -1:
+                    pos = partners[pos]
+            if spans:
+                spans.sort(key=lambda span: span.start)
+                yield start, external, spans, anchors
 
     @staticmethod
     def _classify_loop(is_external: bool, span_count: int, anchor_helix_count: int) -> LoopType:
@@ -1513,35 +1245,18 @@ class Loops:
         anchors = {pair_to_helix[pair] for pair in anchor_pairs if pair in pair_to_helix}
         return sorted(anchors, key=HelixSegments._segment_sort_key)
 
-    @staticmethod
-    def _pair_to_stem_map(pair_to_helix: Dict[Pair, HelixSegment]) -> Dict[Pair, StemSegment]:
-        if not pair_to_helix:
-            return {}
-        pairs_by_tier: Dict[int, List[Pair]] = {}
-        for pair, helix in pair_to_helix.items():
-            pairs_by_tier.setdefault(helix.tier, []).append(pair)
-        pair_to_stem: Dict[Pair, StemSegment] = {}
-        for tier, tier_pairs in pairs_by_tier.items():
-            start_i, start_j, lengths = pairs_to_stem_segment_arrays(tier_pairs)
-            stems = stem_segment_arrays_to_stem_segment_list(start_i, start_j, lengths, tier=tier)
-            pair_to_stem.update(StemSegments._pair_map_for_segments(stems))
-        return pair_to_stem
-
     @classmethod
     def _classify_pseudoknot(
         cls,
         pairs: List[Pair],
         length: int,
         *,
-        crossing: List[Pair] | None = None,
+        crossing: List[Pair],
         helix_segments: List[HelixSegment] | None = None,
         helix_edges: List[StemEdge] | None = None,
         nested_pairs: Tensor | np.ndarray | Pairs | None = None,
         pseudoknot_pairs: Tensor | np.ndarray | Pairs | None = None,
-    ) -> Tuple[PseudoknotType, Tuple[StemSegment, StemSegment] | None, Loops | None, Pair | None]:
-        if not pairs:
-            return PseudoknotType.NONE, None, None, None
-        crossing = crossing if crossing is not None else crossing_pairs(pairs)
+    ) -> Tuple[PseudoknotType, Tuple[StemSegment, StemSegment] | None, Loops | None, List[int] | None]:
         if not crossing:
             return PseudoknotType.NONE, None, None, None
         h_type_stems = cls._h_type_pseudoknot_stems(pairs, crossing=crossing)
@@ -1553,56 +1268,39 @@ class Loops:
             nested_pairs=nested_pairs,
             pseudoknot_pairs=pseudoknot_pairs,
         )
-        kissing = cls._kissing_hairpin_loops(pairs, length, kissing_signature=kissing_signature)
-        if kissing is not None:
-            return PseudoknotType.KISSING_HAIRPIN, None, kissing, None
+        if kissing_signature is not None:
+            nested_loops, loop_pair, helix_count = kissing_signature
+            if helix_count == 1:
+                kissing = cls._kissing_hairpin_loops(nested_loops, loop_pair, length)
+                return PseudoknotType.KISSING_HAIRPIN, None, kissing, None
         if helix_segments is None:
             pairs_tensor = torch.tensor(pairs, dtype=torch.long)
             helix_segments = HelixSegments._from_pairs(pairs_tensor, 0)
-        stem_pairs = cls._crossing_stem_pairs(pairs, stem_list=helix_segments, crossing=crossing)
-        pk_type = cls._taxonomy_type_from_pairs(
-            pairs,
-            length,
-            crossing=crossing,
-            h_type_stems=h_type_stems,
-            kissing_signature=kissing_signature,
-            stem_pairs=stem_pairs,
-            helix_segments=helix_segments,
-            helix_edges=helix_edges,
-        )
+        pair_to_helix = HelixSegments._pair_map_for_segments(helix_segments)
+        crossing_stems = {pair_to_helix[pair] for pair in crossing if pair in pair_to_helix}
+        if kissing_signature is not None:
+            pk_type = PseudoknotType.COMPLEX
+        else:
+            pk_type = cls._taxonomy_type_from_stems(pairs, crossing_stems, helix_segments, helix_edges)
         if pk_type in (PseudoknotType.M_TYPE, PseudoknotType.COMPLEX):
-            crossing_stems: Set[StemSegment | HelixSegment] = {stem for pair in stem_pairs for stem in pair}
-            span = cls._pseudoknot_span_from_stems(crossing_stems)
-            return pk_type, None, None, span
+            # Merge overlapping crossing arcs into disjoint [left, right) backbone intervals.
+            pk_bounds: List[int] = []
+            for left, right in sorted(crossing):
+                if not pk_bounds or left > pk_bounds[-1]:
+                    pk_bounds.extend((left, right))
+                else:
+                    pk_bounds[-1] = max(pk_bounds[-1], right)
+            return pk_type, None, None, pk_bounds
         return PseudoknotType.UNKNOWN, None, None, None
 
-    @classmethod
-    def _h_type_pseudoknot_stems(
-        cls,
-        pairs: List[Pair],
-        *,
-        crossing: List[Pair] | None = None,
-        pair_to_stem: Dict[Pair, StemSegment] | None = None,
-    ) -> Tuple[StemSegment, StemSegment] | None:
-        crossing = crossing if crossing is not None else crossing_pairs(pairs)
-        if not crossing:
+    @staticmethod
+    def _h_type_pseudoknot_stems(pairs: List[Pair], *, crossing: List[Pair]) -> Tuple[StemSegment, StemSegment] | None:
+        # Bulges can separate the pairs of a stem, so use its actual endpoints.
+        crossed = set(crossing)
+        segments = [segment for segment in PairMap(pairs).segments if not crossed.isdisjoint(segment)]
+        if len(segments) != 2:
             return None
-        if pair_to_stem is None:
-            start_i, start_j, lengths = pairs_to_stem_segment_arrays(pairs)
-            stems = stem_segment_arrays_to_stem_segment_list(start_i, start_j, lengths, tier=0)
-            pair_to_stem = {}
-            for stem in stems:
-                seg_len = len(stem)
-                for offset in range(seg_len):
-                    i = stem.start_5p + offset
-                    j = stem.start_3p - offset
-                    if i > j:
-                        i, j = j, i
-                    pair_to_stem[(int(i), int(j))] = stem
-        crossing_stems = {pair_to_stem[pair] for pair in crossing if pair in pair_to_stem}
-        if len(crossing_stems) != 2:
-            return None
-        stem1, stem2 = sorted(crossing_stems, key=lambda stem: stem.start_5p)
+        stem1, stem2 = StemSegments._from_segment_list(segments, tier=0)
         if not (stem1.start_5p < stem2.start_5p < stem1.start_3p < stem2.start_3p):
             return None
         if stem1.stop_5p >= stem2.start_5p or stem2.stop_5p >= stem1.stop_3p:
@@ -1610,23 +1308,6 @@ class Loops:
         if stem1.start_3p >= stem2.stop_3p:
             return None
         return stem1, stem2
-
-    @staticmethod
-    def _h_type_loop_spans(stem1: StemSegment, stem2: StemSegment) -> Dict[LoopRole, LoopSpan]:
-        spans: Dict[LoopRole, LoopSpan] = {}
-        l1_start = stem1.stop_5p + 1
-        l1_stop = stem2.start_5p - 1
-        if l1_start <= l1_stop:
-            spans[LoopRole.L1] = LoopSpan(l1_start, l1_stop)
-        l2_start = stem2.stop_5p + 1
-        l2_stop = stem1.stop_3p - 1
-        if l2_start <= l2_stop:
-            spans[LoopRole.L2] = LoopSpan(l2_start, l2_stop)
-        l3_start = stem1.start_3p + 1
-        l3_stop = stem2.stop_3p - 1
-        if l3_start <= l3_stop:
-            spans[LoopRole.L3] = LoopSpan(l3_start, l3_stop)
-        return spans
 
     @classmethod
     def _helix_pair_map_by_tiers(cls, pairs: List[Pair]) -> Dict[Pair, HelixSegment]:
@@ -1640,101 +1321,29 @@ class Loops:
             mapping.update(HelixSegments._pair_map_for_segments(segments))
         return mapping
 
-    @classmethod
-    def _crossing_stem_pairs(
-        cls,
+    @staticmethod
+    def _taxonomy_type_from_stems(
         pairs: List[Pair],
-        *,
-        stem_list: List[HelixSegment] | None = None,
-        crossing: List[Pair] | None = None,
-        pair_to_stem: Dict[Pair, HelixSegment] | None = None,
-    ) -> List[Tuple[HelixSegment, HelixSegment]]:
-        if not pairs:
-            return []
-        crossing = crossing if crossing is not None else crossing_pairs(pairs)
-        if not crossing:
-            return []
-        if stem_list is None:
-            pairs_tensor = torch.tensor(pairs, dtype=torch.long)
-            stem_list = HelixSegments._from_pairs(pairs_tensor, 0)
-        if len(stem_list) < 2:
-            return []
-        if pair_to_stem is None:
-            pair_to_stem = HelixSegments._pair_map_for_segments(stem_list)
-        crossing_stems = {pair_to_stem[pair] for pair in crossing if pair in pair_to_stem}
-        if len(crossing_stems) < 2:
-            return []
-        stem_list = list(crossing_stems)
-        stem_list = sorted(
-            stem_list, key=lambda stem: (stem.start_5p, stem.start_3p, stem.stop_5p, stem.stop_3p, stem.tier)
-        )
-        stem_pairs: Set[Tuple[HelixSegment, HelixSegment]] = set()
-        for idx, stem in enumerate(stem_list):
-            for other in stem_list[idx + 1 :]:
-                if other.start_5p >= stem.start_3p:
-                    break
-                if stem.start_5p < other.start_5p < stem.start_3p < other.start_3p:
-                    stem_pairs.add((stem, other))
-        return list(stem_pairs)
-
-    @classmethod
-    def _taxonomy_type_from_pairs(
-        cls,
-        pairs: List[Pair],
-        length: int,
-        *,
-        crossing: List[Pair] | None = None,
-        h_type_stems: Tuple[StemSegment, StemSegment] | None = None,
-        kissing_signature: Tuple[Loops | None, Tuple[int, int], int] | None = None,
-        stem_pairs: List[Tuple[HelixSegment, HelixSegment]] | None = None,
-        helix_segments: List[HelixSegment] | None = None,
-        helix_edges: List[StemEdge] | None = None,
-    ) -> PseudoknotType | None:
-        if not pairs:
-            return None
-        crossing = crossing if crossing is not None else crossing_pairs(pairs)
-        if not crossing:
-            return PseudoknotType.NONE
-        if h_type_stems is None:
-            h_type_stems = cls._h_type_pseudoknot_stems(pairs, crossing=crossing)
-        if h_type_stems is not None:
-            return PseudoknotType.H_TYPE
-        if kissing_signature is None:
-            kissing_signature = cls._kissing_hairpin_signature(pairs, length)
-        if kissing_signature is not None:
-            _nested_loops, _loop_indices, helix_count = kissing_signature
-            return PseudoknotType.KISSING_HAIRPIN if helix_count == 1 else PseudoknotType.COMPLEX
-        pairs_tensor: Tensor | None = None
-        if helix_segments is None:
-            pairs_tensor = torch.tensor(pairs, dtype=torch.long)
-            helix_segments = HelixSegments._from_pairs(pairs_tensor, 0)
-        if stem_pairs is None:
-            stem_pairs = cls._crossing_stem_pairs(pairs, stem_list=helix_segments, crossing=crossing)
-        if not stem_pairs:
-            return PseudoknotType.UNKNOWN
-        pseudoknot_stems = {stem for pair in stem_pairs for stem in pair}
+        pseudoknot_stems: Set[HelixSegment],
+        helix_segments: List[HelixSegment],
+        helix_edges: List[StemEdge] | None,
+    ) -> PseudoknotType:
         if len(pseudoknot_stems) < 3:
-            return PseudoknotType.UNKNOWN
-        if not helix_segments:
             return PseudoknotType.UNKNOWN
         pseudoknot_indices = {idx for idx, stem in enumerate(helix_segments) if stem in pseudoknot_stems}
         if len(pseudoknot_indices) != len(pseudoknot_stems):
             return PseudoknotType.UNKNOWN
         if helix_edges is None:
-            if pairs_tensor is None:
-                pairs_tensor = torch.tensor(pairs, dtype=torch.long)
+            pairs_tensor = torch.tensor(pairs, dtype=torch.long)
             paired_positions = StemSegments._paired_positions_from_pairs(pairs_tensor)
             _graph, helix_edges = StemSegments._build_stem_graph_from_segments(
                 helix_segments,
                 paired_positions,
                 tier=0,
                 device=pairs_tensor.device,
-                stop_endpoint="5p",
-                stop_target="3p",
             )
-        edges = helix_edges
         pk_adjacency: Dict[int, Set[int]] = {idx: set() for idx in pseudoknot_indices}
-        for edge in edges:
+        for edge in helix_edges:
             src = int(edge.src)
             dst = int(edge.dst)
             if src in pk_adjacency and dst in pk_adjacency:
@@ -1742,28 +1351,9 @@ class Loops:
                 pk_adjacency[dst].add(src)
         if not any(pk_adjacency[idx] for idx in pseudoknot_indices):
             return PseudoknotType.UNKNOWN
-        remaining = set(pseudoknot_indices)
-        stack = [next(iter(remaining))]
-        seen: Set[int] = set()
-        while stack:
-            node = stack.pop()
-            if node in seen:
-                continue
-            seen.add(node)
-            stack.extend(pk_adjacency[node] - seen)
-        if seen != pseudoknot_indices:
-            return PseudoknotType.COMPLEX
-        if all(len(pk_adjacency[idx]) == 2 for idx in pseudoknot_indices):
-            return PseudoknotType.M_TYPE if len(pseudoknot_indices) == 3 else PseudoknotType.COMPLEX
+        if len(pseudoknot_indices) == 3 and all(len(neighbors) == 2 for neighbors in pk_adjacency.values()):
+            return PseudoknotType.M_TYPE
         return PseudoknotType.COMPLEX
-
-    @staticmethod
-    def _pseudoknot_span_from_stems(stems: Set[StemSegment | HelixSegment]) -> Pair | None:
-        if not stems:
-            return None
-        start = min(stem.start_5p for stem in stems)
-        stop = max(stem.start_3p for stem in stems)
-        return start, stop
 
     @classmethod
     def _kissing_hairpin_signature(
@@ -1773,130 +1363,47 @@ class Loops:
         *,
         nested_pairs: Tensor | np.ndarray | Pairs | None = None,
         pseudoknot_pairs: Tensor | np.ndarray | Pairs | None = None,
-    ) -> Tuple[Loops | None, Tuple[int, int], int] | None:
+    ) -> Tuple[Loops, Pair, int] | None:
         if nested_pairs is None or pseudoknot_pairs is None:
             nested_pairs, pseudoknot_pairs = split_pseudoknot_pairs(pairs)
 
-        if isinstance(pseudoknot_pairs, Tensor):
-            if pseudoknot_pairs.numel() == 0:
-                return None
-        elif isinstance(pseudoknot_pairs, np.ndarray):
-            if pseudoknot_pairs.size == 0:
-                return None
-        else:
-            if not pseudoknot_pairs:
-                return None
-        pk_segments = pairs_to_stem_segment_arrays(pseudoknot_pairs)
-        start_i, start_j, lengths = pk_segments
-        if isinstance(start_i, Tensor):
-            count = int(start_i.numel())
-        else:
-            count = int(start_i.size) if hasattr(start_i, "size") else len(start_i)
-        segments: List[Tuple[int, int, int]] = []
-        for idx in range(count):
-            seg_len = int(lengths[idx])
-            if seg_len <= 0:
-                continue
-            segments.append((int(start_i[idx]), int(start_j[idx]), seg_len))
+        segments = PairMap(pseudoknot_pairs).segments
         if not segments:
             return None
-        segments.sort(key=lambda segment: (segment[0], segment[1]))
         helix_count = 0
-        current_len = segments[0][2]
-        prev_start_i, prev_start_j, prev_len = segments[0]
-        for next_start_i, next_start_j, next_len in segments[1:]:
-            prev_end_i = prev_start_i + prev_len - 1
-            prev_end_j = prev_start_j - prev_len + 1
-            gap_i = next_start_i - prev_end_i - 1
-            gap_j = prev_end_j - next_start_j - 1
-            if 0 <= gap_i <= 1 and 0 <= gap_j <= 1:
-                current_len += next_len
+        current_len = len(segments[0])
+        for previous, following in zip(segments, segments[1:]):
+            prev_i, prev_j = previous[-1]
+            next_i, next_j = following[0]
+            if 1 <= next_i - prev_i <= 2 and 1 <= prev_j - next_j <= 2:
+                current_len += len(following)
             else:
                 if current_len >= 2:
                     helix_count += 1
-                current_len = next_len
-            prev_start_i, prev_start_j, prev_len = next_start_i, next_start_j, next_len
+                current_len = len(following)
         if current_len >= 2:
             helix_count += 1
         if helix_count == 0:
             return None
-        open_to_close = LoopSegments.open_to_close(nested_pairs, length)
-        _roots, _children, intervals = compute_loop_spans(open_to_close, length)
-        hairpin_intervals = [
-            (start, end - 1) for start, end, code, _side in intervals if code == LoopSegmentType.HAIRPIN
-        ]
-        if not hairpin_intervals:
-            return None
-        hairpin_idx_by_pos = [-1] * length
-        for idx, (start, end) in enumerate(hairpin_intervals):
-            if start <= 0 or end + 1 >= length:
-                return None
-            close = int(open_to_close[start - 1].item())
-            if close != end + 1:
-                return None
-            for pos in range(start, end + 1):
-                hairpin_idx_by_pos[pos] = idx
-
-        segment_loop_pairs: List[Tuple[int, int]] = []
-        for start_5p, start_3p, seg_len in segments:
-            loop_indices: Set[int] = set()
-            for offset in range(seg_len):
-                i = start_5p + offset
-                j = start_3p - offset
-                if i < 0 or j < 0 or i >= length or j >= length:
+        nested_loops = cls._from_pairs_list(ensure_pairs_list(nested_pairs), length, has_crossing=False)
+        loop_by_pos = nested_loops._position_to_loop_index
+        loop_indices: Set[int] = set()
+        for segment in segments:
+            for i, j in segment:
+                if i < 0 or j >= length:
                     return None
-                idx_i = hairpin_idx_by_pos[i]
-                idx_j = hairpin_idx_by_pos[j]
-                if idx_i == -1 or idx_j == -1 or idx_i == idx_j:
+                left, right = loop_by_pos[i], loop_by_pos[j]
+                if left == -1 or right == -1 or left == right:
                     return None
-                loop_indices.add(idx_i)
-                loop_indices.add(idx_j)
-            if len(loop_indices) != 2:
-                return None
-            sorted_indices = sorted(loop_indices)
-            segment_loop_pairs.append((sorted_indices[0], sorted_indices[1]))
-        if len(set(segment_loop_pairs)) != 1:
+                loop_indices.update((left, right))
+        if len(loop_indices) != 2 or any(nested_loops[idx].kind != LoopType.HAIRPIN for idx in loop_indices):
             return None
-        idx1, idx2 = segment_loop_pairs[0]
-        if helix_count != 1:
-            return None, (idx1, idx2), helix_count
-
-        nested_loops = cls._from_pairs_list(
-            ensure_pairs_list(nested_pairs),
-            length,
-            has_crossing=False,
-            pseudoknot_type=PseudoknotType.NONE,
-            is_nested=True,
-        )
-        span_to_idx = {
-            loop.spans[0]: idx
-            for idx, loop in enumerate(nested_loops)
-            if loop.kind == LoopType.HAIRPIN and len(loop.spans) == 1
-        }
-        span1 = LoopSpan(*hairpin_intervals[idx1])
-        span2 = LoopSpan(*hairpin_intervals[idx2])
-        loop_idx1 = span_to_idx.get(span1)
-        loop_idx2 = span_to_idx.get(span2)
-        if loop_idx1 is None or loop_idx2 is None:
-            return None
-        return nested_loops, (loop_idx1, loop_idx2), helix_count
+        idx1, idx2 = sorted(loop_indices)
+        return nested_loops, (idx1, idx2), helix_count
 
     @classmethod
-    def _kissing_hairpin_loops(
-        cls,
-        pairs: List[Pair],
-        length: int,
-        *,
-        kissing_signature: Tuple[Loops | None, Tuple[int, int], int] | None = None,
-    ) -> Loops | None:
-        if kissing_signature is None:
-            kissing_signature = cls._kissing_hairpin_signature(pairs, length)
-        if kissing_signature is None:
-            return None
-        nested_loops, loop_pair, helix_count = kissing_signature
-        if helix_count != 1 or nested_loops is None:
-            return None
-        idx1, idx2 = sorted(loop_pair, key=lambda idx: nested_loops[idx].spans[0].start)
+    def _kissing_hairpin_loops(cls, nested_loops: Loops, loop_pair: Pair, length: int) -> Loops:
+        idx1, idx2 = loop_pair
         loops: List[Loop] = []
         for idx, loop in enumerate(nested_loops):
             if idx == idx1:
@@ -2222,25 +1729,9 @@ class DuplexSegmentsBase(Generic[SegmentT]):
         tier: int = 0,
         device: torch.device | None = None,
     ) -> DuplexSegmentsBase[SegmentT]:
-        pairs = normalize_pairs(pairs)
-        if isinstance(pairs, Tensor):
-            if pairs.numel() == 0:
-                if device is None:
-                    empty = pairs.new_empty((0, 2), dtype=torch.long)
-                else:
-                    empty = torch.empty((0, 2), dtype=torch.long, device=device)
-                return cls(empty, tier)
-            if device is None:
-                device = pairs.device
-            return cls(pairs.to(device=device, dtype=torch.long), tier)
-        if not pairs:
-            empty = torch.empty((0, 2), dtype=torch.long, device=device)
-            return cls(empty, tier)
-        if isinstance(pairs, np.ndarray):
-            pairs = torch.as_tensor(pairs, dtype=torch.long, device=device)
-        elif isinstance(pairs, Sequence):
-            pairs = torch.tensor(pairs, dtype=torch.long, device=device)
-        return cls(pairs, tier)
+        normalized = normalize_pairs(pairs)
+        pairs_tensor = torch.as_tensor(normalized, dtype=torch.long, device=device).reshape(-1, 2)
+        return cls(pairs_tensor, tier)
 
     @classmethod
     def from_segment_list(
@@ -2270,8 +1761,6 @@ class DuplexSegmentsBase(Generic[SegmentT]):
             paired_positions,
             tier=tier,
             device=pairs_tensor.device,
-            stop_endpoint="5p",
-            stop_target="3p",
         )
         return instance
 
@@ -2295,8 +1784,6 @@ class DuplexSegmentsBase(Generic[SegmentT]):
             paired_positions,
             tier=self.tier,
             device=self.pairs.device,
-            stop_endpoint="5p",
-            stop_target="3p",
         )
 
     @classmethod
@@ -2307,19 +1794,10 @@ class DuplexSegmentsBase(Generic[SegmentT]):
         tiers: Sequence[int] | None = None,
         device: torch.device | None = None,
     ) -> List[SegmentT]:
-        pairs = normalize_pairs(pairs)
-        pairs_list = ensure_pairs_list(pairs)
-        if not pairs_list:
+        normalized = normalize_pairs(pairs)
+        if len(normalized) == 0:
             return []
-        pairs_device = pairs.device if isinstance(pairs, Tensor) else None
-        if device is None:
-            device = pairs_device
-        if isinstance(pairs, Tensor) and (device is None or pairs.device == device):
-            pairs_tensor = pairs.to(dtype=torch.long)
-            if device is None:
-                device = pairs_tensor.device
-        else:
-            pairs_tensor = torch.tensor(pairs_list, dtype=torch.long, device=device)
+        pairs_tensor = torch.as_tensor(normalized, dtype=torch.long, device=device)
         tier_pairs = cls._tier_pairs(pairs_tensor)
         tier_indices: Sequence[int]
         if tiers is None:
@@ -2357,35 +1835,18 @@ class DuplexSegmentsBase(Generic[SegmentT]):
 
     @staticmethod
     def _pair_map_for_segments(segments: List[SegmentT]) -> Dict[Pair, SegmentT]:
-        raise NotImplementedError
+        return {(min(i, j), max(i, j)): segment for segment in segments for i, j in segment.pairs}
 
     @staticmethod
     def _paired_positions_from_pairs(pairs: Tensor) -> List[int]:
-        if pairs.numel() == 0:
-            return []
-        flat = pairs.detach().to(device="cpu", dtype=torch.long).view(-1)
-        positions = torch.sort(torch.unique(flat)).values
-        return positions.tolist()
+        return torch.unique(pairs, sorted=True).tolist()
 
     @staticmethod
     def _tier_pairs(pairs: Tensor) -> List[Tensor]:
-        if pairs.numel() == 0:
-            return [pairs.new_empty((0, 2), dtype=torch.long)]
+        nested: Tensor
+        pseudoknot: Tensor
         nested, pseudoknot = split_pseudoknot_pairs(pairs)
-        empty = pairs.new_empty((0, 2), dtype=torch.long)
-        tiers: List[Tensor] = [nested if nested.numel() else empty]
-        if pseudoknot.numel() == 0:
-            return tiers
-        pk_tiers = pseudoknot_tiers(pseudoknot)
-        if not pk_tiers:
-            tiers.append(empty)
-            return tiers
-        for tier in pk_tiers:
-            if isinstance(tier, Tensor):
-                tiers.append(tier)
-            else:
-                tiers.append(torch.tensor(tier, dtype=torch.long, device=pairs.device))
-        return tiers
+        return [nested, *pseudoknot_tiers(pseudoknot)]
 
     @staticmethod
     def _build_stem_graph_from_segments(
@@ -2394,8 +1855,6 @@ class DuplexSegmentsBase(Generic[SegmentT]):
         *,
         tier: int,
         device: torch.device,
-        stop_endpoint: str = "5p",
-        stop_target: str = "3p",
     ) -> Tuple[DirectedGraph, List[StemEdge]]:
         graph = DirectedGraph(
             nodes=torch.arange(len(segments), dtype=torch.long, device=device), device=device, allow_multi_edges=True
@@ -2403,20 +1862,14 @@ class DuplexSegmentsBase(Generic[SegmentT]):
         edges: List[StemEdge] = []
         if not segments:
             return graph, edges
-        if stop_endpoint not in ("3p", "5p") or stop_target not in ("3p", "5p"):
-            raise ValueError("stop_endpoint and stop_target must be '3p' or '5p'")
         start_pos_to_segments: Dict[int, List[int]] = {}
         stop_pos_to_segments: Dict[int, List[int]] = {}
         for idx, segment in enumerate(segments):
             start_pos_to_segments.setdefault(segment.start_5p, []).append(idx)
-            stop_pos = segment.stop_5p if stop_target == "5p" else segment.stop_3p
-            stop_pos_to_segments.setdefault(stop_pos, []).append(idx)
+            stop_pos_to_segments.setdefault(segment.stop_3p, []).append(idx)
 
         endpoints = [segment.start_3p for segment in segments]
-        if stop_endpoint == "3p":
-            endpoints.extend(segment.stop_3p for segment in segments)
-        else:
-            endpoints.extend(segment.stop_5p for segment in segments)
+        endpoints.extend(segment.stop_5p for segment in segments)
         next_pos_by_endpoint = DuplexSegmentsBase._next_positions_map(paired_positions, endpoints)
 
         for idx, segment in enumerate(segments):
@@ -2431,7 +1884,7 @@ class DuplexSegmentsBase(Generic[SegmentT]):
                         continue
                     edges.append(StemEdge(idx, dst, segment.start_3p, next_start, StemEdgeType.START_STOP, tier))
 
-            stop_pos = segment.stop_3p if stop_endpoint == "3p" else segment.stop_5p
+            stop_pos = segment.stop_5p
             next_stop = next_pos_by_endpoint.get(stop_pos)
             if next_stop is not None:
                 for dst in start_pos_to_segments.get(next_stop, []):
@@ -2472,16 +1925,6 @@ class HelixSegments(DuplexSegmentsBase[HelixSegment]):
     tier: int
     edges: List[StemEdge]
     graph: DirectedGraph
-
-    @staticmethod
-    def _pair_map_for_segments(segments: List[HelixSegment]) -> Dict[Pair, HelixSegment]:
-        mapping: Dict[Pair, HelixSegment] = {}
-        for segment in segments:
-            for i, j in segment.pairs:
-                if i > j:
-                    i, j = j, i
-                mapping[(int(i), int(j))] = segment
-        return mapping
 
     @staticmethod
     def _from_pairs(pairs: Tensor, tier: int) -> List[HelixSegment]:
@@ -2556,19 +1999,6 @@ class StemSegments(DuplexSegmentsBase[StemSegment]):
             mapping.update(cls._pair_map_for_segments(segments))
         return mapping
 
-    @staticmethod
-    def _pair_map_for_segments(segments: List[StemSegment]) -> Dict[Pair, StemSegment]:
-        mapping: Dict[Pair, StemSegment] = {}
-        for segment in segments:
-            seg_len = len(segment)
-            for offset in range(seg_len):
-                i = segment.start_5p + offset
-                j = segment.start_3p - offset
-                if i > j:
-                    i, j = j, i
-                mapping[(i, j)] = segment
-        return mapping
-
     def adjacency(self) -> Dict[int, Set[int]]:
         stems = self.segments
         if not stems:
@@ -2597,13 +2027,8 @@ class StemSegments(DuplexSegmentsBase[StemSegment]):
         return adjacency
 
     @staticmethod
-    def _from_pairs(pairs: Tensor, tier: int) -> List[StemSegment]:
-        if pairs.numel() == 0:
-            return []
-        start_i, start_j, lengths = pairs_to_stem_segment_arrays(pairs)
-        out_segments = stem_segment_arrays_to_stem_segment_list(start_i, start_j, lengths, tier=tier)
-        out_segments.sort(key=lambda segment: (segment.start_5p, segment.start_3p, segment.stop_5p, segment.stop_3p))
-        return out_segments
+    def _from_pairs(pairs: Tensor | Pairs, tier: int) -> List[StemSegment]:
+        return StemSegments._from_segment_list(PairMap(pairs).segments, tier)
 
     @staticmethod
     def _from_segment_list(segments: Sequence[Segment], tier: int) -> List[StemSegment]:
@@ -2615,7 +2040,8 @@ class StemSegments(DuplexSegmentsBase[StemSegment]):
             last = segment[-1] if len(segment) > 1 else first
             start_5p, start_3p = first
             stop_5p, stop_3p = last
-            out_segments.append(StemSegment(int(start_5p), int(stop_5p), int(start_3p), int(stop_3p), tier))
+            pairs = tuple((int(i), int(j)) for i, j in segment)
+            out_segments.append(StemSegment(int(start_5p), int(stop_5p), int(start_3p), int(stop_3p), tier, pairs))
         out_segments.sort(key=lambda segment: (segment.start_5p, segment.start_3p, segment.stop_5p, segment.stop_3p))
         return out_segments
 

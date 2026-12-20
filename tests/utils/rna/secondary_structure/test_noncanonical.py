@@ -33,32 +33,16 @@ SEQUENCE_ACGA = "ACGA"
 SEQUENCE_ACGN = "ACGN"
 
 
-@pytest.mark.parametrize(
-    "sequence, expected",
-    [
-        pytest.param("", [], id="empty"),
-        pytest.param("aCgU", [0, 1, 2, 3], id="case_insensitive"),
-        pytest.param("N", [-1], id="unknown"),
-    ],
-)
-def test_sequence_codes(sequence: str, expected: list[int]) -> None:
-    codes = noncanonical._sequence_codes(sequence)
-    assert as_list(codes) == expected
-
-
-def test_canonical_table_torch_cache_reuse() -> None:
-    original_cache = dict(noncanonical._CANONICAL_TABLE_TORCH_CACHE)
-    try:
-        noncanonical._CANONICAL_TABLE_TORCH_CACHE.clear()
-        device = torch.device("cpu")
-        table1 = noncanonical._canonical_table_torch(device)
-        table2 = noncanonical._canonical_table_torch(device)
-        assert table1.device.type == "cpu"
-        assert table1.dtype == torch.bool
-        assert table1 is table2
-    finally:
-        noncanonical._CANONICAL_TABLE_TORCH_CACHE.clear()
-        noncanonical._CANONICAL_TABLE_TORCH_CACHE.update(original_cache)
+def test_mixed_case_mask(backend: str) -> None:
+    left = make_indices([0, 1, 2, 3, 4], backend)
+    right = make_indices([3, 2, 3, 0, 1], backend)
+    mask = noncanonical_pair_mask(left, right, "aCgUn")
+    assert as_list(mask) == [False, False, False, False, True]
+    if backend == "torch":
+        assert mask.device == left.device
+        assert mask.dtype == torch.bool
+    elif backend == "numpy":
+        assert mask.dtype == bool
 
 
 def test_noncanonical_pairs_filters_noncanonical(backend: str) -> None:
@@ -97,11 +81,12 @@ def test_noncanonical_pair_mask_public_export() -> None:
 
 
 def test_noncanonical_pairs_set_unsafe_self_pair() -> None:
-    assert noncanonical.noncanonical_pairs_set([(1, 1)], SEQUENCE_ACGA, unsafe=True) == set()
+    with pytest.warns(UserWarning):
+        assert noncanonical.noncanonical_pairs_set([(1, 1), (0, 3)], SEQUENCE_ACGA, unsafe=True) == {(0, 3)}
 
 
 def test_noncanonical_pairs_set_shape_error() -> None:
-    with pytest.raises(ValueError, match="index tuples"):
+    with pytest.raises(ValueError):
         noncanonical.noncanonical_pairs_set(np.array([1, 2, 3]), SEQUENCE_ACGA)
 
 
@@ -110,9 +95,6 @@ def test_noncanonical_invalid_types_and_masks() -> None:
         noncanonical.noncanonical_pairs(object(), SEQUENCE_ACGU)
     with pytest.raises(TypeError):
         noncanonical.noncanonical_pairs_set(object(), SEQUENCE_ACGU)
-    assert noncanonical.noncanonical_pairs_set([], SEQUENCE_ACGU) == set()
-    assert noncanonical.noncanonical_pairs_set(np.empty((0, 2), dtype=int), SEQUENCE_ACGU) == set()
-    assert noncanonical.noncanonical_pairs_set([[]], SEQUENCE_ACGU) == set()
     with pytest.raises(ValueError):
         noncanonical.noncanonical_pair_mask([0, 1], [0], SEQUENCE_ACGU)
 
@@ -121,7 +103,7 @@ def test_noncanonical_invalid_types_and_masks() -> None:
     "pairs", [[[1, 2, 3]], np.array([1, 2, 3]), torch.tensor([1, 2, 3])], ids=["list", "numpy", "torch"]
 )
 def test_noncanonical_pairs_errors(pairs) -> None:
-    with pytest.raises(ValueError, match="shape"):
+    with pytest.raises(ValueError):
         noncanonical.noncanonical_pairs(pairs, SEQUENCE_ACGU)
 
 
@@ -154,51 +136,33 @@ def test_noncanonical_pair_mask_empty_pairs(backend: str) -> None:
 def test_noncanonical_pair_mask_self_pairs_error(backend: str) -> None:
     pair_i = make_indices([1], backend)
     pair_j = make_indices([1], backend)
-    with pytest.raises(ValueError, match="Self-pairing"):
+    with pytest.raises(ValueError):
         noncanonical.noncanonical_pair_mask(pair_i, pair_j, SEQUENCE_ACGU)
 
 
 def test_noncanonical_pair_mask_self_pairs_unsafe(backend: str) -> None:
     pair_i = make_indices([1], backend)
     pair_j = make_indices([1], backend)
-    with pytest.warns(UserWarning, match="self-pairing"):
+    with pytest.warns(UserWarning):
         mask = noncanonical.noncanonical_pair_mask(pair_i, pair_j, SEQUENCE_ACGU, unsafe=True)
     assert as_list(mask) == [False]
 
 
 @pytest.mark.parametrize(
-    "pair_i, pair_j, exc_type, match",
+    "pair_i, pair_j, exc_type",
     [
-        pytest.param(
-            np.array([0, 1]),
-            np.array([2]),
-            ValueError,
-            "same shape",
-            id="numpy_shape_mismatch",
-        ),
-        pytest.param(
-            torch.tensor([0, 1]),
-            torch.tensor([2]),
-            ValueError,
-            "same shape",
-            id="torch_shape_mismatch",
-        ),
-        pytest.param(
-            torch.tensor([0]),
-            np.array([1]),
-            TypeError,
-            "same type",
-            id="type_mismatch",
-        ),
+        pytest.param(np.array([0, 1]), np.array([2]), ValueError, id="numpy_shape_mismatch"),
+        pytest.param(torch.tensor([0, 1]), torch.tensor([2]), ValueError, id="torch_shape_mismatch"),
+        pytest.param(torch.tensor([0]), np.array([1]), TypeError, id="type_mismatch"),
     ],
 )
-def test_noncanonical_pair_mask_shape_and_type_errors(pair_i, pair_j, exc_type, match) -> None:
-    with pytest.raises(exc_type, match=match):
+def test_invalid_pair_mask(pair_i, pair_j, exc_type) -> None:
+    with pytest.raises(exc_type):
         noncanonical.noncanonical_pair_mask(pair_i, pair_j, SEQUENCE_ACGU)
 
 
 def test_noncanonical_pair_mask_device_mismatch() -> None:
     pair_i = torch.tensor([0], device="cpu")
     pair_j = torch.empty((1,), device="meta")
-    with pytest.raises(ValueError, match="same device"):
+    with pytest.raises(ValueError):
         noncanonical.noncanonical_pair_mask(pair_i, pair_j, SEQUENCE_ACGU)

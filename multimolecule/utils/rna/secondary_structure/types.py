@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum, auto
 from typing import List, Sequence, Tuple
 
@@ -191,16 +191,9 @@ class Loop:
         *,
         role: LoopRole | None = None,
     ) -> Loop:
-        if role is None:
-            role = self.role
-        return Loop(
-            self.kind,
-            self.spans,
-            self.anchor_pairs,
-            self.anchor_helices,
-            self.anchor_tiers,
-            self.is_external,
-            role=role,
+        return replace(
+            self,
+            role=self.role if role is None else role,
             pseudoknot_type=pseudoknot_type,
             is_nested=is_nested,
         )
@@ -227,10 +220,6 @@ class Loop:
         cached = getattr(self, "_ordered_anchor_pairs_cache", None)
         if cached is not None:
             return cached
-        if not self.anchor_pairs:
-            cached = ()
-            object.__setattr__(self, "_ordered_anchor_pairs_cache", cached)
-            return cached
         positions = self.anchor_positions()
         items = list(zip(positions, self.anchor_pairs))
         items.sort(key=lambda item: (item[0], item[1][0], item[1][1]))
@@ -241,10 +230,6 @@ class Loop:
     def ordered_anchor_helices(self) -> Tuple[HelixSegment, ...]:
         cached = getattr(self, "_ordered_anchor_helices_cache", None)
         if cached is not None:
-            return cached
-        if not self.anchor_helices:
-            cached = ()
-            object.__setattr__(self, "_ordered_anchor_helices_cache", cached)
             return cached
         positions = self.anchor_positions()
         pair_positions = {tuple(sorted(pair)): pos for pos, pair in zip(positions, self.anchor_pairs)}
@@ -307,9 +292,16 @@ class StemSegment:
     start_3p: int
     stop_3p: int
     tier: int
+    pairs: Tuple[Pair, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.pairs:
+            # Endpoints alone describe a contiguous stack.
+            pairs = tuple(zip(range(self.start_5p, self.stop_5p + 1), range(self.start_3p, self.stop_3p - 1, -1)))
+            object.__setattr__(self, "pairs", pairs)
 
     def __len__(self) -> int:
-        return self.stop_5p - self.start_5p + 1
+        return len(self.pairs)
 
     @property
     def key(self) -> Tuple[int, int, int, int]:

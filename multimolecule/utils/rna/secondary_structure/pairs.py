@@ -35,12 +35,11 @@ from .types import Pair, Pairs, PairsList, Segment, StemSegment
 
 def ensure_pairs_np(pairs: Tensor | np.ndarray | Pairs) -> np.ndarray:
     if isinstance(pairs, Tensor):
-        pairs = pairs.detach().cpu().numpy()
-        if pairs.size == 0:
+        if pairs.numel() == 0:
             return np.empty((0, 2), dtype=int)
         if pairs.ndim != 2 or pairs.shape[1] != 2:
             raise ValueError("pairs must be a torch.Tensor with shape (n, 2)")
-        return pairs.astype(int, copy=False)
+        return pairs.detach().cpu().numpy().astype(int, copy=False)
     if isinstance(pairs, np.ndarray):
         if pairs.size == 0:
             return np.empty((0, 2), dtype=int)
@@ -157,20 +156,8 @@ class PairMap:
 
     @cached_property
     def segments(self) -> List[Segment]:
-        if not self._data:
-            return []
-        pair_i, pair_j, seg_start, seg_len = pairs_to_duplex_segment_arrays(self.pairs)
-        segments: List[Segment] = []
-        for start, length in zip(seg_start, seg_len):
-            start_idx = int(start)
-            seg_len = int(length)
-            if seg_len <= 0:
-                continue
-            end_idx = start_idx + seg_len
-            segments.append(
-                [(int(pi), int(pj)) for pi, pj in zip(pair_i[start_idx:end_idx], pair_j[start_idx:end_idx])]
-            )
-        return segments
+        pair_i, pair_j, starts, lengths = pairs_to_duplex_segment_arrays(self.pairs)
+        return [list(zip(pair_i[start : start + n], pair_j[start : start + n])) for start, n in zip(starts, lengths)]
 
 
 @overload
@@ -255,31 +242,20 @@ def _torch_normalize_pairs(pairs: Tensor) -> Tensor:
             if not has_dups:
                 return pairs
             return torch.unique_consecutive(pairs, dim=0)
-    pairs = torch.unique(pairs, dim=0)
-    if pairs.numel() == 0:
-        return pairs
-    key = pairs[:, 0] * (int(pairs[:, 1].max().item()) + 1 if pairs.numel() else 1) + pairs[:, 1]
-    order = torch.argsort(key)
-    return pairs[order]
+    return torch.unique(pairs, dim=0, sorted=True)
 
 
 def _torch_normalize_pairs_low_high(pairs: Tensor) -> Tensor:
     if pairs.numel() == 0:
         return pairs.view(0, 2).to(dtype=torch.long)
-    low = torch.minimum(pairs[:, 0], pairs[:, 1]).to(torch.long)
-    high = torch.maximum(pairs[:, 0], pairs[:, 1]).to(torch.long)
+    pairs = pairs.to(torch.long)
+    low = torch.minimum(pairs[:, 0], pairs[:, 1])
+    high = torch.maximum(pairs[:, 0], pairs[:, 1])
     return torch.stack([low, high], dim=1)
 
 
 def _numpy_normalize_pairs(pairs: np.ndarray) -> np.ndarray:
-    pairs = _numpy_normalize_pairs_low_high(pairs)
-    if pairs.size == 0:
-        return pairs
-    pairs = np.unique(pairs, axis=0)
-    if pairs.size == 0:
-        return pairs
-    ord_idx = np.lexsort((pairs[:, 1], pairs[:, 0]))
-    return pairs[ord_idx]
+    return np.unique(_numpy_normalize_pairs_low_high(pairs), axis=0)
 
 
 def _numpy_normalize_pairs_low_high(pairs: np.ndarray) -> np.ndarray:
@@ -379,7 +355,7 @@ def sort_pairs(pairs: Tensor | np.ndarray | Pairs) -> Tensor | np.ndarray | Pair
         return _torch_sort_pairs(pairs)
     if isinstance(pairs, np.ndarray):
         if pairs.size == 0:
-            return np.empty((0, 2), dtype=int)
+            return pairs.reshape(0, 2)
         if pairs.ndim != 2 or pairs.shape[1] != 2:
             raise ValueError("pairs must be a numpy.ndarray with shape (n, 2)")
         return _numpy_sort_pairs(pairs)
@@ -394,37 +370,13 @@ def sort_pairs(pairs: Tensor | np.ndarray | Pairs) -> Tensor | np.ndarray | Pair
 
 
 def _torch_sort_pairs(pairs: Tensor) -> Tensor:
-    if pairs.numel() == 0 or pairs.shape[0] < 2:
-        return pairs
-    ii = pairs[:, 0]
-    jj = pairs[:, 1]
-    ii_prev = ii[:-1]
-    ii_next = ii[1:]
-    jj_prev = jj[:-1]
-    jj_next = jj[1:]
-    is_sorted = torch.all((ii_next > ii_prev) | ((ii_next == ii_prev) & (jj_next >= jj_prev))).item()
-    if is_sorted:
-        return pairs
-    max_j = int(jj.max().item()) if jj.numel() else 0
-    key = ii * (max_j + 1) + jj
-    order = torch.argsort(key)
-    return pairs[order]
+    # Sort the secondary key first, then preserve its order for equal starts.
+    by_end = pairs[torch.argsort(pairs[:, 1], stable=True)]
+    return by_end[torch.argsort(by_end[:, 0], stable=True)]
 
 
 def _numpy_sort_pairs(pairs: np.ndarray) -> np.ndarray:
-    if pairs.size == 0 or pairs.shape[0] < 2:
-        return pairs
-    ii = pairs[:, 0]
-    jj = pairs[:, 1]
-    ii_prev = ii[:-1]
-    ii_next = ii[1:]
-    jj_prev = jj[:-1]
-    jj_next = jj[1:]
-    is_sorted = np.all((ii_next > ii_prev) | ((ii_next == ii_prev) & (jj_next >= jj_prev)))
-    if is_sorted:
-        return pairs
-    order = np.lexsort((jj, ii))
-    return pairs[order]
+    return pairs[np.lexsort((pairs[:, 1], pairs[:, 0]))]
 
 
 @overload
@@ -457,165 +409,46 @@ def pairs_to_duplex_segment_arrays(
     index into the flattened pair arrays.
     """
     if isinstance(pairs, Tensor):
-        if pairs.numel() == 0:
-            empty = pairs.new_empty((0,), dtype=torch.long)
-            return empty, empty, empty, empty
-        if pairs.ndim != 2 or pairs.shape[1] != 2:
-            raise ValueError("pairs must be a torch.Tensor with shape (n, 2)")
         return _torch_pairs_to_duplex_segment_arrays(pairs)
+    pair_i, pair_j, starts, lengths = _numpy_pairs_to_duplex_segment_arrays(ensure_pairs_np(pairs))
     if isinstance(pairs, np.ndarray):
-        if pairs.size == 0:
-            empty_arr = np.empty((0,), dtype=int)
-            return empty_arr, empty_arr, empty_arr, empty_arr
-        if pairs.ndim != 2 or pairs.shape[1] != 2:
-            raise ValueError("pairs must be a numpy.ndarray with shape (n, 2)")
-        return _numpy_pairs_to_duplex_segment_arrays(pairs)
-    if isinstance(pairs, Sequence):
-        if not pairs:
-            return [], [], [], []
-        pairs_array = np.asarray(pairs, dtype=int)
-        if pairs_array.size == 0:
-            return [], [], [], []
-        if pairs_array.ndim != 2 or pairs_array.shape[1] != 2:
-            raise ValueError("pairs must be an array-like with shape (n, 2)")
-        pair_i, pair_j, seg_start, seg_len = _numpy_pairs_to_duplex_segment_arrays(pairs_array)
-        return pair_i.tolist(), pair_j.tolist(), seg_start.tolist(), seg_len.tolist()
-    raise TypeError("pairs must be a torch.Tensor, numpy.ndarray, or sequence of (i, j) pairs")
+        return pair_i, pair_j, starts, lengths
+    return pair_i.tolist(), pair_j.tolist(), starts.tolist(), lengths.tolist()
+
+
+def _torch_segment_bounds(i: Tensor, j: Tensor) -> Tuple[Tensor, Tensor]:
+    start = torch.ones_like(i, dtype=torch.bool)
+    start[1:] = (i[1:] != i[:-1] + 1) | (j[1:] != j[:-1] - 1)
+    starts = torch.nonzero(start, as_tuple=True)[0]
+    return starts, torch.diff(starts, append=starts.new_tensor([len(i)]))
+
+
+def _numpy_segment_bounds(i: np.ndarray, j: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    start = np.ones_like(i, dtype=bool)
+    start[1:] = (i[1:] != i[:-1] + 1) | (j[1:] != j[:-1] - 1)
+    starts = np.flatnonzero(start)
+    return starts, np.diff(starts, append=len(i))
 
 
 def _torch_pairs_to_duplex_segment_arrays(pairs: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    if pairs.numel() == 0:
-        empty = pairs.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty, empty
-    if pairs.ndim != 2 or pairs.shape[1] != 2:
-        raise ValueError("pairs must be a torch.Tensor with shape (n, 2)")
-    pairs = _torch_normalize_pairs(pairs)
-    if pairs.numel() == 0:
-        empty = pairs.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty, empty
-
-    i = pairs[:, 0].contiguous()
-    j = pairs[:, 1].contiguous()
-    positions, ci, cj, comp_len = _torch_compress_endpoints(i, j)
-    if comp_len == 0:
-        empty = pairs.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty, empty
-    partner_idx = _torch_partner_indices(ci, cj, comp_len)
-    partner_pos = positions[partner_idx]
-
-    left_mask = positions < partner_pos
-    if not bool(left_mask.any().item()):
-        empty = pairs.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty, empty
-
-    left_indices = torch.nonzero(left_mask, as_tuple=False).view(-1)
-    pair_i = positions[left_indices]
-    pair_j = partner_pos[left_indices]
-
-    prev_idx = partner_idx[:-1] - 1
-    valid_prev = partner_idx[:-1] > 0
-    prev_pos = torch.full_like(prev_idx, -1)
-    if prev_pos.numel() > 0:
-        prev_pos[valid_prev] = positions[prev_idx[valid_prev]]
-    next_pos = positions[1:]
-    link = left_mask[:-1] & valid_prev & (partner_pos[1:] == prev_pos) & (next_pos < prev_pos)
-
-    prev_link = torch.zeros_like(left_mask, dtype=torch.bool)
-    if link.numel() > 0:
-        prev_link[1:] = link
-    start_mask = left_mask & ~prev_link
-    start_idx = torch.nonzero(start_mask, as_tuple=False).view(-1)
-    if start_idx.numel() == 0:
-        empty = pairs.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty, empty
-
-    if link.numel() == 0:
-        lengths = torch.ones_like(start_idx)
-    else:
-        breaks = torch.nonzero(~link, as_tuple=False).view(-1)
-        sentinel = torch.full((1,), positions.numel() - 1, device=positions.device, dtype=breaks.dtype)
-        if breaks.numel() == 0:
-            breaks = sentinel
-        else:
-            breaks = torch.cat([breaks, sentinel])
-        break_idx = torch.searchsorted(breaks, start_idx)
-        end_idx = breaks[break_idx]
-        lengths = end_idx - start_idx + 1
-
-    left_rank = torch.full((positions.numel(),), -1, dtype=torch.long, device=positions.device)
-    left_rank[left_indices] = torch.arange(left_indices.numel(), device=positions.device)
-    seg_start = left_rank[start_idx]
-    return pair_i, pair_j, seg_start, lengths
+    pairs = normalize_pairs(pairs)
+    positions, ci, cj, count = _torch_compress_endpoints(pairs[:, 0].contiguous(), pairs[:, 1].contiguous())
+    partners = _torch_partner_indices(ci, cj, count)
+    # Adjacency among paired positions skips bulges on either strand.
+    left = torch.nonzero(positions < positions[partners], as_tuple=True)[0]
+    right = partners[left]
+    starts, lengths = _torch_segment_bounds(left, right)
+    return positions[left], positions[right], starts, lengths
 
 
 def _numpy_pairs_to_duplex_segment_arrays(pairs: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    pairs = np.asarray(pairs, dtype=int)
-    if pairs.size == 0:
-        empty = np.empty((0,), dtype=int)
-        return empty, empty, empty, empty
-    if pairs.ndim != 2 or pairs.shape[1] != 2:
-        raise ValueError("pairs must be a numpy.ndarray with shape (n, 2)")
     pairs = _numpy_normalize_pairs(pairs)
-    if pairs.size == 0:
-        empty = np.empty((0,), dtype=int)
-        return empty, empty, empty, empty
-    i = pairs[:, 0]
-    j = pairs[:, 1]
-    positions, ci, cj, comp_len = _numpy_compress_endpoints(i, j)
-    if comp_len == 0:
-        empty = np.empty((0,), dtype=int)
-        return empty, empty, empty, empty
-    partner_idx = _numpy_partner_indices(ci, cj, comp_len)
-    partner_pos = positions[partner_idx]
-
-    left_mask = positions < partner_pos
-    if not np.any(left_mask):
-        empty = np.empty((0,), dtype=int)
-        return empty, empty, empty, empty
-
-    left_indices = np.flatnonzero(left_mask)
-    pair_i = positions[left_indices]
-    pair_j = partner_pos[left_indices]
-
-    prev_idx = partner_idx[:-1] - 1
-    valid_prev = partner_idx[:-1] > 0
-    prev_pos = np.full(prev_idx.shape, -1, dtype=int)
-    if prev_pos.size:
-        prev_pos[valid_prev] = positions[prev_idx[valid_prev]]
-    next_pos = positions[1:]
-    link = left_mask[:-1] & valid_prev & (partner_pos[1:] == prev_pos) & (next_pos < prev_pos)
-
-    prev_link = np.zeros_like(left_mask, dtype=bool)
-    if link.size:
-        prev_link[1:] = link
-    start_mask = left_mask & ~prev_link
-    start_idx = np.flatnonzero(start_mask)
-    if start_idx.size == 0:
-        empty = np.empty((0,), dtype=int)
-        return empty, empty, empty, empty
-
-    if link.size == 0:
-        lengths = np.ones_like(start_idx)
-    else:
-        breaks = np.flatnonzero(~link)
-        sentinel = np.array([positions.size - 1], dtype=breaks.dtype)
-        if breaks.size == 0:
-            breaks = sentinel
-        else:
-            breaks = np.concatenate([breaks, sentinel])
-        break_idx = np.searchsorted(breaks, start_idx, side="left")
-        end_idx = breaks[break_idx]
-        lengths = end_idx - start_idx + 1
-
-    left_rank = np.full(positions.size, -1, dtype=int)
-    left_rank[left_indices] = np.arange(left_indices.size, dtype=int)
-    seg_start = left_rank[start_idx]
-    return (
-        pair_i.astype(int, copy=False),
-        pair_j.astype(int, copy=False),
-        seg_start.astype(int, copy=False),
-        lengths.astype(int, copy=False),
-    )
+    positions, ci, cj, count = _numpy_compress_endpoints(pairs[:, 0], pairs[:, 1])
+    partners = _numpy_partner_indices(ci, cj, count)
+    left = np.flatnonzero(positions < positions[partners])
+    right = partners[left]
+    starts, lengths = _numpy_segment_bounds(left, right)
+    return positions[left], positions[right], starts, lengths
 
 
 @overload
@@ -641,90 +474,14 @@ def pairs_to_helix_segment_arrays(
     Convert base pairs to strict stacked segments (no bulge loops).
     """
     if isinstance(pairs, Tensor):
-        if pairs.numel() == 0:
-            empty = pairs.new_empty((0,), dtype=torch.long)
-            return empty, empty, empty
-        if pairs.ndim != 2 or pairs.shape[1] != 2:
-            raise ValueError("pairs must be a torch.Tensor with shape (n, 2)")
-        return _torch_pairs_to_helix_segment_arrays(pairs)
+        i, j = normalize_pairs(pairs).unbind(dim=1)
+        starts, lengths = _torch_segment_bounds(i, j)
+        return i[starts], j[starts], lengths
+    i, j = _numpy_normalize_pairs(ensure_pairs_np(pairs)).T
+    starts, lengths = _numpy_segment_bounds(i, j)
     if isinstance(pairs, np.ndarray):
-        if pairs.size == 0:
-            empty_arr = np.empty((0,), dtype=int)
-            return empty_arr, empty_arr, empty_arr
-        if pairs.ndim != 2 or pairs.shape[1] != 2:
-            raise ValueError("pairs must be a numpy.ndarray with shape (n, 2)")
-        return _numpy_pairs_to_helix_segment_arrays(pairs)
-    if isinstance(pairs, Sequence):
-        if not pairs:
-            empty_arr = np.empty((0,), dtype=int)
-            return empty_arr, empty_arr, empty_arr
-        pairs_array = np.asarray(pairs, dtype=int)
-        if pairs_array.size == 0:
-            empty_arr = np.empty((0,), dtype=int)
-            return empty_arr, empty_arr, empty_arr
-        if pairs_array.ndim != 2 or pairs_array.shape[1] != 2:
-            raise ValueError("pairs must be an array-like with shape (n, 2)")
-        start_i, start_j, lengths = _numpy_pairs_to_helix_segment_arrays(pairs_array)
-        return start_i.tolist(), start_j.tolist(), lengths.tolist()
-    raise TypeError("pairs must be a torch.Tensor, numpy.ndarray, or sequence of (i, j) pairs")
-
-
-def _torch_pairs_to_helix_segment_arrays(norm: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
-    if norm.numel() == 0:
-        empty = norm.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty
-    pairs = _torch_normalize_pairs(norm)
-    if pairs.numel() == 0:
-        empty = norm.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty
-
-    i = pairs[:, 0].to(torch.long)
-    j = pairs[:, 1].to(torch.long)
-    if i.numel() == 0:
-        empty = norm.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty
-
-    # Runs where (i, j) increase by (+1, -1) indicate helix continuation
-    cont = (i[1:] == i[:-1] + 1) & (j[1:] == j[:-1] - 1)
-    start_mask = torch.cat([torch.tensor([True], device=i.device), ~cont])
-    start_indices = torch.nonzero(start_mask, as_tuple=False).view(-1)
-    if start_indices.numel() == 0:
-        empty = norm.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty
-    end_indices = torch.cat([start_indices[1:], torch.tensor([i.numel()], device=i.device, dtype=start_indices.dtype)])
-    lengths = end_indices - start_indices
-
-    start_i = i[start_indices]
-    start_j = j[start_indices]
-    return start_i, start_j, lengths
-
-
-def _numpy_pairs_to_helix_segment_arrays(pairs: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    pairs = np.asarray(pairs, dtype=int)
-    if pairs.size == 0:
-        empty = np.empty((0,), dtype=int)
-        return empty, empty, empty
-    if pairs.ndim != 2 or pairs.shape[1] != 2:
-        raise ValueError("pairs must be a numpy.ndarray with shape (n, 2)")
-    pairs = _numpy_normalize_pairs(pairs)
-    if pairs.size == 0:
-        empty = np.empty((0,), dtype=int)
-        return empty, empty, empty
-
-    i = pairs[:, 0].astype(int, copy=False)
-    j = pairs[:, 1].astype(int, copy=False)
-    cont = (i[1:] == i[:-1] + 1) & (j[1:] == j[:-1] - 1)
-    start_mask = np.concatenate([[True], ~cont])
-    start_indices = np.flatnonzero(start_mask)
-    if start_indices.size == 0:
-        empty = np.empty((0,), dtype=int)
-        return empty, empty, empty
-    end_indices = np.concatenate([start_indices[1:], np.array([i.size], dtype=int)])
-    lengths = end_indices - start_indices
-
-    start_i = i[start_indices]
-    start_j = j[start_indices]
-    return start_i.astype(int, copy=False), start_j.astype(int, copy=False), lengths.astype(int, copy=False)
+        return i[starts], j[starts], lengths
+    return i[starts].tolist(), j[starts].tolist(), lengths.tolist()
 
 
 @overload
@@ -747,35 +504,17 @@ def pairs_to_stem_segment_arrays(
     pairs: Tensor | np.ndarray | Pairs,
 ) -> Tuple[Tensor, Tensor, Tensor] | Tuple[np.ndarray, np.ndarray, np.ndarray] | Tuple[List[int], List[int], List[int]]:
     """
-    Convert base pairs to stem segments that allow bulge/internal loops.
+    Return the first pair and pair count of each bulge-tolerant stem.
+
+    Use `pairs_to_duplex_segment_arrays` to retain the positions of pairs across gaps.
     """
     if isinstance(pairs, Tensor):
-        if pairs.numel() == 0:
-            empty = pairs.new_empty((0,), dtype=torch.long)
-            return empty, empty, empty
-        if pairs.ndim != 2 or pairs.shape[1] != 2:
-            raise ValueError("pairs must be a torch.Tensor with shape (n, 2)")
-        return _torch_pairs_to_stem_segment_arrays(pairs)
+        pair_i, pair_j, starts, lengths = _torch_pairs_to_duplex_segment_arrays(pairs)
+        return pair_i[starts], pair_j[starts], lengths
+    pair_i, pair_j, starts, lengths = _numpy_pairs_to_duplex_segment_arrays(ensure_pairs_np(pairs))
     if isinstance(pairs, np.ndarray):
-        if pairs.size == 0:
-            empty_arr = np.empty((0,), dtype=int)
-            return empty_arr, empty_arr, empty_arr
-        if pairs.ndim != 2 or pairs.shape[1] != 2:
-            raise ValueError("pairs must be a numpy.ndarray with shape (n, 2)")
-        return _numpy_pairs_to_stem_segment_arrays(pairs)
-    if isinstance(pairs, Sequence):
-        if not pairs:
-            empty_arr = np.empty((0,), dtype=int)
-            return empty_arr, empty_arr, empty_arr
-        pairs_array = np.asarray(pairs, dtype=int)
-        if pairs_array.size == 0:
-            empty_arr = np.empty((0,), dtype=int)
-            return empty_arr, empty_arr, empty_arr
-        if pairs_array.ndim != 2 or pairs_array.shape[1] != 2:
-            raise ValueError("pairs must be an array-like with shape (n, 2)")
-        start_i, start_j, lengths = _numpy_pairs_to_stem_segment_arrays(pairs_array)
-        return start_i.tolist(), start_j.tolist(), lengths.tolist()
-    raise TypeError("pairs must be a torch.Tensor, numpy.ndarray, or sequence of (i, j) pairs")
+        return pair_i[starts], pair_j[starts], lengths
+    return pair_i[starts].tolist(), pair_j[starts].tolist(), lengths.tolist()
 
 
 def stem_segment_arrays_to_stem_segment_list(
@@ -785,13 +524,7 @@ def stem_segment_arrays_to_stem_segment_list(
     tier: int = 0,
 ) -> List[StemSegment]:
     stem_segments: List[StemSegment] = []
-    if hasattr(start_i, "numel"):
-        count = int(start_i.numel())
-    elif hasattr(start_i, "size"):
-        count = int(start_i.size)
-    else:
-        count = len(start_i)
-    for idx in range(count):
+    for idx in range(len(start_i)):
         seg_len = int(lengths[idx])
         if seg_len <= 0:
             continue
@@ -801,129 +534,6 @@ def stem_segment_arrays_to_stem_segment_list(
         stop_3p = start_3p - seg_len + 1
         stem_segments.append(StemSegment(start_5p, stop_5p, start_3p, stop_3p, tier))
     return stem_segments
-
-
-def _torch_pairs_to_stem_segment_arrays(norm: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
-    if norm.numel() == 0:
-        empty = norm.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty
-    pairs = _torch_normalize_pairs(norm)
-    if pairs.numel() == 0:
-        empty = norm.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty
-
-    i = pairs[:, 0].contiguous()
-    j = pairs[:, 1].contiguous()
-    positions, ci, cj, comp_len = _torch_compress_endpoints(i, j)
-    if comp_len == 0:
-        empty = pairs.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty
-
-    partner_idx = _torch_partner_indices(ci, cj, comp_len)
-    partners = positions[partner_idx]
-    left_mask = positions < partners
-    if positions.numel() == 1:
-        start_idx = torch.nonzero(left_mask, as_tuple=False).view(-1)
-        if start_idx.numel() == 0:
-            empty = pairs.new_empty((0,), dtype=torch.long)
-            return empty, empty, empty
-        lengths = torch.ones_like(start_idx)
-    else:
-        next_pos = positions[1:]
-        next_partner = partners[1:]
-        partner_idx_k = partner_idx[:-1]
-        valid_prev = partner_idx_k > 0
-        prev_idx = torch.clamp(partner_idx_k - 1, min=0)
-        prev_partner_pos = torch.where(valid_prev, positions[prev_idx], torch.full_like(prev_idx, -1))
-
-        link = left_mask[:-1] & valid_prev & (next_partner == prev_partner_pos) & (next_pos < prev_partner_pos)
-        prev_link = torch.zeros_like(left_mask, dtype=torch.bool)
-        if link.numel() > 0:
-            prev_link[1:] = link
-        starts_mask = left_mask & ~prev_link
-        start_idx = torch.nonzero(starts_mask, as_tuple=False).view(-1)
-        if start_idx.numel() == 0:
-            empty = pairs.new_empty((0,), dtype=torch.long)
-            return empty, empty, empty
-        if link.numel() == 0:
-            lengths = torch.ones_like(start_idx)
-        else:
-            breaks = torch.nonzero(~link, as_tuple=False).view(-1)
-            sentinel = torch.full((1,), positions.numel() - 1, device=positions.device, dtype=breaks.dtype)
-            if breaks.numel() == 0:
-                breaks = sentinel
-            else:
-                breaks = torch.cat([breaks, sentinel])
-            break_idx = torch.searchsorted(breaks, start_idx)
-            first_break = breaks[break_idx]
-            lengths = first_break - start_idx + 1
-
-    start_i = positions[start_idx]
-    start_j = partners[start_idx]
-    return start_i, start_j, lengths
-
-
-def _numpy_pairs_to_stem_segment_arrays(pairs: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    pairs = np.asarray(pairs, dtype=int)
-    if pairs.size == 0:
-        empty = np.empty((0,), dtype=int)
-        return empty, empty, empty
-    if pairs.ndim != 2 or pairs.shape[1] != 2:
-        raise ValueError("pairs must be a numpy.ndarray with shape (n, 2)")
-    pairs = _numpy_normalize_pairs(pairs)
-    if pairs.size == 0:
-        empty = np.empty((0,), dtype=int)
-        return empty, empty, empty
-
-    i = pairs[:, 0]
-    j = pairs[:, 1]
-    positions, ci, cj, comp_len = _numpy_compress_endpoints(i, j)
-    if comp_len == 0:
-        empty = np.empty((0,), dtype=int)
-        return empty, empty, empty
-
-    partner_idx = _numpy_partner_indices(ci, cj, comp_len)
-    partners = positions[partner_idx]
-    left_mask = positions < partners
-    if positions.size == 1:
-        start_idx = np.flatnonzero(left_mask)
-        if start_idx.size == 0:
-            empty = np.empty((0,), dtype=int)
-            return empty, empty, empty
-        lengths = np.ones_like(start_idx)
-    else:
-        next_pos = positions[1:]
-        next_partner = partners[1:]
-        partner_idx_k = partner_idx[:-1]
-        valid_prev = partner_idx_k > 0
-        prev_idx = np.maximum(partner_idx_k - 1, 0)
-        prev_partner_pos = np.where(valid_prev, positions[prev_idx], -1)
-
-        link = left_mask[:-1] & valid_prev & (next_partner == prev_partner_pos) & (next_pos < prev_partner_pos)
-        prev_link = np.zeros_like(left_mask, dtype=bool)
-        if link.size > 0:
-            prev_link[1:] = link
-        starts_mask = left_mask & ~prev_link
-        start_idx = np.flatnonzero(starts_mask)
-        if start_idx.size == 0:
-            empty = np.empty((0,), dtype=int)
-            return empty, empty, empty
-        if link.size == 0:
-            lengths = np.ones_like(start_idx)
-        else:
-            breaks = np.flatnonzero(~link)
-            sentinel = np.array([positions.size - 1], dtype=breaks.dtype)
-            if breaks.size == 0:
-                breaks = sentinel
-            else:
-                breaks = np.concatenate([breaks, sentinel])
-            break_idx = np.searchsorted(breaks, start_idx, side="left")
-            first_break = breaks[break_idx]
-            lengths = first_break - start_idx + 1
-
-    start_i = positions[start_idx]
-    start_j = partners[start_idx]
-    return start_i.astype(int, copy=False), start_j.astype(int, copy=False), lengths.astype(int, copy=False)
 
 
 def _torch_segment_mask(mask: Tensor | np.ndarray | Sequence[int] | None, size: int, device: torch.device) -> Tensor:
@@ -1050,9 +660,7 @@ def _torch_segment_arrays_to_pairs(start_i: Tensor, start_j: Tensor, lengths: Te
     start_i_rep = start_i[indices][seg_ids].to(dtype=torch.long)
     start_j_rep = start_j[indices][seg_ids].to(dtype=torch.long)
     out = torch.stack([start_i_rep + offsets, start_j_rep - offsets], dim=1)
-    key = out[:, 0] * (int(out[:, 1].max().item()) + 1) + out[:, 1]
-    order = torch.argsort(key)
-    return out[order]
+    return _torch_sort_pairs(out)
 
 
 def _torch_duplex_segment_arrays_to_pairs(
@@ -1075,9 +683,7 @@ def _torch_duplex_segment_arrays_to_pairs(
     pair_start_rep = seg_start[indices][seg_ids].to(dtype=torch.long)
     pair_idx = pair_start_rep + offsets
     out = torch.stack([pair_i[pair_idx], pair_j[pair_idx]], dim=1)
-    key = out[:, 0] * (int(out[:, 1].max().item()) + 1 if out.numel() else 1) + out[:, 1]
-    order = torch.argsort(key)
-    return out[order]
+    return _torch_sort_pairs(out)
 
 
 def _numpy_segment_arrays_to_pairs(

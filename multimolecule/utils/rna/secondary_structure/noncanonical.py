@@ -37,6 +37,7 @@ from .pairs import (
     _numpy_sort_pairs,
     _torch_normalize_pairs_low_high,
     _torch_sort_pairs,
+    ensure_pairs_np,
 )
 
 WATSON_CRICK_PAIRS = {("A", "U"), ("U", "A"), ("G", "C"), ("C", "G")}
@@ -145,31 +146,9 @@ def noncanonical_pairs_set(pairs: Tensor | np.ndarray | Pairs, sequence: str, un
         >>> sorted(noncanonical_pairs_set([(0, 3), (1, 2)], "ACGA"))
         [(0, 3)]
     """
-    if isinstance(pairs, Tensor):
-        if pairs.numel() == 0:
-            return set()
-        pairs = pairs.detach().cpu().numpy()
-    elif isinstance(pairs, np.ndarray):
-        if pairs.size == 0:
-            return set()
-    elif isinstance(pairs, Sequence):
-        if not pairs:
-            return set()
-        pairs = np.asarray(pairs, dtype=int)
-    else:
-        raise TypeError("pairs must be a torch.Tensor, numpy.ndarray, or sequence of (i, j) pairs")
-
-    if pairs.size == 0:
-        return set()
-    if pairs.ndim != 2 or pairs.shape[1] != 2:
-        raise ValueError("pairs must be a sequence/array of (i, j) index tuples")
-
-    pairs = pairs.astype(int, copy=False)
-    pairs = _numpy_normalize_pairs_low_high(pairs)
-    mask = noncanonical_pair_mask(pairs[:, 0], pairs[:, 1], sequence, unsafe)
-    if not np.any(mask):
-        return set()
-    return {(int(pairs[idx, 0]), int(pairs[idx, 1])) for idx in np.flatnonzero(mask)}
+    pairs = _numpy_normalize_pairs_low_high(ensure_pairs_np(pairs))
+    mask = _numpy_noncanonical_pair_mask(pairs[:, 0], pairs[:, 1], sequence, unsafe)
+    return {(int(i), int(j)) for i, j in pairs[mask]}
 
 
 def noncanonical_pair_mask(
@@ -251,7 +230,7 @@ def _torch_noncanonical_pair_mask(pair_i: Tensor, pair_j: Tensor, sequence: str,
     if has_self and not unsafe:
         raise ValueError("Self-pairing (i == j) is invalid.")
     if has_self and unsafe:
-        warn("Ignoring self-pairing (i == j) in noncanonical_pair_mask.")
+        warn("Ignoring self-pairing (i == j) in noncanonical_pair_mask.", stacklevel=3)
 
     seq_codes = _sequence_codes(sequence)
     if seq_codes.size == 0:
@@ -283,7 +262,7 @@ def _numpy_noncanonical_pair_mask(pair_i: np.ndarray, pair_j: np.ndarray, sequen
     if has_self and not unsafe:
         raise ValueError("Self-pairing (i == j) is invalid.")
     if has_self and unsafe:
-        warn("Ignoring self-pairing (i == j) in noncanonical_pair_mask.")
+        warn("Ignoring self-pairing (i == j) in noncanonical_pair_mask.", stacklevel=3)
 
     seq_codes = _sequence_codes(sequence)
     if seq_codes.size == 0:

@@ -114,8 +114,8 @@ def pairs_to_contact_map(
     """
     Convert base pairs to a symmetric contact map.
 
-    If ``pairs`` is a torch tensor, returns a boolean torch.Tensor on the same device.
-    Otherwise, returns a numpy boolean array.
+    Tensor inputs return a boolean tensor on the same device. NumPy arrays
+    return boolean arrays and Python sequences return lists.
     If ``length`` is None, it is inferred as ``max(pairs) + 1``.
 
     Examples:
@@ -152,8 +152,8 @@ def pairs_to_contact_map(
     if isinstance(pairs, Sequence):
         pairs = np.asarray(pairs, dtype=int)
         if pairs.size == 0:
-            return _numpy_pairs_to_contact_map(pairs.reshape(0, 2), length, unsafe)
-        if pairs.ndim != 2 or pairs.shape[1] != 2:
+            pairs = pairs.reshape(0, 2)
+        elif pairs.ndim != 2 or pairs.shape[1] != 2:
             raise ValueError("pairs must be an array-like with shape (n, 2)")
         return _numpy_pairs_to_contact_map(pairs, length, unsafe).tolist()
     raise TypeError("pairs must be a torch.Tensor, numpy.ndarray, or sequence of (i, j) pairs")
@@ -177,7 +177,7 @@ def _torch_pairs_to_contact_map(pairs: Tensor, length: int | None, unsafe: bool)
     if torch.any(pairs[:, 0] == pairs[:, 1]):
         if not unsafe:
             raise ValueError("Self-pairing (i == j) is not allowed in pairs.")
-        warn("Self-pairing (i == j) is not allowed in pairs.\nIgnoring such pairs.")
+        warn("Self-pairing (i == j) is not allowed in pairs.\nIgnoring such pairs.", stacklevel=3)
         pairs = pairs[pairs[:, 0] != pairs[:, 1]]
     if pairs.numel() == 0:
         return contact_map_t
@@ -210,7 +210,7 @@ def _numpy_pairs_to_contact_map(pairs: np.ndarray, length: int | None, unsafe: b
     if np.any(pairs[:, 0] == pairs[:, 1]):
         if not unsafe:
             raise ValueError("Self-pairing (i == j) is not allowed in pairs.")
-        warn("Self-pairing (i == j) is not allowed in pairs.\nIgnoring such pairs.")
+        warn("Self-pairing (i == j) is not allowed in pairs.\nIgnoring such pairs.", stacklevel=3)
         pairs = pairs[pairs[:, 0] != pairs[:, 1]]
     if pairs.size == 0:
         return contact_map
@@ -271,6 +271,19 @@ def contact_map_to_pairs(
         >>> contact_map_to_pairs([[0, 1], [1, 0]]).tolist()
         [[0, 1]]
     """
+    _, pairs = _decode_contact_map(contact_map, unsafe=unsafe, threshold=threshold, matching=matching)
+    return pairs
+
+
+def _decode_contact_map(
+    contact_map: Tensor | np.ndarray | Sequence,
+    *,
+    unsafe: bool,
+    threshold: float | None,
+    matching: Matching = "greedy",
+    logit_dtype: torch.dtype | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Return the scores used for decoding and the selected pairs."""
     if threshold is None:
         threshold = 0.5
     if isinstance(threshold, bool) or not isinstance(threshold, Real):
@@ -280,13 +293,19 @@ def contact_map_to_pairs(
 
     if not isinstance(contact_map, (Tensor, np.ndarray, Sequence)):
         raise TypeError("contact_map must be a torch.Tensor, numpy.ndarray, or sequence")
-    if not isinstance(contact_map, Tensor):
+    if isinstance(contact_map, list) and not contact_map:
+        contact_map = torch.empty((0, 0), dtype=torch.bool, device="cpu")
+    elif not isinstance(contact_map, Tensor):
         contact_map = torch.as_tensor(contact_map, device="cpu")
     if contact_map.ndim != 2 or contact_map.shape[0] != contact_map.shape[1]:
         raise ValueError("Contact map must be a square 2D matrix.")
-    if contact_map.is_floating_point():
-        return _torch_contact_map_to_pairs_float(contact_map, unsafe=unsafe, threshold=threshold, matching=matching)
-    return _torch_contact_map_to_pairs_binary(contact_map, unsafe=unsafe, matching=matching)
+    if not contact_map.is_floating_point():
+        contacts = _binary_contacts(contact_map, unsafe)
+        return contacts, _torch_contact_map_to_pairs_binary(contacts, unsafe, matching)
+    if not (0 <= threshold <= 1):
+        raise ValueError(f"threshold must be between 0 and 1, but got {threshold}.")
+    scores = _contact_probabilities(contact_map, unsafe, logit_dtype)
+    return scores, _torch_contact_map_to_pairs_float(scores, unsafe, threshold, matching)
 
 
 def _validate_matching(matching: str) -> Matching:
@@ -297,16 +316,15 @@ def _validate_matching(matching: str) -> Matching:
     return matching  # type: ignore[return-value]
 
 
-def _torch_contact_map_to_pairs_binary(contact_map: Tensor, unsafe: bool, matching: Matching) -> Tensor:
+def _binary_contacts(contact_map: Tensor, unsafe: bool) -> Tensor:
     contact_map_bool = contact_map != 0
-    n = contact_map_bool.shape[0]
     if not torch.equal(contact_map_bool, contact_map_bool.T):
         if not unsafe:
             raise ValueError("Contact map is not symmetric.\nPass `unsafe=True` if this is expected.")
         lower_all_zero = not bool(torch.any(torch.tril(contact_map_bool, diagonal=-1)).item())
         upper_all_zero = not bool(torch.any(torch.triu(contact_map_bool, diagonal=1)).item())
         if lower_all_zero != upper_all_zero:
-            warn("Contact map is not symmetric.\nUsing the populated triangle to symmetrize.")
+            warn("Contact map is not symmetric.\nUsing the populated triangle to symmetrize.", stacklevel=4)
             tri = (
                 torch.triu(contact_map_bool, diagonal=1)
                 if lower_all_zero
@@ -314,7 +332,7 @@ def _torch_contact_map_to_pairs_binary(contact_map: Tensor, unsafe: bool, matchi
             )
             contact_map_bool = tri | tri.T
         else:
-            warn("Contact map is not symmetric.\nSymmetrizing with `contact_map | contact_map.T`.")
+            warn("Contact map is not symmetric.\nSymmetrizing with `contact_map | contact_map.T`.", stacklevel=4)
             contact_map_bool = contact_map_bool | contact_map_bool.T
 
     if torch.any(torch.diag(contact_map_bool)):
@@ -323,10 +341,16 @@ def _torch_contact_map_to_pairs_binary(contact_map: Tensor, unsafe: bool, matchi
                 "Contact map diagonal must be zero (bases cannot pair with themselves).\n"
                 "Pass `unsafe=True` if this is expected."
             )
-        warn("Contact map diagonal is not zero (bases cannot pair with themselves).\nSetting diagonal to zero.")
-        contact_map_bool = contact_map_bool.clone()
+        warn(
+            "Contact map diagonal is not zero (bases cannot pair with themselves).\nSetting diagonal to zero.",
+            stacklevel=4,
+        )
         contact_map_bool.fill_diagonal_(False)
+    return contact_map_bool
 
+
+def _torch_contact_map_to_pairs_binary(contact_map_bool: Tensor, unsafe: bool, matching: Matching) -> Tensor:
+    n = contact_map_bool.shape[0]
     row_sums = torch.count_nonzero(contact_map_bool, dim=1)
     multiple_pairings = torch.nonzero(row_sums > 1, as_tuple=False).squeeze(-1)
     if multiple_pairings.numel() > 0:
@@ -338,18 +362,14 @@ def _torch_contact_map_to_pairs_binary(contact_map: Tensor, unsafe: bool, matchi
             )
         warn(
             f"{multiple_pairings.numel()} positions are paired to multiple other positions.\n"
-            f"Resolving conflicts with {matching} matching."
+            f"Resolving conflicts with {matching} matching.",
+            stacklevel=4,
         )
 
     ii, jj = torch.where(torch.triu(contact_map_bool, diagonal=1))
     if multiple_pairings.numel() == 0:
-        return torch.stack([ii.to(torch.long), jj.to(torch.long)], dim=1)
+        return torch.stack([ii, jj], dim=1)
 
-    if ii.numel() == 0:
-        return torch.empty((0, 2), dtype=torch.long, device=contact_map_bool.device)
-    order = torch.argsort(ii * n + jj)
-    ii = ii[order].to(torch.long)
-    jj = jj[order].to(torch.long)
     if matching == "blossom":
         edges = torch.stack([ii, jj], dim=1)
         scores = torch.ones(ii.shape[0], dtype=torch.float32, device=ii.device)
@@ -357,16 +377,7 @@ def _torch_contact_map_to_pairs_binary(contact_map: Tensor, unsafe: bool, matchi
     return _torch_greedy_match(ii, jj, n)
 
 
-def _torch_contact_map_to_pairs_float(
-    contact_map: Tensor, unsafe: bool, threshold: float, matching: Matching
-) -> Tensor:
-    if not (0 <= threshold <= 1):
-        raise ValueError(f"threshold must be between 0 and 1, but got {threshold}.")
-
-    contact_map_values = contact_map
-    n = contact_map_values.shape[0]
-    device = contact_map_values.device
-
+def _contact_probabilities(contact_map_values: Tensor, unsafe: bool, logit_dtype: torch.dtype | None) -> Tensor:
     if bool(torch.isnan(contact_map_values).any().item()):
         raise ValueError("Contact map contains NaN values; unable to decode base pairs.")
 
@@ -375,7 +386,7 @@ def _torch_contact_map_to_pairs_float(
     if lower_all_zero != upper_all_zero:
         if not unsafe:
             raise ValueError("Contact map is not symmetric.\nPass `unsafe=True` if this is expected.")
-        warn("Contact map is not symmetric.\nUsing the populated triangle to symmetrize.")
+        warn("Contact map is not symmetric.\nUsing the populated triangle to symmetrize.", stacklevel=4)
         contact_map_values = contact_map_values + contact_map_values.T
 
     upper = torch.triu(contact_map_values, diagonal=1)
@@ -391,59 +402,56 @@ def _torch_contact_map_to_pairs_float(
                 "Values outside [0, 1] look like logits or unbounded scores.\n"
                 "Pass `unsafe=True` to apply a sigmoid automatically."
             )
-        warn("Contact map values are outside [0, 1]. Applying sigmoid.")
-        contact_map_values = contact_map_values.sigmoid()
+        warn("Contact map values are outside [0, 1]. Applying sigmoid.", stacklevel=4)
+        contact_map_values = contact_map_values.to(dtype=logit_dtype).sigmoid()
 
     if not torch.allclose(contact_map_values, contact_map_values.T, rtol=1e-5, atol=1e-6):
         if not unsafe:
             raise ValueError("Contact map is not symmetric.\nPass `unsafe=True` to symmetrize by averaging.")
-        warn("Contact map is not symmetric.\nSymmetrizing by averaging with its transpose.")
+        warn("Contact map is not symmetric.\nSymmetrizing by averaging with its transpose.", stacklevel=4)
         contact_map_values = (contact_map_values + contact_map_values.T) / 2
+    return contact_map_values
 
-    if n == 0:
-        return torch.empty((0, 2), dtype=torch.long, device=device)
 
-    score_matrix = contact_map_values.clone()
+def _torch_contact_map_to_pairs_float(
+    contact_map_values: Tensor, unsafe: bool, threshold: float, matching: Matching
+) -> Tensor:
+    n = contact_map_values.shape[0]
     contact_map_bool = contact_map_values >= threshold
 
     if torch.any(torch.diag(contact_map_bool)):
         if not unsafe:
             raise ValueError("Diagonal must be zero (self-pairing not allowed). Pass unsafe=True to fix.")
-        warn("Diagonal is non-zero, setting to zero (self-pairing not allowed).")
-        contact_map_bool = contact_map_bool.clone()
-        contact_map_bool.fill_diagonal_(False)
-        score_matrix.fill_diagonal_(0)
-
-    row_sums = torch.count_nonzero(contact_map_bool, dim=1)
-    multiple_pairings = torch.nonzero(row_sums > 1, as_tuple=False).squeeze(-1)
+        warn("Diagonal is non-zero, setting to zero (self-pairing not allowed).", stacklevel=4)
+    # Nearly equal scores in opposite directions can straddle the threshold.
+    # Count both endpoints of the same upper-triangle edges we will decode.
+    candidates = torch.triu(contact_map_bool, diagonal=1)
+    degree = candidates.sum(dim=0) + candidates.sum(dim=1)
+    multiple_pairings = torch.nonzero(degree > 1, as_tuple=False).squeeze(-1)
     if multiple_pairings.numel() > 0:
         if not unsafe:
             raise ValueError(
                 f"Multiple pairings detected at {multiple_pairings.numel()} positions. "
                 "Each base can pair with at most one other base. Pass unsafe=True to resolve using scores."
             )
-        warn(f"Multiple pairings at {multiple_pairings.numel()} positions, resolving with {matching} matching.")
+        warn(
+            f"Multiple pairings at {multiple_pairings.numel()} positions, resolving with {matching} matching.",
+            stacklevel=4,
+        )
 
-    ii, jj = torch.where(torch.triu(contact_map_bool, diagonal=1))
+    ii, jj = torch.where(candidates)
     if multiple_pairings.numel() == 0:
-        return torch.stack([ii.to(torch.long), jj.to(torch.long)], dim=1)
+        return torch.stack([ii, jj], dim=1)
 
-    if ii.numel() == 0:
-        return torch.empty((0, 2), dtype=torch.long, device=contact_map_bool.device)
-
-    pair_scores = score_matrix[ii, jj]
+    pair_scores = contact_map_values[ii, jj]
     if matching == "blossom":
-        edges = torch.stack([ii.to(torch.long), jj.to(torch.long)], dim=1)
+        edges = torch.stack([ii, jj], dim=1)
         return maximum_weight_matching(edges, pair_scores, num_nodes=n)
     order = torch.argsort(pair_scores, descending=True)
-    ii = ii[order].to(torch.long)
-    jj = jj[order].to(torch.long)
-    return _torch_greedy_match(ii, jj, n)
+    return _torch_greedy_match(ii[order], jj[order], n)
 
 
 def _torch_greedy_match(ii: Tensor, jj: Tensor, length: int) -> Tensor:
-    if ii.numel() == 0:
-        return torch.empty((0, 2), dtype=torch.long, device=ii.device)
     used = torch.zeros(length, dtype=torch.bool, device=ii.device)
     keep = torch.zeros(ii.shape[0], dtype=torch.bool, device=ii.device)
     for k in range(ii.shape[0]):
@@ -454,8 +462,6 @@ def _torch_greedy_match(ii: Tensor, jj: Tensor, length: int) -> Tensor:
         used[a] = used[a] | can_take
         used[b] = used[b] | can_take
     out = torch.stack([ii[keep], jj[keep]], dim=1)
-    if out.numel() == 0:
-        return out
     key = out[:, 0] * length + out[:, 1]
     order = torch.argsort(key)
     return out[order]
@@ -510,13 +516,13 @@ def _numpy_pairs_to_dot_bracket(pairs: np.ndarray, length: int, unsafe: bool) ->
     if np.any(self_mask) and not unsafe:
         raise ValueError("Self-pairing (i == j) is invalid.")
     if np.any(self_mask) and unsafe:
-        warn("Ignoring self-pairing (i == j) in pairs_to_dot_bracket.")
+        warn("Ignoring self-pairing (i == j) in pairs_to_dot_bracket.", stacklevel=3)
     in_bounds = (0 <= i) & (i < length) & (0 <= j) & (j < length)
     keep = in_bounds & (~self_mask)
     if np.any(~in_bounds) and unsafe:
         bad = np.column_stack((i[~in_bounds], j[~in_bounds]))
         if bad.size:
-            warn(f"Ignoring out-of-bounds pairs {bad.tolist()} for length {length}.")
+            warn(f"Ignoring out-of-bounds pairs {bad.tolist()} for length {length}.", stacklevel=3)
     if np.any(~in_bounds) and not unsafe:
         idx = int(np.flatnonzero(~in_bounds)[0])
         raise ValueError(f"Pair ({int(i[idx])}, {int(j[idx])}) is out of bounds for length {length}.")
@@ -540,7 +546,8 @@ def _numpy_pairs_to_dot_bracket(pairs: np.ndarray, length: int, unsafe: bool) ->
     if dup_positions and unsafe:
         warn(
             f"Some positions appear in multiple pairs: {sorted(set(dup_positions))}.\n"
-            "Keeping only the first occurrence."
+            "Keeping only the first occurrence.",
+            stacklevel=3,
         )
     pairs = pairs[keep_idx] if keep_idx else np.empty((0, 2), dtype=int)
 
@@ -553,7 +560,8 @@ def _numpy_pairs_to_dot_bracket(pairs: np.ndarray, length: int, unsafe: bool) ->
             raise ValueError("Could not represent all base pairs with available bracket types.")
         warn(
             "Too many pseudoknot tiers; could not represent all base pairs with available bracket types.\n"
-            f"Omitting {sum(len(t) for t in tiers[len(bracket_types):])} pairs."
+            f"Omitting {sum(len(t) for t in tiers[len(bracket_types):])} pairs.",
+            stacklevel=3,
         )
         tiers = tiers[: len(bracket_types)]
 

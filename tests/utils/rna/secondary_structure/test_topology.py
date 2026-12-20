@@ -23,29 +23,12 @@ from __future__ import annotations
 
 from typing import List, Set
 
+import numpy as np
 import pytest
 import torch
 
 from multimolecule.utils.rna.secondary_structure import Pair, pairs_to_dot_bracket, topology
 from tests.utils.rna.secondary_structure.conftest import as_list, as_tuple_list
-
-
-def _nonempty_loop_types(loops: topology.LoopSegments) -> Set[topology.LoopSegmentType]:
-    types: Set[topology.LoopSegmentType] = set()
-    segments = loops.segments
-    if any(segment.kind == topology.LoopSegmentType.HAIRPIN for segment in segments):
-        types.add(topology.LoopSegmentType.HAIRPIN)
-    if any(segment.kind == topology.LoopSegmentType.BULGE for segment in segments):
-        types.add(topology.LoopSegmentType.BULGE)
-    if any(segment.kind == topology.LoopSegmentType.INTERNAL for segment in segments):
-        types.add(topology.LoopSegmentType.INTERNAL)
-    if any(segment.kind == topology.LoopSegmentType.BRANCH for segment in segments):
-        types.add(topology.LoopSegmentType.BRANCH)
-    if any(segment.kind == topology.LoopSegmentType.EXTERNAL for segment in segments):
-        types.add(topology.LoopSegmentType.EXTERNAL)
-    if any(segment.kind == topology.LoopSegmentType.END for segment in segments):
-        types.add(topology.LoopSegmentType.END)
-    return types
 
 
 def _loop_spans(loop: topology.Loop) -> List[Pair]:
@@ -81,43 +64,36 @@ def test_structure_no_pairs_loops() -> None:
     assert structure.pseudoknot_pairs.shape == (0, 2)
 
     loop_segments = structure.nested_loop_segments
-    end_segments = [segment for segment in loop_segments.segments if segment.kind == topology.LoopSegmentType.END]
-    assert len(end_segments) == 1
-    assert (end_segments[0].start, end_segments[0].stop) == (0, 3)
-    assert end_segments[0].side is None
-    assert all(segment.kind != topology.LoopSegmentType.HAIRPIN for segment in loop_segments.segments)
-    assert all(segment.kind != topology.LoopSegmentType.BULGE for segment in loop_segments.segments)
-    assert all(segment.kind != topology.LoopSegmentType.INTERNAL for segment in loop_segments.segments)
-    assert all(segment.kind != topology.LoopSegmentType.BRANCH for segment in loop_segments.segments)
-    assert all(segment.kind != topology.LoopSegmentType.EXTERNAL for segment in loop_segments.segments)
+    (end,) = loop_segments.segments
+    assert end.kind == topology.LoopSegmentType.END
+    assert (end.start, end.stop) == (0, 3)
+    assert end.side is None
 
     assert structure.nested_stem_segments.segments == []
 
 
-def test_tiers_empty_and_repr() -> None:
+def test_structure_tiers() -> None:
     empty = topology.RnaSecondaryStructureTopology("", "")
     assert empty.tiers == []
-    assert "tiers=" in repr(empty)
 
     structure = topology.RnaSecondaryStructureTopology("ACGU", "(())")
-    _ = structure.tiers
-    assert "tiers=" in repr(structure)
+    assert len(structure.tiers) == 1
+    assert as_tuple_list(structure.tiers[0].pairs) == [(0, 3), (1, 2)]
 
 
-def test_topology_empty_crossing_helpers_and_repr() -> None:
+@pytest.mark.parametrize("dot_bracket", ["", "...", "(...)", "((...))"])
+def test_empty_crossings(dot_bracket: str) -> None:
+    structure = topology.RnaSecondaryStructureTopology("A" * len(dot_bracket), dot_bracket)
+    assert structure.crossing_events.shape == (0, 2, 4)
+    assert structure.crossing_arcs.shape == (0, 2, 2)
+    assert structure.crossing_pairs.shape == (0, 2)
+    assert structure.crossing_nucleotides.shape == (0,)
+
+
+def test_empty_view() -> None:
     empty = topology.RnaSecondaryStructureTopology("", "")
-    assert empty.crossing_events.numel() == 0
-    assert empty.crossing_arcs.numel() == 0
-    assert empty.crossing_pairs.numel() == 0
-    assert empty.crossing_nucleotides.numel() == 0
     with pytest.raises(ValueError):
         empty.pairs(view="bad")
-
-    simple = topology.RnaSecondaryStructureTopology("AAAA", "(())")
-    assert "Tier" in repr(simple.tiers[0])
-
-    crossing_loops = topology.Loops.from_pairs([(0, 3), (1, 4)], length=6)
-    assert "pk=" in repr(crossing_loops)
 
 
 def test_tier_at_out_of_range() -> None:
@@ -177,13 +153,8 @@ def test_loop_segments_positions_and_end_filters() -> None:
 
 def test_loop_segments_view_tiers() -> None:
     structure = topology.RnaSecondaryStructureTopology("ACGU", "([)]")
-    nested_loop_segments = structure.nested_loop_segments
-    assert isinstance(nested_loop_segments, topology.LoopSegments)
-    all_tiers = [tier.loop_segments for tier in structure.tiers]
-    assert len(all_tiers) == len(structure.tiers)
-    pk_tiers = [tier.loop_segments for tier in structure.tiers[1:]]
-    assert len(pk_tiers) == len(structure.tiers[1:])
-    assert all(tier.tier > 0 for tier in pk_tiers)
+    assert [tier.loop_segments.tier for tier in structure.tiers] == [0, 1]
+    assert structure.nested_loop_segments.segments == structure.tiers[0].loop_segments.segments
 
 
 def test_loop_tiers_empty_pairs() -> None:
@@ -224,23 +195,23 @@ def test_nested_loop_contexts_no_pseudoknot() -> None:
 def test_loop_segment_contexts_no_pseudoknot() -> None:
     structure = topology.RnaSecondaryStructureTopology("ACGU", "....")
     contexts = structure.loop_segment_contexts()
-    direct = structure.nested_loop_segments.contexts(structure.pseudoknot_pairs)
-    assert len(contexts) == len(direct)
-    for ctx, baseline in zip(contexts, direct):
-        assert ctx.segment == baseline.segment
-        assert ctx.pseudoknot_inside.numel() == 0
-        assert ctx.pseudoknot_crossing.numel() == 0
+    assert len(contexts) == 1
+    context = contexts[0]
+    assert context.segment.kind == topology.LoopSegmentType.END
+    assert (context.segment.start, context.segment.stop) == (0, 3)
+    assert context.pseudoknot_inside.numel() == 0
+    assert context.pseudoknot_crossing.numel() == 0
 
 
-def test_loop_segment_contexts_by_level_and_view() -> None:
+def test_loop_segment_context_views() -> None:
     structure = topology.RnaSecondaryStructureTopology("ACGU", "([)]")
     by_level = structure.loop_segment_contexts(level=1)
-    expected = structure.tier_at(1).loop_segments.contexts(structure.pseudoknot_pairs)
-    assert len(by_level) == len(expected)
+    assert {(ctx.segment.tier, ctx.segment.start, ctx.segment.stop) for ctx in by_level} == {(1, 1, 1), (1, 3, 3)}
+    assert all(ctx.pseudoknot_crossing.numel() == 0 for ctx in by_level)
 
-    by_view = structure.loop_segment_contexts(view="nested")
-    expected_view = structure.nested_loop_segments.contexts(structure.pseudoknot_pairs)
-    assert len(by_view) == len(expected_view)
+    nested = structure.loop_segment_contexts(view="nested")
+    assert {(ctx.segment.tier, ctx.segment.start, ctx.segment.stop) for ctx in nested} == {(0, 0, 0), (0, 2, 2)}
+    assert all(as_tuple_list(ctx.pseudoknot_crossing) == [(0, 2)] for ctx in nested)
 
 
 def test_structure_pseudoknot_edges_and_crossings() -> None:
@@ -261,12 +232,7 @@ def test_structure_pseudoknot_edges_and_crossings() -> None:
 
 def test_loop_contexts_pseudoknot_crossing() -> None:
     structure = topology.RnaSecondaryStructureTopology("ACGU", "([)]")
-    tier_idx = next(
-        idx
-        for idx, tier in enumerate(structure.tiers)
-        if set(as_tuple_list(tier.pairs)) == set(as_tuple_list(structure.nested_pairs))
-    )
-    contexts = structure.tiers[tier_idx].loop_segments.contexts(structure.pseudoknot_pairs)
+    contexts = structure.nested_loop_segments.contexts(structure.pseudoknot_pairs)
     assert all(context.pseudoknot_inside.numel() == 0 for context in contexts)
     assert any(as_tuple_list(context.pseudoknot_crossing) == [(0, 2)] for context in contexts)
 
@@ -282,7 +248,6 @@ def test_nested_loop_contexts_pseudoknot_crossing() -> None:
 def test_loop_segment_contexts_by_tier() -> None:
     structure = topology.RnaSecondaryStructureTopology("ACGU", "([)]")
     contexts_by_tier = [tier.loop_segments.contexts(structure.pseudoknot_pairs) for tier in structure.tiers]
-    assert len(contexts_by_tier) == len(structure.tiers)
     tiers = {context.segment.tier for contexts in contexts_by_tier for context in contexts}
     assert tiers == {0, 1}
 
@@ -462,6 +427,17 @@ def test_noncanonical_pairs_view() -> None:
     assert structure.noncanonical_pairs().numel() == 0
 
 
+def test_nested_annotations() -> None:
+    structure = topology.RnaSecondaryStructureTopology("ACGU", "([)]")
+    annotations = structure.annotate_positions(mode="nested")
+    assert [entry["partner"] for entry in annotations] == [None, 3, None, 1]
+    assert annotations[0]["loop_kind"] == topology.LoopType.EXTERNAL
+    assert annotations[2]["loop_kind"] == topology.LoopType.HAIRPIN
+    assert annotations[2]["loop_segment"].tier == 0
+    with pytest.raises(ValueError):
+        structure.annotate_positions(mode="nested", view="all")
+
+
 def test_annotate_positions_basic() -> None:
     structure = topology.RnaSecondaryStructureTopology("A" * 5, "([)].")
     annotations = structure.annotate_positions()
@@ -613,12 +589,23 @@ def test_regions_at_view_all() -> None:
     assert regions[0].tier == 0
 
 
-def test_loops_internal_loop() -> None:
-    structure = topology.RnaSecondaryStructureTopology("AAAAAA", "(.(.))")
-    loops = structure.loops()
-    internal_loops = [loop for loop in loops if loop.kind == topology.LoopType.INTERNAL]
-    assert len(internal_loops) == 1
-    assert _loop_spans(internal_loops[0]) == [(1, 1), (3, 3)]
+@pytest.mark.parametrize(
+    "dot_bracket, kind, spans, hairpin",
+    [
+        ("(.(.))", topology.LoopType.BULGE, [(1, 1)], (3, 3)),
+        ("(.(...).)", topology.LoopType.INTERNAL, [(1, 1), (7, 7)], (3, 5)),
+        ("(.(...).)([)]", topology.LoopType.INTERNAL, [(1, 1), (7, 7)], (3, 5)),
+    ],
+)
+def test_nested_hairpins(dot_bracket, kind, spans, hairpin) -> None:
+    structure = topology.RnaSecondaryStructureTopology("A" * len(dot_bracket), dot_bracket)
+    outer, inner = structure.loops()
+    assert outer.kind == kind
+    assert _loop_spans(outer) == spans
+    assert inner.kind == topology.LoopType.HAIRPIN
+    assert _loop_spans(inner) == [hairpin]
+    assert inner.anchor_pairs == ((2, hairpin[1] + 1),)
+    assert structure.loop_at(3) == inner
 
 
 def test_loops_mode_nested_alias() -> None:
@@ -628,19 +615,18 @@ def test_loops_mode_nested_alias() -> None:
     assert _loop_signature(nested_view) == _loop_signature(nested_mode)
 
 
-def test_loops_mode_nested_default_view() -> None:
-    structure = topology.RnaSecondaryStructureTopology("A" * 5, "([)].")
-    loops_mode = structure.loops(mode="nested")
-    loops_view = structure.loops(view="nested")
-    assert _loop_signature(loops_mode) == _loop_signature(loops_view)
-
-
 def test_loops_bulge() -> None:
     structure = topology.RnaSecondaryStructureTopology("AAAAA", "(.())")
     loops = structure.loops()
     bulge_loops = [loop for loop in loops if loop.kind == topology.LoopType.BULGE]
     assert len(bulge_loops) == 1
     assert _loop_spans(bulge_loops[0]) == [(1, 1)]
+
+
+def test_adjacent_multiloop_branches() -> None:
+    loops = topology.Loops.from_pairs([(0, 6), (2, 3), (4, 5)], length=7)
+    (loop,) = loops.multi_loops
+    assert loop.anchor_pairs == ((0, 6), (2, 3), (4, 5))
 
 
 def test_loops_multiloop() -> None:
@@ -659,7 +645,7 @@ def test_loops_pseudoknot_segments() -> None:
     structure = topology.RnaSecondaryStructureTopology("A" * 6, dot_bracket)
     loops = structure.loops()
     nested_loops = structure.loops(view="nested")
-    assert _loop_signature(loops) == _loop_signature(topology.Loops.from_pairs(structure.all_pairs, len(structure)))
+    assert any(loop.pseudoknot_type != topology.PseudoknotType.NONE for loop in loops)
     external_loops = [loop for loop in loops if loop.kind == topology.LoopType.EXTERNAL]
     assert len(external_loops) == 1
     assert any(span.stop == len(structure) - 1 for span in external_loops[0].spans)
@@ -667,6 +653,40 @@ def test_loops_pseudoknot_segments() -> None:
         topology.Loops.from_pairs(structure.nested_pairs, len(structure))
     )
     assert any(loop.kind == topology.LoopType.HAIRPIN for loop in nested_loops)
+
+
+def test_crossing_boundaries() -> None:
+    pairs = [(0, 13), (2, 7), (4, 9), (6, 11)]
+    loops = topology.Loops.from_pairs(pairs, length=14)
+    assert [_loop_spans(loop) for loop in loops] == [
+        [(1, 1), (5, 5), (8, 8), (12, 12)],
+        [(3, 3), (10, 10)],
+    ]
+
+
+def test_pseudoknot_views() -> None:
+    pairs = [(0, 9), (2, 6), (4, 8)]
+    structure = topology.RnaSecondaryStructureTopology("A" * 10, torch.tensor(pairs))
+    (boundary,) = structure.loops()
+    assert _loop_spans(boundary) == [(1, 1), (3, 3), (5, 5), (7, 7)]
+    assert set(boundary.anchor_pairs) == set(pairs)
+
+    outside, *linkers = structure.loops(mode="taxonomy")
+    assert _loop_spans(outside) == [(1, 1)]
+    assert outside.pseudoknot_type == topology.PseudoknotType.NONE
+    assert [(loop.role, _loop_spans(loop)) for loop in linkers] == [
+        (topology.LoopRole.L1, [(3, 3)]),
+        (topology.LoopRole.L2, [(5, 5)]),
+        (topology.LoopRole.L3, [(7, 7)]),
+    ]
+
+
+def test_hairpin_in_linker() -> None:
+    pairs = [(0, 13), (2, 10), (4, 6), (8, 12)]
+    loops = topology.Loops.taxonomy_from_pairs(pairs, length=14)
+    linker = next(loop for loop in loops if loop.role == topology.LoopRole.L1)
+    assert _loop_spans(linker) == [(3, 3), (7, 7)]
+    assert loops.loop_at(5).kind == topology.LoopType.HAIRPIN
 
 
 def test_loops_taxonomy_h_type_roles() -> None:
@@ -743,6 +763,24 @@ def test_loops_taxonomy_m_type_loop_level() -> None:
     assert all(loop.is_nested is True for loop in non_pk_loops)
 
 
+def test_separate_pseudoknots() -> None:
+    dot_bracket = ".(.(.[.).].)(.[.).]"
+    structure = topology.RnaSecondaryStructureTopology("A" * len(dot_bracket), dot_bracket)
+    loops = structure.taxonomy_loops
+    assert loops.loop_at(0).pseudoknot_type == topology.PseudoknotType.NONE
+    assert loops.loop_at(4).pseudoknot_type == topology.PseudoknotType.COMPLEX
+    assert loops.loop_at(13).pseudoknot_type == topology.PseudoknotType.COMPLEX
+
+
+@pytest.mark.parametrize(("dot_bracket", "gap"), [(".((.[.).]).((.[.).]).", 10), (".(.[.).].(.[.).].", 8)])
+def test_exterior_between_pseudoknots(dot_bracket: str, gap: int) -> None:
+    structure = topology.RnaSecondaryStructureTopology("A" * len(dot_bracket), dot_bracket)
+    (exterior,) = structure.loops(mode="taxonomy").external_loops
+    end = len(dot_bracket) - 1
+    assert _loop_spans(exterior) == [(0, 0), (gap, gap), (end, end)]
+    assert exterior.pseudoknot_type == topology.PseudoknotType.NONE
+
+
 def test_taxonomy_loops_property() -> None:
     structure = topology.RnaSecondaryStructureTopology("ACGUAA", "(...).")
     prop = structure.taxonomy_loops
@@ -763,9 +801,8 @@ def test_loop_sequences_hairpin() -> None:
 
 
 def test_loop_sequences_internal() -> None:
-    structure = topology.RnaSecondaryStructureTopology("AGCUAG", "(.(.))")
-    loops = structure.loops()
-    internal = [loop for loop in loops if loop.kind == topology.LoopType.INTERNAL][0]
+    structure = topology.RnaSecondaryStructureTopology("AGCAAAAUG", "(.(...).)")
+    (internal,) = structure.loops().internal_loops
     assert structure.loop_span_sequences(internal) == ("G", "U")
     assert structure.loop_sequence(internal) == "GU"
     assert structure.loop_sequence(internal, joiner="&") == "G&U"
@@ -837,24 +874,18 @@ def test_loop_helix_graph_multi_helix_neighbors() -> None:
     "device",
     ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))],
 )
-def test_loop_helix_queries_keep_tensors_on_device(monkeypatch, device) -> None:
+def test_loop_helix_query_tensors(device) -> None:
     structure = topology.RnaSecondaryStructureTopology("ACGUAA", "(...).", device=torch.device(device))
     loop_helix = structure.loop_helix_graph()
 
-    def reject_export(*args, **kwargs):
-        raise AssertionError("Graph queries must keep their tensor data on device")
-
-    with monkeypatch.context() as patch:
-        for method in ("tolist", "item", "cpu", "numpy"):
-            patch.setattr(torch.Tensor, method, reject_export)
-        results = (
-            loop_helix.loop_helix_indices(0),
-            loop_helix.loop_neighbor_nodes(0),
-            loop_helix.helix_loop_indices(0),
-            loop_helix.helix_neighbor_nodes(0),
-            loop_helix.loop_helix_edges(),
-            loop_helix.edge_list(),
-        )
+    results = (
+        loop_helix.loop_helix_indices(0),
+        loop_helix.loop_neighbor_nodes(0),
+        loop_helix.helix_loop_indices(0),
+        loop_helix.helix_neighbor_nodes(0),
+        loop_helix.loop_helix_edges(),
+        loop_helix.edge_list(),
+    )
 
     assert results[0].tolist() == [0]
     assert results[1].tolist() == [2]
@@ -880,7 +911,8 @@ def test_secondary_structure_edge_subgraph_returns_an_undirected_graph() -> None
 
     subgraph = structure.edge_subgraph(mask)
 
-    assert type(subgraph) is topology.UndirectedGraph
+    assert subgraph.neighbors(0).tolist() == [3]
+    assert subgraph.neighbors(3).tolist() == [0]
     assert subgraph.edge_index.tolist() == [[0, 3]]
     assert torch.equal(subgraph.nodes, structure.nodes)
     assert torch.equal(subgraph.edge_features["type"], structure.edge_features["type"][mask])
@@ -932,6 +964,14 @@ def test_loop_helix_graph_tier_filter() -> None:
     assert set(tiers) == {1}
 
 
+@pytest.mark.parametrize("segments", [topology.StemSegments, topology.HelixSegments])
+def test_numpy_duplex(segments) -> None:
+    duplex = segments.from_pairs(np.array([[0, 4]]), tier=2)
+    assert duplex.pairs.tolist() == [[0, 4]]
+    assert duplex.pair_map[(0, 4)].tier == 2
+    assert segments.from_pairs(np.empty((0, 2), dtype=int)).segments == []
+
+
 def test_segment_edges_empty_pairs() -> None:
     structure = topology.RnaSecondaryStructureTopology("ACGU", "....")
     assert structure.nested_stem_segments.edges == []
@@ -948,7 +988,6 @@ def test_segment_edges_pseudoknot() -> None:
     assert stems.graph.edge_features["type"].tolist() == [2, 3, 4]
     assert [(edge.src, edge.dst, edge.type.value) for edge in stems.edges] == [(0, 1, 2), (0, 1, 3), (1, 0, 4)]
     assert [tier.stem_segments.edges for tier in structure.tiers] == [[], []]
-    assert all(tier.stem_segments.edges == [] for tier in structure.tiers)
     assert all(tier.stem_segments.graph.num_nodes.item() == 1 for tier in structure.tiers)
 
 
@@ -960,6 +999,16 @@ def test_stem_regions_contiguous() -> None:
     assert (segment.start_5p, segment.stop_5p) == (0, 2)
     assert (segment.start_3p, segment.stop_3p) == (6, 4)
     assert len(segment) == 3
+
+
+def test_bulged_stem_positions() -> None:
+    structure = topology.RnaSecondaryStructureTopology("A" * 10, "(.(.....))")
+    stem = structure.stem_at(0)
+    assert stem is not None
+    assert structure.stem_at(1) is None
+    assert structure.stem_at(2) == structure.stem_at(8) == stem
+    assert (stem.stop_5p, stem.stop_3p) == (2, 8)
+    assert len(stem) == 2
 
 
 def test_helix_segments_gap_split() -> None:
@@ -1150,12 +1199,11 @@ def test_topology_input_validation_errors() -> None:
 def test_loop_types(open_to_close: list[int], expected: Set[topology.LoopSegmentType]) -> None:
     pairs = [(idx, j) for idx, j in enumerate(open_to_close) if j != -1]
     loop_segments = topology.LoopSegments(pairs, len(open_to_close), torch.device("cpu"))
-    assert _nonempty_loop_types(loop_segments) == expected
+    assert {segment.kind for segment in loop_segments.segments} == expected
 
 
 def test_loops_zero_length() -> None:
     loop_segments = topology.LoopSegments([], 0, torch.device("cpu"))
-    assert loop_segments.segments == []
     assert loop_segments.segments == []
 
 

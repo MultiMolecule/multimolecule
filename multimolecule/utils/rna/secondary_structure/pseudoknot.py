@@ -34,12 +34,10 @@ from .pairs import (
     _numpy_compress_endpoints,
     _numpy_endpoint_prefix,
     _numpy_pairs_to_duplex_segment_arrays,
-    _numpy_pairs_to_stem_segment_arrays,
     _numpy_sort_pairs,
     _torch_compress_endpoints,
     _torch_endpoint_prefix,
     _torch_pairs_to_duplex_segment_arrays,
-    _torch_pairs_to_stem_segment_arrays,
     _torch_sort_pairs,
     segment_arrays_to_pairs,
 )
@@ -589,30 +587,12 @@ def crossing_events(
 
 
 def _torch_crossing_events(pairs: Tensor) -> Tensor:
-    if pairs.numel() == 0:
+    pair_i, pair_j, starts, lengths = _torch_pairs_to_duplex_segment_arrays(pairs)
+    if starts.numel() < 2:
         return pairs.new_empty((0, 2, 4), dtype=torch.long)
-    if pairs.shape[0] < 2:
-        return pairs.new_empty((0, 2, 4), dtype=torch.long)
-    start_i, start_j, lengths = _torch_pairs_to_stem_segment_arrays(pairs)
-    if start_i.numel() == 0:
-        return pairs.new_empty((0, 2, 4), dtype=torch.long)
-    start_i = start_i.to(dtype=torch.long)
-    start_j = start_j.to(dtype=torch.long)
-    lengths = lengths.to(dtype=torch.long)
-    stop_i = start_i + lengths - 1
-    stop_j = start_j - lengths + 1
-    stems = torch.stack([start_i, stop_i, start_j, stop_j], dim=1)
-    if stems.shape[0] < 2:
-        return pairs.new_empty((0, 2, 4), dtype=torch.long)
-    valid = stems[:, 0] < stems[:, 2]
-    if not bool(valid.any().item()):
-        return pairs.new_empty((0, 2, 4), dtype=torch.long)
-    stems = stems[valid]
-    if stems.shape[0] < 2:
-        return pairs.new_empty((0, 2, 4), dtype=torch.long)
-    base = int(stems[:, 2].max().item()) + 1
-    order = torch.argsort(stems[:, 0] * base + stems[:, 2])
-    stems = stems[order]
+    # Stems are ordered by their first pair. Bulges can skip positions on either arm.
+    stops = starts + lengths - 1
+    stems = torch.stack([pair_i[starts], pair_i[stops], pair_j[starts], pair_j[stops]], dim=1)
 
     events: List[Tensor] = []
     count = int(stems.shape[0])
@@ -632,30 +612,11 @@ def _torch_crossing_events(pairs: Tensor) -> Tensor:
 
 
 def _numpy_crossing_events(pairs: np.ndarray) -> np.ndarray:
-    if pairs.size == 0:
+    pair_i, pair_j, starts, lengths = _numpy_pairs_to_duplex_segment_arrays(pairs)
+    if starts.size < 2:
         return np.empty((0, 2, 4), dtype=int)
-    if pairs.shape[0] < 2:
-        return np.empty((0, 2, 4), dtype=int)
-    start_i, start_j, lengths = _numpy_pairs_to_stem_segment_arrays(pairs)
-    if len(start_i) == 0:
-        return np.empty((0, 2, 4), dtype=int)
-    start_i = np.asarray(start_i, dtype=int)
-    start_j = np.asarray(start_j, dtype=int)
-    lengths = np.asarray(lengths, dtype=int)
-    stop_i = start_i + lengths - 1
-    stop_j = start_j - lengths + 1
-    stems = np.stack([start_i, stop_i, start_j, stop_j], axis=1)
-    if stems.shape[0] < 2:
-        return np.empty((0, 2, 4), dtype=int)
-    valid = stems[:, 0] < stems[:, 2]
-    if not np.any(valid):
-        return np.empty((0, 2, 4), dtype=int)
-    stems = stems[valid]
-    if stems.shape[0] < 2:
-        return np.empty((0, 2, 4), dtype=int)
-    base = int(stems[:, 2].max()) + 1
-    order = np.argsort(stems[:, 0] * base + stems[:, 2])
-    stems = stems[order]
+    stops = starts + lengths - 1
+    stems = np.stack([pair_i[starts], pair_i[stops], pair_j[starts], pair_j[stops]], axis=1)
 
     events: List[np.ndarray] = []
     count = int(stems.shape[0])
@@ -738,75 +699,17 @@ def crossing_arcs(pairs: Tensor | np.ndarray | Pairs) -> Tensor | np.ndarray | L
 
 
 def _torch_crossing_arcs(pairs: Tensor) -> Tensor:
-    if pairs.numel() == 0:
-        return pairs.new_empty((0, 2, 2), dtype=torch.long)
-    if pairs.shape[0] < 2:
-        return pairs.new_empty((0, 2, 2), dtype=torch.long)
     pairs = torch.unique(pairs.to(torch.long), dim=0)
-    if pairs.shape[0] < 2:
-        return pairs.new_empty((0, 2, 2), dtype=torch.long)
-    base = int(pairs.max().item()) + 1
-    key = pairs[:, 0] * base + pairs[:, 1]
-    pairs = pairs[torch.argsort(key)]
-    i = pairs[:, 0]
-    j = pairs[:, 1]
-    ii = i.view(-1, 1)
-    jj = j.view(-1, 1)
-    kk = i.view(1, -1)
-    ll = j.view(1, -1)
-    cond = (ii < kk) & (kk < jj) & (jj < ll)
-    cond = torch.triu(cond, diagonal=1)
-    if not bool(cond.any().item()):
-        return pairs.new_empty((0, 2, 2), dtype=torch.long)
-    a_idx, b_idx = torch.where(cond)
-    if a_idx.numel() == 0:
-        return pairs.new_empty((0, 2, 2), dtype=torch.long)
-    pair_a = torch.stack([i[a_idx], j[a_idx]], dim=1)
-    pair_b = torch.stack([i[b_idx], j[b_idx]], dim=1)
-    events = torch.stack([pair_a, pair_b], dim=1).to(torch.long)
-    flat = events.reshape(-1, 4)
-    if flat.numel() == 0:
-        return pairs.new_empty((0, 2, 2), dtype=torch.long)
-    unique = torch.unique(flat, dim=0)
-    if unique.numel() == 0:
-        return pairs.new_empty((0, 2, 2), dtype=torch.long)
-    return unique.reshape(-1, 2, 2)
+    i, j = pairs.unbind(dim=1)
+    a, b = torch.where((i[:, None] < i) & (i < j[:, None]) & (j[:, None] < j))
+    return torch.stack([pairs[a], pairs[b]], dim=1)
 
 
 def _numpy_crossing_arcs(pairs: np.ndarray) -> np.ndarray:
-    if pairs.size == 0:
-        return np.empty((0, 2, 2), dtype=int)
-    if pairs.shape[0] < 2:
-        return np.empty((0, 2, 2), dtype=int)
     pairs = np.unique(pairs.astype(int, copy=False), axis=0)
-    if pairs.shape[0] < 2:
-        return np.empty((0, 2, 2), dtype=int)
-    base = int(pairs.max()) + 1
-    key = pairs[:, 0] * base + pairs[:, 1]
-    pairs = pairs[np.argsort(key)]
-    i = pairs[:, 0]
-    j = pairs[:, 1]
-    ii = i[:, None]
-    jj = j[:, None]
-    kk = i[None, :]
-    ll = j[None, :]
-    cond = (ii < kk) & (kk < jj) & (jj < ll)
-    cond = np.triu(cond, k=1)
-    if not np.any(cond):
-        return np.empty((0, 2, 2), dtype=int)
-    a_idx, b_idx = np.where(cond)
-    if a_idx.size == 0:
-        return np.empty((0, 2, 2), dtype=int)
-    pair_a = np.stack([i[a_idx], j[a_idx]], axis=1)
-    pair_b = np.stack([i[b_idx], j[b_idx]], axis=1)
-    events = np.stack([pair_a, pair_b], axis=1)
-    if events.size == 0:
-        return np.empty((0, 2, 2), dtype=int)
-    flat = events.reshape(-1, 4)
-    unique = np.unique(flat, axis=0)
-    if unique.size == 0:
-        return np.empty((0, 2, 2), dtype=int)
-    return unique.reshape(-1, 2, 2)
+    i, j = pairs.T
+    a, b = np.where((i[:, None] < i) & (i < j[:, None]) & (j[:, None] < j))
+    return np.stack([pairs[a], pairs[b]], axis=1)
 
 
 @overload
@@ -1325,8 +1228,7 @@ def pseudoknot_tiers(
     """
     Return dot-bracket tiers as non-crossing groups of pairs.
 
-    Pairs are expected to be normalized (unique, sorted with i < j).
-    Use ``normalize_pairs`` if you need to normalize raw inputs.
+    Each pair should have i < j. Input order need not be sorted.
 
     Args:
         pairs: torch.Tensor, numpy.ndarray, or array-like with shape (n, 2) and 0-based indices.
@@ -1381,41 +1283,10 @@ def _torch_tiers_from_pairs(pairs: Tensor, unsafe: bool = False) -> List[Tensor]
     if not bool(_torch_crossing_mask(pairs).any().item()):
         return [pairs]
     if unsafe:
-        return _torch_greedy_pseudoknot_tiers(pairs)
-    tiers = _numpy_minimal_pseudoknot_tiers(pairs.detach().cpu().numpy())
-    out: List[Tensor] = []
-    for tier in tiers:
-        if tier:
-            out.append(torch.tensor(tier, dtype=torch.long, device=pairs.device))
-        else:
-            out.append(pairs.new_empty((0, 2), dtype=torch.long))
-    return out
-
-
-def _torch_greedy_pseudoknot_tiers(pairs: Tensor) -> List[Tensor]:
-    tiers: Tiers = []
-    end_stacks: List[List[int]] = []
-    device = pairs.device
-    for a, b in pairs.detach().cpu().tolist():
-        placed = False
-        for tier, stack in zip(tiers, end_stacks):
-            while stack and stack[-1] < a:
-                stack.pop()
-            if not stack or b < stack[-1]:
-                tier.append((a, b))
-                stack.append(b)
-                placed = True
-                break
-        if not placed:
-            tiers.append([(a, b)])
-            end_stacks.append([b])
-    out: List[Tensor] = []
-    for tier in tiers:
-        if tier:
-            out.append(torch.tensor(tier, dtype=torch.long, device=device))
-        else:
-            out.append(pairs.new_empty((0, 2), dtype=torch.long))
-    return out
+        tiers = _greedy_pseudoknot_tiers(pairs.tolist())
+    else:
+        tiers = _numpy_minimal_pseudoknot_tiers(pairs.detach().cpu().numpy())
+    return [torch.tensor(tier, dtype=torch.long, device=pairs.device) for tier in tiers]
 
 
 def _numpy_tiers_from_pairs(pairs: np.ndarray, unsafe: bool = False) -> List[np.ndarray]:
@@ -1423,30 +1294,22 @@ def _numpy_tiers_from_pairs(pairs: np.ndarray, unsafe: bool = False) -> List[np.
         return []
     if not _numpy_crossing_mask(pairs).any():
         return [pairs]
-    tiers = _numpy_greedy_pseudoknot_tiers(pairs) if unsafe else _numpy_minimal_pseudoknot_tiers(pairs)
-    out: List[np.ndarray] = []
-    for tier in tiers:
-        if tier:
-            out.append(np.array(tier, dtype=int))
-        else:
-            out.append(np.empty((0, 2), dtype=int))
-    return out
+    tiers = _greedy_pseudoknot_tiers(pairs.tolist()) if unsafe else _numpy_minimal_pseudoknot_tiers(pairs)
+    return [np.array(tier, dtype=int) for tier in tiers]
 
 
-def _numpy_greedy_pseudoknot_tiers(pairs: np.ndarray) -> Tiers:
+def _greedy_pseudoknot_tiers(pairs: Pairs) -> Tiers:
     tiers: Tiers = []
     end_stacks: List[List[int]] = []
-    for a, b in pairs.tolist():
-        placed = False
-        for tier_k, stack in zip(tiers, end_stacks):
+    for a, b in sorted(pairs):
+        for tier, stack in zip(tiers, end_stacks):
             while stack and stack[-1] < a:
                 stack.pop()
             if not stack or b < stack[-1]:
-                tier_k.append((a, b))
+                tier.append((a, b))
                 stack.append(b)
-                placed = True
                 break
-        if not placed:
+        else:
             tiers.append([(a, b)])
             end_stacks.append([b])
     return tiers

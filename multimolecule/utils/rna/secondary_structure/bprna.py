@@ -128,13 +128,8 @@ class BpRnaSecondaryStructureTopology:
                 char = _SEGMENT_TYPE_TO_CHAR.get(kind)
                 if char is None:
                     continue
-                kind_mask = kinds == kind
-                if not kind_mask.any():
-                    continue
-                seg_mask = mask[kind_mask].any(axis=0)
-                update_mask = (s_array != "S") & seg_mask
-                if update_mask.any():
-                    s_array[update_mask] = char
+                seg_mask = mask[kinds == kind].any(axis=0)
+                s_array[(s_array != "S") & seg_mask] = char
         return "".join(s_array.tolist())
 
     @cached_property
@@ -429,10 +424,7 @@ class BpRnaSecondaryStructureTopology:
             for i, j in pair_map.pairs
             if (i, j) not in pseudoknot_pair_set and i not in pseudoknot_positions and j not in pseudoknot_positions
         ]
-        sequence_for_ncbp = self.sequence
-        if any(base.islower() for base in sequence_for_ncbp):
-            sequence_for_ncbp = "".join(base.upper() for base in sequence_for_ncbp)
-        noncanonical_primary = noncanonical_pairs_set(bp_pairs, sequence_for_ncbp, unsafe=True)
+        noncanonical_primary = noncanonical_pairs_set(bp_pairs, self.sequence, unsafe=True)
         ncbp_count = 0
         for i, j in bp_pairs:
             if (i, j) in noncanonical_primary:
@@ -474,7 +466,7 @@ class BpRnaSecondaryStructureTopology:
                     ).rstrip()
                     + "\n"
                 )
-                noncanonical_knot = noncanonical_pairs_set(knot_pairs, sequence_for_ncbp, unsafe=True)
+                noncanonical_knot = noncanonical_pairs_set(knot_pairs, self.sequence, unsafe=True)
                 for n_idx, (k_5p, k_3p) in enumerate(knot_pairs, start=1):
                     b_5p = self._safe_base(self.sequence, k_5p)
                     b_3p = self._safe_base(self.sequence, k_3p)

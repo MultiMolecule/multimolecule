@@ -23,12 +23,9 @@
 import numpy as np
 import pytest
 
-from multimolecule.utils.rna.secondary_structure import StemEdgeType, bprna, notations
-from multimolecule.utils.rna.secondary_structure import pairs as pairs_utils
-from multimolecule.utils.rna.secondary_structure import topology
+from multimolecule.utils.rna.secondary_structure import StemEdgeType, bprna, notations, topology
 from multimolecule.utils.rna.secondary_structure.bprna import STRUCTURE_TYPE_KEYS
 from tests.utils.rna.secondary_structure.bprna_cases import REFERENCE_CASES
-from tests.utils.rna.secondary_structure.conftest import as_set
 
 
 def test_bprna_empty_structure() -> None:
@@ -100,7 +97,7 @@ def test_bprna_structure_types_hairpin() -> None:
     assert types["SEGMENTS"][0].startswith("segment1 1bp 1..1")
 
 
-def test_bprna_helpers_and_structure_types() -> None:
+def test_inconsistent_structure_inputs() -> None:
     with pytest.raises(ValueError):
         bprna.BpRnaSecondaryStructureTopology("AC", dot_bracket="...")
     with pytest.raises(ValueError):
@@ -110,15 +107,13 @@ def test_bprna_helpers_and_structure_types() -> None:
     with pytest.raises(ValueError):
         bprna.BpRnaSecondaryStructureTopology("AG", topology=structure)
 
-    assert bprna.BpRnaSecondaryStructureTopology._safe_base("AC", -1) == ""
-    assert bprna.BpRnaSecondaryStructureTopology._safe_base("AC", 2) == ""
-    assert bprna.BpRnaSecondaryStructureTopology._slice_sequence("AC", -1, 1) == ""
-    assert bprna.BpRnaSecondaryStructureTopology._slice_sequence("AC", 1, 0) == ""
 
-    empty = bprna.BpRnaSecondaryStructureTopology("", dot_bracket="")
-    assert empty.structural_annotation == ""
-    assert empty.functional_annotation == ""
+def test_empty_hairpin_span() -> None:
+    structure = topology.RnaSecondaryStructureTopology("AU", "()")
+    assert bprna.structure_types(structure)["H"] == ['H1 2..1 "" (1,2) A:U\n']
 
+
+def test_loop_types() -> None:
     bulge = bprna.BpRnaSecondaryStructureTopology("AAAAA", dot_bracket="(.())")
     internal = bprna.BpRnaSecondaryStructureTopology("A" * 10, dot_bracket="((..(.).))")
     multi_pairs = [(0, 11), (2, 3), (5, 6), (8, 9)]
@@ -128,11 +123,6 @@ def test_bprna_helpers_and_structure_types() -> None:
     assert bulge.structure_types["B"]
     assert internal.structure_types["I"]
     assert multi.structure_types["M"]
-
-    assert bprna.annotate_structure(structure)
-    assert bprna.annotate_function(structure)
-    assert bprna.structure_types(structure)
-    assert bprna.annotate(structure)
 
 
 def test_bprna_ncbp_numbering_across_pseudoknot() -> None:
@@ -144,43 +134,6 @@ def test_bprna_ncbp_numbering_across_pseudoknot() -> None:
     assert numbers == [1, 2]
 
 
-def test_pairmap_init_shape_errors() -> None:
-    with pytest.raises(ValueError, match="shape"):
-        bprna.PairMap(np.array([1, 2, 3]))
-    with pytest.raises(ValueError, match="shape"):
-        bprna.PairMap([(0, 1, 2)])
-
-
-def test_pairmap_rejects_multiple_partners() -> None:
-    with pytest.raises(ValueError, match="multiple partners"):
-        bprna.PairMap([(0, 2), (0, 3)])
-    with pytest.raises(ValueError, match="multiple partners"):
-        bprna.PairMap([(0, 2), (3, 2)])
-
-
-def test_pairmap_accessors() -> None:
-    pair_map = bprna.PairMap([(0, 3), (1, 2)])
-    assert 0 in pair_map
-    assert pair_map[0] == 3
-    assert set(pair_map.keys()) == {0, 1, 2, 3}
-    assert dict(pair_map.items())[1] == 2
-    assert sorted(pair_map) == [0, 1, 2, 3]
-
-
-def test_pairmap_loop_and_stem_checks() -> None:
-    pair_map = bprna.PairMap([(0, 3), (1, 2)])
-    link_map = bprna.PairMap([(3, 4)])
-    assert not pair_map.is_loop_linked(0, 0)
-    assert link_map.is_loop_linked(2, 5)
-    assert pair_map.to_list() == [3, 2, 1, 0]
-
-
-def test_pairmap_empty_cache_arrays() -> None:
-    empty_map = bprna.PairMap([])
-    assert empty_map.pairs == []
-    assert empty_map.segments == []
-
-
 def test_segment_topology_graph_helpers() -> None:
     empty_topology = bprna.BpRnaSecondaryStructureTopology("AC", np.empty((0, 2), dtype=int))
     assert empty_topology.topology.nested_stem_segments.edges == []
@@ -190,22 +143,3 @@ def test_segment_topology_graph_helpers() -> None:
     assert len(segment_topology) == 10
     assert segment_topology.topology.nested_stem_segments.edges
     assert all(isinstance(edge.type, StemEdgeType) for edge in segment_topology.topology.nested_stem_segments.edges)
-
-
-def test_segments_helpers_consistency() -> None:
-    pairs_np = np.array([[0, 6], [1, 5], [2, 8], [3, 7]])
-    pair_map = bprna.PairMap(pairs_np)
-    start_i, start_j, lengths = pairs_utils.pairs_to_helix_segment_arrays(pairs_np)
-    segments = []
-    count = int(start_i.numel()) if hasattr(start_i, "numel") else int(start_i.size)
-    for idx in range(count):
-        seg_len = int(lengths[idx])
-        if seg_len <= 0:
-            continue
-        seg_start_i = int(start_i[idx])
-        seg_start_j = int(start_j[idx])
-        segments.append([(seg_start_i + offset, seg_start_j - offset) for offset in range(seg_len)])
-    assert segments == pair_map.segments
-    assert len(segments) == 2
-    rebuilt = pairs_utils.segment_arrays_to_pairs(segments, empty=pairs_np[:0])
-    assert as_set(rebuilt) == as_set(pairs_np)
