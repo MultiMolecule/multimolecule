@@ -27,3 +27,11 @@ class TestOneHot:
             torch.Size([2, 8]),
         ]
         assert output["pooler_output"].shape == torch.Size([2, 8])
+
+    def test_pooling_ignores_padding(self, tmp_path):
+        BertConfig(vocab_size=16, hidden_size=8).save_pretrained(tmp_path)
+        model = OneHot(tmp_path)
+        ids = torch.tensor([[0, 6, 7], [6, 0, 7], [6, 7, 0]])
+        pooled = model(ids, attention_mask=ids.ne(0))["pooler_output"]
+        expected = model(torch.tensor([[6, 7]]))["pooler_output"]
+        torch.testing.assert_close(pooled, expected.expand_as(pooled))

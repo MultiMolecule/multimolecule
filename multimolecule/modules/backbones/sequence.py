@@ -26,6 +26,7 @@ import torch
 from chanfig import FlatDict
 from danling import NestedTensor
 from torch import Tensor, nn
+from transformers import PreTrainedModel
 
 from .registry import BACKBONES
 from .sequences import SEQUENCES
@@ -35,26 +36,23 @@ from .sequences import SEQUENCES
 class SequenceBackbone(nn.Module):
     def __init__(self, sequence, dense_input: bool | None = None) -> None:
         super().__init__()
+        sequence = dict(sequence)
         sequence_dropout = sequence.pop("dropout", 0)
         self.sequence = SEQUENCES.build(**sequence)
-        self.dense_input = self._resolve_dense_input(dense_input)
-        self.sequence_dropout = nn.Dropout(sequence_dropout)
         self.config = self.sequence.config
+        if dense_input is None:
+            from multimolecule.models.configuration_utils import PreTrainedConfig
+
+            native_sdpa = isinstance(self.config, PreTrainedConfig) and self.config._attn_implementation == "sdpa"
+            dense_input = not (native_sdpa or getattr(self.sequence, "supports_nested_tensor", False))
+        self.dense_input = dense_input
+        self.sequence_dropout = nn.Dropout(sequence_dropout)
         self.out_channels = self.config.hidden_size
 
-    def _resolve_dense_input(self, dense_input: bool | None) -> bool:
-        if dense_input is not None:
-            return dense_input
-        if getattr(self.sequence, "supports_nested_tensor", False):
-            return False
-        attention_backend = getattr(self.sequence.config, "_attn_implementation", None)
-        return attention_backend != "sdpa"
-
-    def forward(self, sequence: NestedTensor | Tensor, *args, **kwargs) -> tuple[FlatDict, FlatDict]:
+    def forward(self, sequence: NestedTensor | Tensor, *args, **kwargs) -> tuple[FlatDict, Tensor | None]:
         attentions = None
-        if isinstance(sequence, NestedTensor) and self.dense_input:
-            kwargs.setdefault("attention_mask", sequence.mask)
-            sequence = sequence.tensor
+        if self.dense_input:
+            sequence = _dense_input_ids(sequence, self.sequence, kwargs)
         sequence_output = self.sequence(sequence.int(), **kwargs)
         if "last_hidden_state" in sequence_output:
             sequence_output["last_hidden_state"] = self.sequence_dropout(sequence_output["last_hidden_state"])
@@ -74,3 +72,24 @@ class SequenceBackbone(nn.Module):
             attentions = torch.stack(sequence_output["attentions"], dim=1).detach()
 
         return sequence_output, attentions
+
+
+def _dense_input_ids(input_ids: Tensor, model: nn.Module, kwargs: dict) -> Tensor:
+    from multimolecule.models.configuration_utils import PreTrainedConfig
+
+    mask = kwargs.get("attention_mask")
+    if isinstance(mask, NestedTensor):
+        mask = mask.tensor
+    if isinstance(input_ids, NestedTensor):
+        input_ids, valid = input_ids.tensor_mask
+        if mask is None:
+            mask = valid
+    # Native and locally registered encoders handle their own padding conventions.
+    if isinstance(model, PreTrainedModel) and not isinstance(model.config, PreTrainedConfig):
+        pad_token_id = getattr(model.config, "pad_token_id", None)
+        if pad_token_id is not None and "attention_mask" not in kwargs:
+            non_padding = input_ids.ne(pad_token_id)
+            mask = non_padding if mask is None else mask & non_padding
+    if mask is not None:
+        kwargs["attention_mask"] = mask
+    return input_ids

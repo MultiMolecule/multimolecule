@@ -103,11 +103,11 @@ The optimizer supports `pretrained_ratio`, which scales the backbone learning ra
 heads and necks at the base optimizer settings. This is the usual setup for fine-tuning a pre-trained encoder with
 newly initialized task heads.
 
-`network.type` defaults to `auto`, which dispatches to:
-
-- [`MonoModel`][multimolecule.MonoModel] when there is no neck, exactly one head, a sequence-only backbone with
-  pretrained weights, and a head type (`sequence`, `token`, `contact`) that has an `AutoModelFor*` counterpart.
-- [`PolyModel`][multimolecule.PolyModel] otherwise (multi-task, neck, multi-input, or unsupported head type).
+By default, `network.type: auto` keeps the pretrained task head with [`MonoModel`][multimolecule.MonoModel] for a
+single `sequence`, `token` or `contact` task with a named pretrained sequence backbone and no neck.
+Multi-task and multi-input networks use [`PolyModel`][multimolecule.PolyModel] with new task heads.
+For a single pretrained task, set `network.type: poly` explicitly to choose a separate encoder type or
+apply backbone dropout. This builds a new task head.
 
 Set `network.type: mono` or `network.type: poly` explicitly to bypass auto dispatch.
 

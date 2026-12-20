@@ -31,8 +31,10 @@ from .registry import NECKS
 
 @NECKS.register("cat")
 class CatNeck:  # pylint: disable=too-few-public-methods
-    def __init__(self, embed_dim: int):
-        self.out_channels = embed_dim * 2
+    """Concatenate sequence embeddings with discrete and continuous features."""
+
+    def __init__(self, embed_dim: int, num_discrete: int, num_continuous: int):
+        self.out_channels = embed_dim + num_discrete + num_continuous
 
     def __call__(
         self,
@@ -42,8 +44,10 @@ class CatNeck:  # pylint: disable=too-few-public-methods
         continuous: Tensor | None = None,
     ) -> FlatDict:
         ret = FlatDict()
+        features = tuple(x for x in (discrete, continuous) if x is not None)
         if cls_token is not None:
-            ret.cls_token = torch.cat(tuple(i for i in (cls_token, discrete, continuous) if i is not None), -1)
+            ret.cls_token = torch.cat((cls_token, *features), -1) if features else cls_token
         if all_tokens is not None:
-            ret.all_tokens = torch.cat(tuple(i for i in (all_tokens, discrete, continuous) if i is not None), -1)
+            token_features = (x[:, None].expand(-1, all_tokens.size(1), -1) if x.ndim == 2 else x for x in features)
+            ret.all_tokens = torch.cat((all_tokens, *token_features), -1) if features else all_tokens
         return ret

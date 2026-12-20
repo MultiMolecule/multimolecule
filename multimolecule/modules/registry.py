@@ -40,12 +40,7 @@ class Registry(Registry_):  # pylint: disable=too-few-public-methods
 
     @staticmethod
     def _select_auto(config: dict) -> str:
-        """Pick `mono` when the config matches every constraint `MonoModel` enforces; otherwise
-        `poly` (the universal fallback).
-
-        Constraints: no neck, exactly one head, sequence-only backbone, `backbone.sequence.use_pretrained`
-        truthy, and the head's `type` resolves to a kind that has an `AutoModelFor*` counterpart.
-        """
+        """Preserve the pretrained task head unless the network requires a separate encoder."""
         if config.get("neck"):
             return "poly"
         heads = config.get("heads") or {}
@@ -55,7 +50,9 @@ class Registry(Registry_):  # pylint: disable=too-few-public-methods
         if not isinstance(backbone, Mapping) or set(backbone.keys()) != {"sequence"}:
             return "poly"
         sequence = backbone.get("sequence")
-        if not isinstance(sequence, Mapping) or not sequence.get("use_pretrained", True):
+        if not isinstance(sequence, Mapping) or not sequence.get("name"):
+            return "poly"
+        if not sequence.get("use_pretrained", True):
             return "poly"
         head_config = next(iter(heads.values()))
         if not isinstance(head_config, Mapping):

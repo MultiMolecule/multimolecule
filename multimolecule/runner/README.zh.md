@@ -101,13 +101,10 @@ runner 使用这些任务元数据将兼容的预测头加入 `network.heads`。
 优化器支持 `pretrained_ratio`，对 backbone 的学习率和权重衰减按该比例缩放，
 而 head 与 neck 仍使用基础优化器设置。这是用全新初始化的任务头微调预训练编码器的常规做法。
 
-`network.type` 默认为 `auto`，会按以下规则分发：
-
-- 当不存在 neck、恰好一个 head、backbone 仅有 sequence 子树并使用预训练权重，
-  且 head 类型（`sequence`、`token`、`contact`）有对应的 `AutoModelFor*` 时，分发到
-  [`MonoModel`][multimolecule.MonoModel]。
-- 其他情况下分发到 [`PolyModel`][multimolecule.PolyModel]
-  （多任务、含 neck、多输入或 head 类型不在支持列表内）。
+默认的 `network.type: auto` 在以下情况下使用 [`MonoModel`][multimolecule.MonoModel] 保留预训练任务头。
+此时只有一个 `sequence`、`token` 或 `contact` 任务，仅使用指定名称的预训练序列主干，且没有 neck。
+多任务和多输入网络使用 [`PolyModel`][multimolecule.PolyModel]。
+单个预训练任务如需另选编码器类型或在主干输出上应用 dropout，请显式设置 `network.type: poly`，这会新建任务头。
 
 显式设置 `network.type: mono` 或 `network.type: poly` 可以绕过自动分发。
 

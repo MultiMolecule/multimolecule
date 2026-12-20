@@ -26,13 +26,18 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
+import torch
 from chanfig import FlatDict
 from danling import NestedTensor
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 from .backbones import BACKBONES
-from .heads import HEADS
-from .necks import NECKS
+from .backbones.sequence import _dense_input_ids
+from .criterions import CRITERIONS, Criterion, CrossEntropyLoss
+from .functional import scale_loss, unpad_sequences
+from .heads import HEADS, BaseHeadConfig, BasePredictionHead, HeadConfig
+from .necks import NECKS, BERTNeck
 from .registry import MODELS
 
 if TYPE_CHECKING:
@@ -139,35 +144,29 @@ class PolyModel(ModelBase):
 
         # Backbone
         self.backbone = BACKBONES.build(**backbone)
-        backbone = self.backbone.config
+        backbone_config = self.backbone.config
         out_channels = self.backbone.out_channels
 
         # Neck
         if neck:
-            num_discrete = self.backbone.num_discrete
-            num_continuous = self.backbone.num_continuous
-            embed_dim = self.backbone.sequence.config.hidden_size
-            attention_heads = self.backbone.sequence.config.num_attention_heads
-            neck.update(
-                {
-                    "num_discrete": num_discrete,
-                    "num_continuous": num_continuous,
-                    "embed_dim": embed_dim,
-                    "attention_heads": attention_heads,
-                    "max_length": max_length,
-                    "truncation": truncation,
-                }
-            )
-            self.neck = NECKS.build(**neck)
+            options = {**neck, "embed_dim": out_channels}
+            if neck.get("type") == "bert":
+                options.setdefault("num_discrete", 0)
+                options.setdefault("num_continuous", 0)
+                options.update(
+                    attention_heads=backbone_config.num_attention_heads, max_length=max_length, truncation=truncation
+                )
+            self.neck = NECKS.build(**options)
             out_channels = self.neck.out_channels
         else:
             self.neck = None
 
         # Heads
-        for head in heads.values():
-            if "hidden_size" not in head or head["hidden_size"] is None:
-                head["hidden_size"] = out_channels
-        self.heads = nn.ModuleDict({name: HEADS.build(backbone, head) for name, head in heads.items()})
+        self.heads = nn.ModuleDict()
+        for name, head in heads.items():
+            if head.get("hidden_size") is None:
+                head = {**head, "hidden_size": out_channels}
+            self.heads[name] = HEADS.build(backbone_config, head)
         if any(getattr(h, "require_attentions", False) for h in self.heads.values()):
             self.backbone.sequence.config.output_attentions = True
 
@@ -181,14 +180,42 @@ class PolyModel(ModelBase):
         discrete: Tensor | None = None,
         continuous: Tensor | None = None,
         dataset: str | None = None,
+        attention_mask: Tensor | None = None,
         **labels: NestedTensor | Tensor,
     ) -> FlatDict:
+        unknown = labels.keys() - self.heads.keys()
+        if unknown:
+            raise ValueError(f"Got labels for unknown tasks {sorted(unknown)}; known tasks are {list(self.heads)}.")
         ret = FlatDict()
-        output, _ = self.backbone(sequence, discrete, continuous)
+        input_ids = sequence
+        if isinstance(attention_mask, NestedTensor):
+            attention_mask = attention_mask.tensor
+        if attention_mask is not None and isinstance(sequence, NestedTensor):
+            # Pre-encoded rows may include padding inside their stored lengths.
+            sequence, mask = sequence.tensor_mask
+            attention_mask = mask & attention_mask.bool()
+        mask_kwargs = {"attention_mask": attention_mask} if attention_mask is not None else {}
+        output, _ = self.backbone(sequence, discrete, continuous, **mask_kwargs)
         if self.neck is not None:
-            output = self.neck(**output)
-        for task, label in labels.items():
-            ret[task] = self.heads[task](output, input_ids=sequence, labels=label)
+            neck_inputs = {
+                "cls_token": output["pooler_output"],
+                "all_tokens": output["last_hidden_state"],
+                "discrete": discrete,
+                "continuous": continuous,
+            }
+            if isinstance(self.neck, BERTNeck):
+                if attention_mask is not None:
+                    neck_inputs["attention_mask"] = attention_mask
+                elif isinstance(sequence, NestedTensor):
+                    neck_inputs["attention_mask"] = sequence.mask
+                elif self.backbone.config.pad_token_id is not None:
+                    neck_inputs["attention_mask"] = sequence.ne(self.backbone.config.pad_token_id)
+            features = self.neck(**neck_inputs)
+            output["pooler_output"] = features.cls_token
+            output["last_hidden_state"] = features.all_tokens
+        # Every configured head runs; labels are optional so unlabeled inference still returns predictions.
+        for task, head in self.heads.items():
+            ret[task] = head(output, input_ids=input_ids, labels=labels.get(task), **mask_kwargs)
         return ret
 
     def trainable_parameters(
@@ -242,8 +269,7 @@ class MonoModel(ModelBase):
 
     Use when the task graph is a single sequence-, token-, or contact-level prediction with no neck and a
     sequence-only backbone — i.e. when the underlying HF prediction model already does what `PolyModel`
-    would assemble. The wrapper makes the HF model invisible at the `state_dict` layer, so checkpoints saved
-    here are byte-identical to checkpoints from the bare `AutoModelFor*` and vice versa.
+    would assemble. Standalone checkpoints are compatible with the bare `AutoModelFor*` model.
 
     Args:
         backbone: Backbone configuration. Must contain a single `sequence` sub-dict whose `name` resolves to
@@ -253,6 +279,8 @@ class MonoModel(ModelBase):
         neck: Must be unset; rejected if provided.
         probing: When `True`, freeze the encoder (`base_model`) parameters so only the head trains.
     """
+
+    token_slice: slice | None = None
 
     def __init__(
         self,
@@ -273,33 +301,73 @@ class MonoModel(ModelBase):
             raise ValueError(f"MonoModel only supports a sequence-only backbone, got keys {sorted(backbone.keys())}.")
 
         self.task = next(iter(heads))
-        head_config = next(iter(heads.values()))
+        head_config = BaseHeadConfig(next(iter(heads.values())))
         sequence_config = backbone["sequence"]
         pretrained_name = sequence_config.get("name")
         if not pretrained_name:
             raise ValueError("MonoModel requires `backbone.sequence.name` to be set.")
 
-        auto_classes = _auto_classes_for(head_config.get("type"))
-        from_pretrained_kwargs: dict[str, Any] = {}
-        if head_config.get("num_labels") is not None:
-            from_pretrained_kwargs["num_labels"] = head_config["num_labels"]
-        # `problem_type` is intentionally not forwarded: HF's `PretrainedConfig.problem_type` is a strict
-        # dataclass field that only accepts {"regression", "single_label_classification",
-        # "multi_label_classification"}, while multimolecule's `TaskType` uses {"binary", "multiclass",
-        # "multilabel", "regression"}. The multimolecule head reads its own `HeadConfig.problem_type` and
-        # HF's stock heads auto-detect from labels at training time, so leaving the HF-side field unset is
-        # safe for both backends.
+        if sequence_config.get("type") or sequence_config.get("dropout"):
+            raise ValueError(
+                "A separate encoder type or backbone dropout requires network.type='poly' and a new task head."
+            )
 
         self.module = _build_module(
-            auto_classes,
+            _auto_classes_for(head_config.get("type")),
             pretrained_name,
             use_pretrained=sequence_config.get("use_pretrained", True),
-            kwargs=from_pretrained_kwargs,
+            head_config=head_config,
         )
+        if sequence_config.get("gradient_checkpoint"):
+            self.module.activation_checkpointing_enable()
+
+        from multimolecule.models.configuration_utils import PreTrainedConfig
+
+        if head_config.get("loss"):
+            head_config.loss = head_config.loss_options(dtype=self.module.dtype)
+        self.dense_input = not isinstance(self.module.config, PreTrainedConfig)
+        self.criterion = None
+        if self.dense_input:
+            self.head_config = HeadConfig(head_config)
+            self.head_config.num_labels = self.module.config.num_labels
+            if self.head_config.problem_type in CRITERIONS or self.head_config.get("criterion"):
+                self.criterion = CRITERIONS.build(self.head_config)
+            elif self.head_config.get("loss"):
+                if self.head_config["type"].startswith("token"):
+                    self.criterion = CrossEntropyLoss(self.head_config)
+                else:
+                    self.criterion = self._transformers_loss
+            if isinstance(self.criterion, nn.Module):
+                self.criterion.to(self.module.device, self.module.dtype)
+        elif head_config.get("loss"):
+            # Create task losses after loading so the checkpoint cannot replace their weights.
+            for head in (self.module, *self.module.children()):
+                if isinstance(head, BasePredictionHead) or isinstance(getattr(head, "criterion", None), Criterion):
+                    criterion = head.criterion
+                    criterion.config.loss = head_config["loss"]
+                    head.criterion = type(criterion)(criterion.config).to(self.module.device, self.module.dtype)
+        self.loss_weight = head_config.get("loss_weight")
 
         if probing:
             for param in self.module.base_model.parameters():
                 param.requires_grad = False
+
+    def _transformers_loss(self, logits: Tensor, labels: Tensor) -> Tensor:
+        """Apply loss options to logits using Transformers' sequence classification rules."""
+        options = {k: v.to(logits) if isinstance(v, Tensor) else v for k, v in self.head_config.loss.items()}
+        config = self.module.config
+        if config.problem_type is None:
+            if config.num_labels == 1:
+                config.problem_type = "regression"
+            elif labels.dtype in (torch.long, torch.int):
+                config.problem_type = "single_label_classification"
+            else:
+                config.problem_type = "multi_label_classification"
+        if config.problem_type == "regression":
+            return F.mse_loss(logits.reshape_as(labels), labels, **options)
+        if config.problem_type == "multi_label_classification":
+            return F.binary_cross_entropy_with_logits(logits, labels, **options)
+        return F.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1), **options)
 
     def forward(self, **inputs: Any) -> Mapping[str, Any]:
         labels = inputs.pop(self.task, None)
@@ -307,10 +375,32 @@ class MonoModel(ModelBase):
             inputs["input_ids"] = inputs.pop("sequence")
         for unused in ("discrete", "continuous", "dataset"):
             inputs.pop(unused, None)
-        if labels is not None:
-            output = self.module(**inputs, labels=labels)
-        else:
-            output = self.module(**inputs)
+        if self.dense_input and inputs.get("input_ids") is not None:
+            inputs["input_ids"] = _dense_input_ids(inputs["input_ids"], self.module, inputs)
+        if labels is not None and self.criterion is None:
+            if self.dense_input and isinstance(labels, NestedTensor):
+                labels = labels.tensor.masked_fill(~labels.mask, -100)
+            inputs["labels"] = labels
+        output = self.module(**inputs)
+        if self.token_slice is not None:
+            logits = unpad_sequences(output[0], inputs["attention_mask"])[:, self.token_slice]
+            if isinstance(output, tuple):
+                output = (logits, *output[1:])
+            else:
+                output["logits"] = logits
+        if labels is not None and self.dense_input:
+            # Transformers returns loss first when given labels and logits first otherwise.
+            if self.criterion is None:
+                loss, logits = output[:2]
+            else:
+                logits = output[0]
+                loss = self.criterion(logits, labels)
+            loss = scale_loss(loss, logits, self.loss_weight)
+            if isinstance(output, tuple):
+                output = (loss, *output[1:]) if self.criterion is None else (loss, *output)
+            else:
+                output["loss"] = loss
+                output.move_to_end("loss", last=False)
         return FlatDict({self.task: output})
 
     def trainable_parameters(
@@ -337,13 +427,22 @@ class MonoModel(ModelBase):
             no_decay_patterns=no_decay_patterns,
         )
 
-    # The wrapper is intentionally invisible at the state_dict layer: checkpoints round-trip with the bare
-    # HF model.
     def state_dict(self, *args: Any, destination: Any = None, prefix: str = "", keep_vars: bool = False):
         return self.module.state_dict(*args, destination=destination, prefix=prefix, keep_vars=keep_vars)
 
-    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
-        return self.module.load_state_dict(state_dict, strict=strict, assign=assign)
+    def _fqn_modifiers(self) -> dict[str, str]:
+        """Tell PyTorch distributed checkpointing which child owns the bare model keys."""
+        return {name: "module" for name, _ in self.module.named_children()}
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        # The checkpoint has bare model keys. PyTorch recurses through the registered child names.
+        weights = {prefix + "module." + key[len(prefix) :]: value for key, value in state_dict.items()}
+        state_dict.clear()
+        state_dict.update(weights)
+        # A separate loss belongs to the task configuration, not the bare model.
+        if isinstance(self.criterion, nn.Module):
+            self.criterion.state_dict(destination=state_dict, prefix=prefix + "criterion.")
+        super()._load_from_state_dict(state_dict, prefix, *args)
 
 
 def _auto_classes_for(level: str | None) -> list[type[_BaseAutoModelClass]]:
@@ -384,23 +483,25 @@ def _build_module(
     auto_classes: list[type[_BaseAutoModelClass]],
     pretrained_name: str,
     use_pretrained: bool,
-    kwargs: dict[str, Any],
+    head_config: Mapping[str, Any],
 ) -> nn.Module:
     """Try each `AutoModelFor*` class in order; return the first one that loads `pretrained_name`."""
-    last_err: Exception | None = None
-    for cls in auto_classes:
-        try:
-            if use_pretrained:
-                return cls.from_pretrained(pretrained_name, **kwargs)
-            from transformers import AutoConfig
+    from transformers import AutoConfig
 
-            cfg = AutoConfig.from_pretrained(pretrained_name, **kwargs)
-            return cls.from_config(cfg)
-        except (KeyError, ValueError) as err:
-            # KeyError: config type not in this AutoModel's mapping. ValueError: HF wraps the same condition.
-            last_err = err
-            continue
-    raise ValueError(
-        f"MonoModel could not load {pretrained_name!r} with any of "
-        f"{[c.__name__ for c in auto_classes]}; last error: {last_err}"
-    )
+    from multimolecule.models.configuration_utils import PreTrainedConfig
+
+    config = AutoConfig.from_pretrained(pretrained_name)
+    if head_config.get("num_labels") is not None:
+        config.num_labels = head_config["num_labels"]
+    if isinstance(config, PreTrainedConfig):
+        # MultiMolecule task types belong to the native head. HF's problem_type has a different vocabulary.
+        config.head = HeadConfig(
+            config.head or {}, **{k: v for k, v in head_config.items() if v is not None and k != "loss"}
+        )
+
+    for cls in auto_classes:
+        if type(config) in cls._model_mapping:
+            if use_pretrained:
+                return cls.from_pretrained(pretrained_name, config=config)
+            return cls.from_config(config)
+    raise ValueError(f"No prediction model registered for {type(config).__name__} and {head_config.get('type')}.")

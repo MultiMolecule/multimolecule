@@ -46,8 +46,6 @@ class OneHot(nn.Module):
         else:
             if attention_mask is None:
                 attention_mask = input_ids.ne(self.config.pad_token_id)
-            valid_length = attention_mask.sum(dim=1)
-            output["pooler_output"] = torch.stack(
-                [t[: valid_length[i]].sum(0) for i, t in enumerate(output["last_hidden_state"])]
-            )
+            valid = attention_mask.bool().unsqueeze(-1)
+            output["pooler_output"] = output["last_hidden_state"].masked_fill(~valid, 0).sum(dim=1)
         return output

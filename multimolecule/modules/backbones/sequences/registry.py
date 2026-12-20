@@ -26,7 +26,7 @@ import danling as dl
 import transformers
 from chanfig import Registry as Registry_
 from torch import nn
-from transformers import AutoConfig, AutoModel, PretrainedConfig, PreTrainedModel
+from transformers import AutoConfig, AutoModel
 
 
 class Registry(Registry_):  # pylint: disable=too-few-public-methods
@@ -40,29 +40,22 @@ class Registry(Registry_):  # pylint: disable=too-few-public-methods
         *args,
         **kwargs,
     ) -> nn.Module:
-        if type is not None:
-            if type in self:
-                sequence_cls = self.lookup(type)
-                sequence = self.init(sequence_cls, *args, **kwargs)
-                if checkpoint is not None:
-                    sequence.load_state_dict(dl.load(checkpoint))
-            elif hasattr(transformers, type + "Model"):
-                if use_pretrained:
-                    sequence_cls: PreTrainedModel = getattr(transformers, type + "Model")  # type: ignore[no-redef]
-                    sequence = sequence_cls.from_pretrained(name, *args, **kwargs)
-                else:
-                    config_cls: PretrainedConfig = getattr(transformers, type + "Config")
-                    config, kwargs = config_cls.from_pretrained(name, return_unused_kwargs=True, **kwargs)
-                    sequence_cls: PreTrainedModel = getattr(transformers, type + "Model")  # type: ignore[no-redef]
-                    sequence = sequence_cls._from_config(config, *args, **kwargs)
-            else:
-                raise ValueError(f"Sequence {type} not found in registry or transformers")
+        """Build a sequence encoder. Only locally registered encoders load `checkpoint`."""
+        if type is not None and type in self:
+            sequence = self.init(self.lookup(type), *args, **kwargs)
+            if checkpoint is not None:
+                sequence.load_state_dict(dl.load(checkpoint))
         else:
+            model_cls = AutoModel if type is None else getattr(transformers, type + "Model", None)
+            if model_cls is None:
+                raise ValueError(f"Sequence {type} not found in registry or transformers")
             if use_pretrained:
-                sequence = AutoModel.from_pretrained(name, *args, **kwargs)
+                sequence = model_cls.from_pretrained(name, *args, **kwargs)
             else:
-                config, kwargs = AutoConfig.from_pretrained(name, return_unused_kwargs=True, **kwargs)
-                sequence = AutoModel.from_config(config, *args, **kwargs)
+                config_cls = AutoConfig if type is None else model_cls.config_class
+                config, kwargs = config_cls.from_pretrained(name, return_unused_kwargs=True, **kwargs)
+                from_config = model_cls.from_config if type is None else model_cls._from_config
+                sequence = from_config(config, *args, **kwargs)
 
         if gradient_checkpoint:
             sequence.gradient_checkpointing_enable()

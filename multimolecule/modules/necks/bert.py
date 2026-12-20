@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import torch
 from chanfig import FlatDict
+from danling import NestedTensor
 from danling.modules import TransformerEncoder, TransformerEncoderLayer
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 from .registry import NECKS
 
@@ -72,12 +74,13 @@ class BERTNeck(nn.Module):
         all_tokens: Tensor | None = None,
         discrete: Tensor | None = None,
         continuous: Tensor | None = None,
+        attention_mask: Tensor | None = None,
     ) -> FlatDict:
         ret = FlatDict()
         if cls_token is not None:
             ret["cls_token"] = self._forward(cls_token, discrete, continuous)
         if all_tokens is not None:
-            ret["all_tokens"] = self._forward(all_tokens, discrete, continuous)
+            ret["all_tokens"] = self._forward(all_tokens, discrete, continuous, attention_mask)
         return ret
 
     def _forward(
@@ -85,24 +88,35 @@ class BERTNeck(nn.Module):
         sequence: Tensor,
         discrete: Tensor | None = None,
         continuous: Tensor | None = None,
+        attention_mask: Tensor | None = None,
     ) -> Tensor:
-        if sequence is None:
-            raise ValueError("sequence should not be None.")
-        if sequence.dim() == 2:
+        pooled = sequence.dim() == 2
+        if pooled:
             sequence = sequence[:, None]
         batch_size, seq_length, _ = sequence.shape
-        output = sequence
+        if isinstance(sequence, NestedTensor):
+            output = sequence.tensor
+            if attention_mask is None:
+                attention_mask = sequence.mask
+        else:
+            output = sequence
         if discrete is not None:
             cls_token_dis = self.cls_token_dis.expand(batch_size, 1, -1)
             output = torch.cat((output, cls_token_dis, discrete), dim=1)
         if continuous is not None:
-            cls_token_con = self.cls_token_con.expand(batch_size, -1)[:, None]
+            cls_token_con = self.cls_token_con.expand(batch_size, 1, -1)
             output = torch.cat((output, cls_token_con, continuous), dim=1)
         all_len = output.shape[1]
         if all_len > self.pos_embed.shape[1]:
             raise ValueError("sequence length is out of range.")
-        output = output + self.pos_embed[:, 0:all_len, :]
-        output = self.bert(output)[0][:, 0:seq_length, :]
-        if seq_length == 1:
-            output = output.squeeze(1)
-        return output
+        padding_mask = None
+        positions = self.pos_embed[:, :all_len]
+        if attention_mask is not None:
+            valid = F.pad(attention_mask.bool(), (0, all_len - seq_length), value=True)
+            # Leave empty sequences unmasked to keep softmax finite during backpropagation.
+            padding_mask = ~valid & valid.any(dim=1, keepdim=True)
+            positions = self.pos_embed[0, (valid.cumsum(1) - 1).clamp_min(0)]
+        output = self.bert(output + positions, key_padding_mask=padding_mask)[0][:, :seq_length]
+        if isinstance(sequence, NestedTensor):
+            return sequence.nested_like(output)
+        return output.squeeze(1) if pooled else output
