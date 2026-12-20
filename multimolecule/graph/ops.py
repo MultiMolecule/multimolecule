@@ -19,12 +19,7 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://multimolecule.danling.org/about/license-faq>.
 
-"""Graph aggregation operations.
-
-Pure-PyTorch replacements for torch_scatter:
-- scatter: general scatter aggregation (sum, mean, min, max)
-- scatter_mean: scatter with mean reduction
-"""
+"""Aggregate graph features by index using sum, mean, minimum or maximum."""
 
 from __future__ import annotations
 
@@ -98,28 +93,27 @@ def scatter(
     dim_size: int | None = None,
     reduce: str = "sum",
 ) -> Tensor:
-    """Scatter operation: aggregate src values by index.
+    """Group values of ``src`` by index and reduce each group along ``dim``.
 
     Args:
         src: Source tensor.
-        index: Index tensor, same size as src along dim.
+        index: Nonnegative integer group IDs. Pass a vector of length
+            ``src.size(dim)`` or a tensor of the same rank as ``src`` that
+            broadcasts to its shape.
         dim: Dimension along which to scatter.
-        dim_size: Size of the output along dim.
+        dim_size: Size of the output along ``dim``. Defaults to one plus the
+            largest index, or zero for empty indices.
         reduce: Aggregation method ('sum', 'mean', 'min', 'max').
 
     Returns:
-        Aggregated tensor.
+        A tensor with the shape of ``src`` except for size ``dim_size`` along
+        ``dim``. Empty groups contain zero.
 
-    Mean reduction accumulates float16/bfloat16 sources in float32 and integer
-    or bool sources in float64, with int64 counts. Other floating and complex
-    sources retain their accumulation dtype. Floating and complex means retain
-    the source dtype; integer and bool means return float32. Integer conversion
-    to float64 can round values beyond ``2**53``, so integer means are not
-    guaranteed to equal the exact real-valued average.
+    Floating and complex means retain the input dtype, with ``float16`` and
+    ``bfloat16`` sums accumulated in ``float32``. Integer and boolean means
+    accumulate in ``float64`` and return ``float32``.
 
-    With an explicit ``dim_size``, supports fullgraph compilation. Eager index
-    validation raises ``ValueError``; compiled validation uses a device assertion
-    and may raise ``RuntimeError`` instead. CUDA assertions are asynchronous.
+    Specify ``dim_size`` for fullgraph compilation.
     """
     dim = _normalize_dim(dim, src.dim())
     if index.dtype == torch.bool or torch.is_floating_point(index) or torch.is_complex(index):
@@ -156,10 +150,12 @@ def scatter(
             out = out / count.clamp_min(1)
         result_dtype = src.dtype if src.is_floating_point() or src.is_complex() else torch.float32
         out = out.to(result_dtype)
-    elif reduce == "min":
-        out.scatter_reduce_(dim, idx, src, reduce="amin", include_self=False)
-    elif reduce == "max":
-        out.scatter_reduce_(dim, idx, src, reduce="amax", include_self=False)
+    elif reduce in ("min", "max"):
+        if src.is_floating_point():
+            # Backward counts ties with the excluded initial value. NaN never
+            # ties, even with infinite extrema, and empty groups stay zero.
+            out.scatter_(dim, idx, torch.nan)
+        out.scatter_reduce_(dim, idx, src, reduce=f"a{reduce}", include_self=False)
     else:
         raise ValueError(f"Unsupported reduce: {reduce}")
 

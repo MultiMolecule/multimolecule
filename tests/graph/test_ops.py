@@ -25,6 +25,17 @@ class TestScatter:
         torch.testing.assert_close(result, torch.tensor(expected, dtype=src.dtype, device=device))
         torch.testing.assert_close(torch.autograd.grad(result.sum(), src)[0], src.new_tensor(gradient))
 
+    @pytest.mark.parametrize("reduce", ["min", "max"])
+    def test_extreme_gradients(self, device, reduce):
+        src = torch.tensor(
+            [0.0, 0.0, 0.0, torch.inf, torch.inf, -torch.inf, -torch.inf], device=device, requires_grad=True
+        )
+        index = torch.tensor([0, 1, 1, 2, 2, 3, 3], device=device)
+        result = scatter(src, index, dim_size=5, reduce=reduce)
+        torch.testing.assert_close(result, src.new_tensor([0, 0, torch.inf, -torch.inf, 0]))
+        gradient = torch.autograd.grad(result, src, torch.ones_like(result))[0]
+        torch.testing.assert_close(gradient, src.new_tensor([1, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]))
+
     def test_integer_reduction(self, device):
         src = torch.tensor([3, 1, -2], device=device)
         result = scatter(src, torch.tensor([0, 0, 1], device=device), reduce="min", dim_size=3)
