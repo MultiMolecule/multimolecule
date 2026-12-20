@@ -100,20 +100,11 @@ class BpRnaRecord(RnaSecondaryStructureRecord):
 
     @classmethod
     def from_rna_secondary_structure_record(cls, record: RnaSecondaryStructureRecord) -> BpRnaRecord:
-        from ..utils.rna.secondary_structure.bprna import BpRnaSecondaryStructureTopology
-        from .rna_secondary_structure import _count_bracket_tiers
-
-        pairs = notations.dot_bracket_to_pairs(record.dot_bracket)
-        segment_data = BpRnaSecondaryStructureTopology(record.sequence, pairs, dot_bracket=record.dot_bracket)
-        page_number = _count_bracket_tiers(record.dot_bracket)
-        return cls(
+        return cls.from_sequence_pairs(
             sequence=record.sequence,
+            pairs=notations.dot_bracket_to_pairs(record.dot_bracket),
             dot_bracket=record.dot_bracket,
             id=record.id,
-            page_number=page_number,
-            structure_array=segment_data.structural_annotation,
-            knot_array=segment_data.functional_annotation,
-            structure_types=segment_data.structure_types,
         )
 
     @classmethod

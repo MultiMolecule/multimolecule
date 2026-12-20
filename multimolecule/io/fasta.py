@@ -84,21 +84,20 @@ def read_fasta_records(path: str | Path) -> list[SequenceRecord]:
 def write_fasta(record: SequenceRecord, path: str | Path) -> Path:
     r"""Write a FASTA file for a single record."""
 
-    if not isinstance(record, SequenceRecord):
-        raise TypeError("record must be a SequenceRecord")
-    return write_fasta_records([record], path)
+    return write_fasta_records((record,), path)
 
 
 def write_fasta_records(records: Sequence[SequenceRecord], path: str | Path) -> Path:
     r"""Write a FASTA file for one or more records."""
 
     path = Path(path)
+    records = tuple(records)
     if not records:
         raise ValueError("records must contain at least one SequenceRecord")
+    if not all(isinstance(record, SequenceRecord) for record in records):
+        raise TypeError("records must contain only SequenceRecord instances")
     with path.open("w") as fh:
         for index, record in enumerate(records):
-            if not isinstance(record, SequenceRecord):
-                raise TypeError("records must contain only SequenceRecord instances")
             name = record.id
             if name is None:
                 name = path.stem if len(records) == 1 else f"{path.stem}_{index + 1}"

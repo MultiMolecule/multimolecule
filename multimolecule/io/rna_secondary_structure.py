@@ -23,9 +23,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Dict, List
-
-import numpy as np
+from typing import Dict, List, Literal
 
 from ..utils.rna.secondary_structure import notations
 from ..utils.rna.secondary_structure.bprna import STRUCTURE_TYPE_KEYS
@@ -88,60 +86,10 @@ def read_bpseq(path: str | Path) -> RnaSecondaryStructureRecord:
     r"""Parse a BPSEQ file and return a record with dot-bracket notation."""
 
     path = Path(path)
-    rows = []
-    for lineno, line in enumerate(_read_lines(path, drop_comments=True), 1):
-        parts = line.split()
-        if len(parts) != 3:
-            raise InvalidStructureFile(f"Expected 3 columns in BPSEQ at line {lineno}: {line}")
-        try:
-            idx = int(parts[0]) - 1
-            base = parts[1]
-            pair = int(parts[2])
-        except Exception as exc:  # pragma: no cover - defensive
-            raise InvalidStructureFile(f"Invalid BPSEQ data at line {lineno}: {line}") from exc
-        if idx < 0:
-            raise InvalidStructureFile(f"Invalid index {idx + 1} at line {lineno}")
-        pair_idx = pair - 1 if pair != 0 else -1
-        rows.append((idx, base, pair_idx, lineno))
-
-    if not rows:
+    lines = _read_lines(path, drop_comments=True)
+    if not lines:
         raise InvalidStructureFile(f"No BPSEQ records found in {path!s}")
-
-    length = max(idx for idx, _, _, _ in rows) + 1
-    sequence = [""] * length
-    pair_by_index: Dict[int, int] = {}
-    for idx, base, pair_idx, lineno in rows:
-        if idx >= length:
-            raise InvalidStructureFile(f"Index {idx + 1} out of bounds at line {lineno}")
-        if sequence[idx]:
-            raise InvalidStructureFile(f"Position {idx + 1} duplicated at line {lineno}")
-        sequence[idx] = base
-        if pair_idx == -1:
-            continue
-        if pair_idx < 0:
-            raise InvalidStructureFile(f"Invalid pair index {pair_idx + 1} at line {lineno}")
-        if idx == pair_idx:
-            raise InvalidStructureFile(f"Position {idx + 1} paired to itself (line {lineno})")
-        if pair_idx in pair_by_index and pair_by_index[pair_idx] != idx:
-            raise InvalidStructureFile(
-                f"Position {pair_idx + 1} paired to both {pair_by_index[pair_idx] + 1} and {idx + 1} "
-                f"(line {lineno})"
-            )
-        if idx in pair_by_index:
-            raise InvalidStructureFile(f"Position {idx + 1} paired multiple times (line {lineno})")
-        pair_by_index[idx] = pair_idx
-
-    if any(base == "" for base in sequence):
-        raise InvalidStructureFile(f"Missing sequence positions in {path!s}")
-
-    for i, j in pair_by_index.items():
-        if pair_by_index.get(j) != i:
-            raise InvalidStructureFile(f"Inconsistent pairing: {i + 1} -> {j + 1} but reverse not found")
-
-    pairs = [(i, j) for i, j in pair_by_index.items() if i < j]
-    pairs = np.array(pairs, dtype=int) if pairs else np.empty((0, 2), dtype=int)
-    dot_bracket = notations.pairs_to_dot_bracket(pairs, length=length, unsafe=True)
-    return RnaSecondaryStructureRecord(sequence="".join(sequence), dot_bracket=dot_bracket, id=path.stem)
+    return _read_pair_table(lines, path.stem, "BPSEQ")
 
 
 def write_bpseq(record: RnaSecondaryStructureRecord, path: str | Path) -> Path:
@@ -150,13 +98,10 @@ def write_bpseq(record: RnaSecondaryStructureRecord, path: str | Path) -> Path:
     if not isinstance(record, RnaSecondaryStructureRecord):
         raise TypeError("record must be a RnaSecondaryStructureRecord")
     path = Path(path)
-    pairs = notations.dot_bracket_to_pairs(record.dot_bracket)
-    pair_index = _pair_index_from_pairs(pairs, len(record))
+    partners = _pair_indices(record)
     with path.open("w") as fh:
         for idx, base in enumerate(record.sequence):
-            partner = pair_index[idx]
-            out_partner = partner + 1 if partner != -1 else 0
-            fh.write(f"{idx + 1} {base} {out_partner}\n")
+            fh.write(f"{idx + 1} {base} {partners[idx]}\n")
     return path
 
 
@@ -178,47 +123,47 @@ def read_ct(path: str | Path) -> RnaSecondaryStructureRecord:
     title = header[1].strip() if len(header) > 1 else ""
     record_id = _ct_header_id(title) or path.stem
 
-    data = lines[1:]
-    if len(data) < count:
-        raise InvalidStructureFile(f"CT header declares {count} positions but only {len(data)} rows found in {path!s}")
+    rows = len(lines) - 1
+    if rows < count:
+        raise InvalidStructureFile(f"CT header declares {count} positions but only {rows} rows found in {path!s}")
+    return _read_pair_table(lines[1 : count + 1], record_id, "CT")
 
-    sequence = [""] * count
+
+def _read_pair_table(lines: list[str], record_id: str, fmt: Literal["BPSEQ", "CT"]) -> RnaSecondaryStructureRecord:
+    length = len(lines)
+    sequence = [""] * length
     pair_by_index: Dict[int, int] = {}
-    for lineno, line in enumerate(data[:count], 2):
+    pair_column = 2 if fmt == "BPSEQ" else 4
+    for lineno, line in enumerate(lines, 1 if fmt == "BPSEQ" else 2):
         parts = line.split()
-        if len(parts) < 5:
+        if fmt == "BPSEQ" and len(parts) != 3:
+            raise InvalidStructureFile(f"Expected 3 columns in BPSEQ at line {lineno}: {line}")
+        if fmt == "CT" and len(parts) < 5:
             raise InvalidStructureFile(f"Expected at least 5 columns in CT at line {lineno}: {line}")
         try:
             idx = int(parts[0]) - 1
-            base = parts[1]
-            pair = int(parts[4])
+            pair = int(parts[pair_column])
         except ValueError as exc:
-            raise InvalidStructureFile(f"Invalid CT data at line {lineno}: {line}") from exc
-        if idx < 0 or idx >= count:
+            raise InvalidStructureFile(f"Invalid {fmt} data at line {lineno}: {line}") from exc
+        if not 0 <= idx < length:
             raise InvalidStructureFile(f"Index {idx + 1} out of bounds at line {lineno}")
         if sequence[idx]:
             raise InvalidStructureFile(f"Position {idx + 1} duplicated at line {lineno}")
-        sequence[idx] = base
+        sequence[idx] = parts[1]
         if pair == 0:
             continue
-        pair_idx = pair - 1
-        if pair_idx < 0 or pair_idx >= count:
+        if not 1 <= pair <= length:
             raise InvalidStructureFile(f"Invalid pair index {pair} at line {lineno}")
-        if idx == pair_idx:
+        if idx == pair - 1:
             raise InvalidStructureFile(f"Position {idx + 1} paired to itself (line {lineno})")
-        if idx in pair_by_index and pair_by_index[idx] != pair_idx:
-            raise InvalidStructureFile(f"Position {idx + 1} paired multiple times (line {lineno})")
-        pair_by_index[idx] = pair_idx
+        pair_by_index[idx] = pair - 1
 
-    if any(base == "" for base in sequence):
-        raise InvalidStructureFile(f"Missing sequence positions in {path!s}")
     for i, j in pair_by_index.items():
         if pair_by_index.get(j) != i:
             raise InvalidStructureFile(f"Inconsistent pairing: {i + 1} -> {j + 1} but reverse not found")
 
     pairs = [(i, j) for i, j in pair_by_index.items() if i < j]
-    pairs = np.array(pairs, dtype=int) if pairs else np.empty((0, 2), dtype=int)
-    dot_bracket = notations.pairs_to_dot_bracket(pairs, length=count, unsafe=True)
+    dot_bracket = notations.pairs_to_dot_bracket(pairs, length=length, unsafe=True)
     return RnaSecondaryStructureRecord(sequence="".join(sequence), dot_bracket=dot_bracket, id=record_id)
 
 
@@ -228,17 +173,14 @@ def write_ct(record: RnaSecondaryStructureRecord, path: str | Path) -> Path:
     if not isinstance(record, RnaSecondaryStructureRecord):
         raise TypeError("record must be a RnaSecondaryStructureRecord")
     path = Path(path)
-    pairs = notations.dot_bracket_to_pairs(record.dot_bracket)
-    pair_index = _pair_index_from_pairs(pairs, len(record))
+    partners = _pair_indices(record)
     id = record.id or path.stem
     length = len(record)
     with path.open("w") as fh:
         fh.write(f"{length} {id}\n")
         for idx, base in enumerate(record.sequence):
-            partner = pair_index[idx]
-            out_partner = partner + 1 if partner != -1 else 0
             next_idx = idx + 2 if idx + 1 < length else 0
-            fh.write(f"{idx + 1} {base} {idx} {next_idx} {out_partner} {idx + 1}\n")
+            fh.write(f"{idx + 1} {base} {idx} {next_idx} {partners[idx]} {idx + 1}\n")
     return path
 
 
@@ -258,72 +200,44 @@ def _ct_header_id(title: str) -> str | None:
     return title or None
 
 
-def read_rna_secondary_structure_st(path: str | Path) -> RnaSecondaryStructureRecord:
-    r"""Parse sequence and dot-bracket data from a bpRNA .st/.sta file."""
-
-    path = Path(path)
-    lines = _read_lines(path, drop_comments=False)
-    if not lines:
-        raise InvalidStructureFile(f"No .st records found in {path!s}")
-    idx = 0
-    record_id = None
-    while idx < len(lines):
-        line = lines[idx].strip()
-        if not line:
-            idx += 1
-            continue
-        if not line.startswith("#"):
-            break
-        header = line[1:]
-        if ":" in header:
-            key, value = header.split(":", 1)
-            key = key.strip().lower().replace(" ", "")
-            if key in {"id", "name"}:
-                record_id = value.strip() or None
-        idx += 1
-    if idx + 1 >= len(lines):
-        raise InvalidStructureFile(f"Incomplete .st record in {path!s}")
-    sequence = lines[idx].strip()
-    dot_bracket = lines[idx + 1].strip()
-    if len(sequence) != len(dot_bracket):
-        raise InvalidStructureFile(f"Sequence and dot-bracket lengths differ in {path!s}")
-    return RnaSecondaryStructureRecord(sequence=sequence, dot_bracket=dot_bracket, id=record_id)
-
-
-def read_st(path: str | Path) -> BpRnaRecord:
-    r"""Parse a .st/.sta file and return a single bpRNA record."""
-
-    path = Path(path)
+def _read_st_record(path: Path) -> tuple[dict[str, str], RnaSecondaryStructureRecord, list[str]]:
     lines = _read_lines(path, drop_comments=False)
     if not lines:
         raise InvalidStructureFile(f"No .st records found in {path!s}")
 
     headers: Dict[str, str] = {}
     idx = 0
-    while idx < len(lines):
-        line = lines[idx].strip()
-        if not line:
-            idx += 1
-            continue
-        if not line.startswith("#"):
-            break
-        header = line[1:]
-        if ":" in header:
-            key, value = header.split(":", 1)
-            key = key.strip().lower().replace(" ", "")
-            headers[key] = value.strip()
+    while idx < len(lines) and lines[idx].startswith("#"):
+        key, separator, value = lines[idx][1:].partition(":")
+        if separator:
+            headers[key.strip().lower().replace(" ", "")] = value.strip()
         idx += 1
-    if idx + 3 >= len(lines):
+    if idx + 1 >= len(lines):
         raise InvalidStructureFile(f"Incomplete .st record in {path!s}")
 
-    sequence = lines[idx].strip()
-    dot_bracket = lines[idx + 1].strip()
-    structure_array = lines[idx + 2].strip()
-    knot_array = lines[idx + 3].strip()
-    idx += 4
-
+    sequence, dot_bracket = lines[idx : idx + 2]
     if len(sequence) != len(dot_bracket):
         raise InvalidStructureFile(f"Sequence and dot-bracket lengths differ in {path!s}")
+    record_id = headers.get("id") or headers.get("name") or None
+    record = RnaSecondaryStructureRecord(sequence, dot_bracket, id=record_id)
+    return headers, record, lines[idx + 2 :]
+
+
+def read_rna_secondary_structure_st(path: str | Path) -> RnaSecondaryStructureRecord:
+    r"""Parse sequence and dot-bracket data from a bpRNA .st/.sta file."""
+
+    _, record, _ = _read_st_record(Path(path))
+    return record
+
+
+def read_st(path: str | Path) -> BpRnaRecord:
+    r"""Parse a .st/.sta file and return a single bpRNA record."""
+
+    headers, record, lines = _read_st_record(Path(path))
+    if len(lines) < 2:
+        raise InvalidStructureFile(f"Incomplete .st record in {path!s}")
+    sequence = record.sequence
+    structure_array, knot_array = lines[:2]
     if len(sequence) != len(structure_array):
         raise InvalidStructureFile(f"Sequence and structure array lengths differ in {path!s}")
     if len(sequence) != len(knot_array):
@@ -347,9 +261,7 @@ def read_st(path: str | Path) -> BpRnaRecord:
             page_number = None
 
     structure_types: Dict[str, List[str]] = {}
-    for line in lines[idx:]:
-        if not line.strip():
-            continue
+    for line in lines[2:]:
         if line.startswith("#"):
             lowered = line.lower()
             if lowered.startswith("#id:") or lowered.startswith("#name:"):
@@ -360,8 +272,8 @@ def read_st(path: str | Path) -> BpRnaRecord:
 
     return BpRnaRecord(
         sequence=sequence,
-        dot_bracket=dot_bracket,
-        id=headers.get("id") or headers.get("name"),
+        dot_bracket=record.dot_bracket,
+        id=record.id,
         page_number=page_number,
         structure_array=structure_array,
         knot_array=knot_array,
@@ -369,35 +281,29 @@ def read_st(path: str | Path) -> BpRnaRecord:
     )
 
 
-def write_st(record: BpRnaRecord | RnaSecondaryStructureRecord, path: str | Path, **_: object) -> Path:
+def write_st(record: RnaSecondaryStructureRecord, path: str | Path) -> Path:
     r"""Write a .st/.sta file for a single bpRNA record."""
 
-    if not isinstance(record, (BpRnaRecord, RnaSecondaryStructureRecord)):
-        raise TypeError("record must be a RnaSecondaryStructureRecord or BpRnaRecord")
-    if isinstance(record, RnaSecondaryStructureRecord) and not isinstance(record, BpRnaRecord):
+    if not isinstance(record, RnaSecondaryStructureRecord):
+        raise TypeError("record must be a RnaSecondaryStructureRecord")
+    if isinstance(record, BpRnaRecord):
+        notations.dot_bracket_to_pairs(record.dot_bracket)
+    else:
         record = BpRnaRecord.from_rna_secondary_structure_record(record)
     path = Path(path)
-    with path.open("w") as fh:
-        id = record.id or path.stem
-        pairs = notations.dot_bracket_to_pairs(record.dot_bracket)
-        dot_bracket = notations.pairs_to_dot_bracket(pairs, length=len(record), unsafe=True)
-        page_number = record.page_number if record.page_number is not None else 1
-
-        fh.write(f"#Name: {id}\n")
-        fh.write(f"#Length: {len(record)}\n")
-        fh.write(f"#PageNumber: {page_number}\n")
-        fh.write(f"{record.sequence}\n")
-        fh.write(f"{dot_bracket}\n")
-        fh.write(f"{record.structure_array}\n")
-        fh.write(f"{record.knot_array}\n")
-
-        for key in STRUCTURE_TYPE_KEYS:
-            for item in record.structure_types.get(key, []):
-                fh.write(_ensure_newline(item))
-        extra_keys = sorted(k for k in record.structure_types if k not in STRUCTURE_TYPE_KEYS)
-        for key in extra_keys:
-            for item in record.structure_types.get(key, []):
-                fh.write(_ensure_newline(item))
+    lines = [
+        f"#Name: {record.id or path.stem}\n",
+        f"#Length: {len(record)}\n",
+        f"#PageNumber: {_count_bracket_tiers(record.dot_bracket)}\n",
+        f"{record.sequence}\n",
+        f"{record.dot_bracket}\n",
+        f"{record.structure_array}\n",
+        f"{record.knot_array}\n",
+    ]
+    extra_keys = sorted(record.structure_types.keys() - STRUCTURE_TYPE_KEYS)
+    for key in (*STRUCTURE_TYPE_KEYS, *extra_keys):
+        lines.extend(_ensure_newline(item) for item in record.structure_types.get(key, []))
+    path.write_text("".join(lines))
     return path
 
 
@@ -415,18 +321,16 @@ def _read_lines(path: str | Path, *, drop_comments: bool) -> List[str]:
     return lines
 
 
-def _pair_index_from_pairs(pairs: np.ndarray, length: int) -> List[int]:
-    pair_index = [-1] * length
-    for i, j in pairs.tolist():
-        if i == j:
-            continue
-        if i < 0 or j < 0 or i >= length or j >= length:
+def _pair_indices(record: RnaSecondaryStructureRecord) -> list[int]:
+    """Return one-based CT/BPSEQ partner indices, with zero for unpaired bases."""
+
+    partners = [0] * len(record)
+    for i, j in notations.dot_bracket_to_pairs(record.dot_bracket).tolist():
+        if j >= len(partners):
             raise InvalidStructureFile("Pair indices out of bounds")
-        if pair_index[i] not in (-1, j) or pair_index[j] not in (-1, i):
-            raise InvalidStructureFile("Conflicting base pairs found")
-        pair_index[i] = j
-        pair_index[j] = i
-    return pair_index
+        partners[i] = j + 1
+        partners[j] = i + 1
+    return partners
 
 
 def _st_line_key(line: str) -> str:
@@ -441,8 +345,6 @@ def _st_line_key(line: str) -> str:
         return "PK"
     if token.startswith("NCBP"):
         return "NCBP"
-    if token.startswith("SEGMENTS"):
-        return "SEGMENTS"
     if token and token[0] in {"S", "H", "B", "I", "M", "X", "E"}:
         return token[0]
     return "UNKNOWN"
@@ -450,14 +352,6 @@ def _st_line_key(line: str) -> str:
 
 def _ensure_newline(line: str) -> str:
     return line if line.endswith("\n") else f"{line}\n"
-
-
-def _auto_annotate(record: RnaSecondaryStructureRecord) -> tuple[str, str]:
-    from ..utils.rna.secondary_structure.bprna import annotate
-    from ..utils.rna.secondary_structure.topology import RnaSecondaryStructureTopology
-
-    structure = RnaSecondaryStructureTopology(record.sequence, record.dot_bracket)
-    return annotate(structure)
 
 
 def _count_bracket_tiers(dot_bracket: str) -> int:

@@ -19,6 +19,8 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://multimolecule.danling.org/about/license-faq>.
 
+import pytest
+
 from multimolecule import io
 
 
@@ -64,3 +66,11 @@ def test_fasta_extension_aliases(tmp_path) -> None:
     out = io.load(path)
     assert out.sequence == record.sequence
     assert out.id == record.id
+
+
+def test_invalid_record_preserves_file(tmp_path) -> None:
+    path = tmp_path / "multi.fasta"
+    path.write_text(">old\nAU\n")
+    with pytest.raises(TypeError):
+        io.write_fasta_records([io.SequenceRecord("CG"), "invalid"], path)
+    assert path.read_text() == ">old\nAU\n"

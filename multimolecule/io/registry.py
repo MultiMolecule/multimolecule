@@ -42,7 +42,7 @@ from .rna_secondary_structure import (
 SUPPORTED = DBN + BPSEQ + FASTA + ST + CT
 
 
-def save(record, path: str | Path, format: str | None = None, **kwargs) -> Path:
+def save(record, path: str | Path, format: str | None = None) -> Path:
     r"""Save a structure file, dispatching by extension or explicit format."""
 
     path = Path(path)
@@ -54,7 +54,7 @@ def save(record, path: str | Path, format: str | None = None, **kwargs) -> Path:
     if format in FASTA:
         return write_fasta(record, path)
     if format in ST:
-        return write_st(record, path, **kwargs)
+        return write_st(record, path)
     if format in CT:
         return write_ct(record, path)
     raise ValueError(f"Trying to save {path!r} with unsupported extension={format!r}")
