@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-import random
 from typing import List, Sequence
 
 import torch
@@ -43,10 +42,7 @@ def convert_word_embeddings(
     if vocab_mapping is None:
         raise ValueError("vocab_mapping must be provided to convert the embeddings.")
 
-    if seed is not None:
-        random.seed(seed)
-        torch.manual_seed(seed)
-
+    generators: dict[torch.device, torch.Generator] = {}
     new_embeddings = []
     # Initialize the new embeddings
     for embeddings in old_embeddings:
@@ -56,11 +52,14 @@ def convert_word_embeddings(
         if embeddings.ndim == 1:  # Bias
             new_embeddings.append(embeddings.new_zeros(len(new_vocab)))
         else:
+            if seed is not None and not embeddings.is_meta and embeddings.device not in generators:
+                generators[embeddings.device] = torch.Generator(device=embeddings.device).manual_seed(seed)
             new_embeddings.append(
                 torch.normal(
                     size=(len(new_vocab), *shape[1:]),
                     mean=mean,
                     std=std,
+                    generator=generators.get(embeddings.device),
                     dtype=embeddings.dtype,
                     device=embeddings.device,
                 )

@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from itertools import product
-from typing import Sequence, Tuple
+from typing import Callable, Sequence, Tuple
 
 
 class Alphabet:
@@ -35,12 +35,16 @@ class Alphabet:
 
     def __init__(
         self,
-        tokens: Sequence[str],
+        tokens: Alphabet | Sequence[str],
         prepend_tokens: Tuple[str, ...] | None = None,
         append_tokens: Tuple[str, ...] | None = None,
         nmers: int = 1,
     ):
         if isinstance(tokens, Alphabet):
+            if prepend_tokens is None:
+                prepend_tokens = tokens.prepend_tokens
+            if append_tokens is None:
+                append_tokens = tokens.append_tokens
             tokens = tokens.tokens
         self.tokens = tuple(tokens)
         if prepend_tokens is not None:
@@ -78,6 +82,29 @@ class Alphabet:
         return ", ".join(repr_parts)
 
 
+def is_marked_token(token: str) -> bool:
+    # Standalone '<' and '[' are dot-bracket symbols.
+    return len(token) > 1 and token.startswith(("<", "["))
+
+
+def resolve_alphabet(
+    alphabet: Alphabet | Sequence[str] | None, nmers: int | None, codon: bool, get_alphabet: Callable[..., Alphabet]
+) -> Tuple[Alphabet, int]:
+    if codon:
+        if nmers not in (None, 1, 3):
+            raise ValueError("nmers must be 1 or 3 when codon=True.")
+        nmers = 3
+    elif nmers is None:
+        nmers = alphabet.nmers if isinstance(alphabet, Alphabet) else 1
+
+    # An explicit vocabulary may already contain the k-mers in checkpoint order.
+    if not isinstance(alphabet, Alphabet) or (
+        alphabet.nmers != nmers and all(len(token) == 1 or is_marked_token(token) for token in alphabet.tokens)
+    ):
+        alphabet = get_alphabet(alphabet, nmers=nmers)
+    return alphabet, nmers
+
+
 def generate_kmer_vocabulary(vocabulary: Tuple[str, ...], nmers: int = 1) -> Tuple[str, ...]:
     """
     Generates a kmer vocabulary given an original vocabulary and the size of kmer.
@@ -95,7 +122,7 @@ def generate_kmer_vocabulary(vocabulary: Tuple[str, ...], nmers: int = 1) -> Tup
 
     special_tokens, tokens = [], []
     for token in vocabulary:
-        if token.startswith("<") or token.startswith("["):
+        if is_marked_token(token):
             special_tokens.append(token)
         else:
             tokens.append(token)

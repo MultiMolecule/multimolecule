@@ -31,30 +31,29 @@ from typing import List, Tuple
 
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from .alphabet import Alphabet
+from .alphabet import Alphabet, is_marked_token
 
 VOCAB_FILES_NAMES = {"vocab_file": "vocab.txt"}
 
 
 class Tokenizer(PreTrainedTokenizer):
     """
-    Constructs a Base tokenizer.
+    Tokenize sequences using an explicit vocabulary. Supply `alphabet` or `vocab_file`.
 
     Args:
-        alphabet: List of tokens or an Alphabet object to use in tokenization.
-            Either alphabet or vocab_file must be specified.
-        bos_token: A special token representing the beginning of a sequence.
-        cls_token: A special token representing the classification token.
-        pad_token: A special token representing padding.
-        eos_token: A special token representing the end of a sequence.
-        sep_token: A special token representing the separator token.
-        unk_token: A special token representing unknown tokens.
-        mask_token: A special token representing the mask token.
-        null_token: A special token representing the null token.
-        additional_special_tokens: Additional special tokens to add to the vocabulary.
-        do_upper_case: Whether to convert input to uppercase.
-        vocab_file: Path to a vocabulary file.
-            Either alphabet or vocab_file must be specified.
+        alphabet: Ordered list of tokens or an `Alphabet` object.
+        vocab_file: Vocabulary file with one token per line. Takes precedence over `alphabet`.
+            Specify special tokens explicitly if a bare name such as `UNK` can also be a k-mer.
+        bos_token: Start-of-sequence token.
+        cls_token: Classification token.
+        pad_token: Padding token.
+        eos_token: End-of-sequence token.
+        sep_token: Separator between sequences.
+        unk_token: Token for unknown symbols.
+        mask_token: Masked position token.
+        null_token: Null placeholder.
+        additional_special_tokens: Extra special tokens to add to the vocabulary.
+        do_upper_case: Convert the sequence to uppercase before tokenization.
 
     Examples:
         >>> from multimolecule.tokenisers import Tokenizer
@@ -109,6 +108,13 @@ class Tokenizer(PreTrainedTokenizer):
 
         self._id_to_token: OrderedDict[int, str] = OrderedDict(enumerate(alphabet))
         self._token_to_id: OrderedDict[str, int] = OrderedDict({tok: ind for ind, tok in enumerate(alphabet)})
+        if len(self._id_to_token) != len(self._token_to_id):
+            raise ValueError("Vocabulary tokens must be unique.")
+
+        # Generated k-mers can themselves spell UNK or MASK.
+        if isinstance(alphabet, Alphabet) and alphabet.nmers > 1:
+            markers = filter(is_marked_token, alphabet.tokens)
+            alphabet = [*alphabet.prepend_tokens, *markers, *alphabet.append_tokens]
 
         if cls_token is ...:
             cls_token = self.identify_special_token(alphabet, "cls")
@@ -128,7 +134,7 @@ class Tokenizer(PreTrainedTokenizer):
             null_token = self.identify_special_token(alphabet, "null")
         if additional_special_tokens is None:
             additional_special_tokens = []
-        if null_token in alphabet and null_token not in additional_special_tokens:  # type: ignore[operator]
+        if null_token in self._token_to_id and null_token not in additional_special_tokens:
             additional_special_tokens = list(additional_special_tokens)
             additional_special_tokens.append(null_token)
 
@@ -140,18 +146,11 @@ class Tokenizer(PreTrainedTokenizer):
             sep_token=sep_token,
             unk_token=unk_token,
             mask_token=mask_token,
+            do_upper_case=do_upper_case,
             additional_special_tokens=additional_special_tokens,
             **kwargs,
         )
         self.do_upper_case = do_upper_case
-        self._id_to_token.update(self.added_tokens_decoder)
-        self._token_to_id.update(self.added_tokens_encoder)
-
-        # TODO, all the tokens are added? But they are also part of the vocab... bit strange.
-        # none of them are special, but they all need special splitting.
-
-        # self.unique_no_split_tokens = self.all_tokens
-        # self._update_trie(self.unique_no_split_tokens)
 
     def _tokenize(self, text: str, **kwargs):
         if self.do_upper_case:
@@ -171,46 +170,39 @@ class Tokenizer(PreTrainedTokenizer):
         return token
 
     def token_to_id(self, token: str) -> int:
-        return self._convert_token_to_id(token)
+        return self.convert_tokens_to_ids(token)
 
     def id_to_token(self, index: int) -> str:
-        return self._convert_id_to_token(index)
+        return self.convert_ids_to_tokens(int(index))
 
     def build_inputs_with_special_tokens(
         self, token_ids_0: List[int], token_ids_1: List[int] | None = None
     ) -> List[int]:
-        bos = [self.bos_token_id]  # points to cls
-        sep = [self.sep_token_id]  # points to eos
-        eos = [self.eos_token_id]  # eos is eos
-        if token_ids_1 is None:
-            if self.bos_token_id is None:
-                if self.eos_token_id is None:
-                    return token_ids_0
-                return token_ids_0 + eos
-            if self.eos_token_id is None:
-                return bos + token_ids_0
-            return bos + token_ids_0 + eos
-        if self.eos_token_id is None:
-            raise ValueError("Cannot tokenize multiple sequences when EOS token is not set!")
-        return bos + token_ids_0 + sep + token_ids_1 + eos
+        return self._format_inputs(token_ids_0, token_ids_1, mask=False)
+
+    def _format_inputs(self, first: List[int], second: List[int] | None, *, mask: bool) -> List[int]:
+        def special(token_id: int | None) -> List[int]:
+            return [] if token_id is None else [1 if mask else token_id]
+
+        output = special(self.bos_token_id)
+        output.extend([0] * len(first) if mask else first)
+        if second is not None:
+            output.extend(special(self.sep_token_id))
+            output.extend([0] * len(second) if mask else second)
+        output.extend(special(self.eos_token_id))
+        return output
 
     def get_special_tokens_mask(
         self, token_ids_0: List[int], token_ids_1: List[int] | None = None, already_has_special_tokens: bool = False
     ) -> List[int]:
         """
-        Retrieves sequence ids from a token list that has no special tokens added. This method is called when adding
-        special tokens using the tokenizer `prepare_for_model` or `encode_plus` methods.
+        Return 1 for special tokens and 0 for sequence tokens.
 
         Args:
-            token_ids_0 (`List[int]`):
-                List of ids of the first sequence.
-            token_ids_1 (`List[int]`, *optional*):
-                List of ids of the second sequence.
-            already_has_special_tokens (`bool`, *optional*, defaults to `False`):
-                Whether or not the token list is already formatted with special tokens for the model.
-
-        Returns:
-            A list of integers in the range [0, 1]: 1 for a special token, 0 for a sequence token.
+            token_ids_0: Token IDs of the first sequence.
+            token_ids_1: Optional token IDs of the second sequence.
+            already_has_special_tokens: If true, `token_ids_0` is the complete formatted input.
+                Otherwise the mask includes the special tokens added during formatting.
         """
         if already_has_special_tokens:
             if token_ids_1 is not None:
@@ -220,16 +212,7 @@ class Tokenizer(PreTrainedTokenizer):
                 )
 
             return [1 if token in self.all_special_ids else 0 for token in token_ids_0]
-        mask = [0] * len(token_ids_0)
-        if self.bos_token_id is not None:
-            mask = [1] + mask
-        if self.sep_token_id is not None:
-            mask += [1]
-        if token_ids_1 is not None:
-            mask += [0] * len(token_ids_1)
-            if self.eos_token_id is not None:
-                mask += [1]
-        return mask
+        return self._format_inputs(token_ids_0, token_ids_1, mask=True)
 
     @staticmethod
     def load_vocabulary(vocab_file: str | Path) -> List[str]:
@@ -250,14 +233,18 @@ class Tokenizer(PreTrainedTokenizer):
             return tokens[0]
         if len(tokens) == 0:
             return None
+        # A vocabulary file stores the generated k-mers alongside the special tokens.
+        marked = [t for t in tokens if t.lower() in (f"<{token}>", f"[{token}]")]
+        if len(marked) == 1:
+            return marked[0]
         raise ValueError(f"Token {token} is ambiguous, could be {tokens}")
 
-    def get_vocab(self):
-        return dict(self.vocab, **self.added_tokens_encoder)
+    def get_vocab(self) -> OrderedDict[str, int]:
+        return self._token_to_id | self.added_tokens_encoder
 
     @property
     def vocab(self) -> OrderedDict[str, int]:
-        return self._token_to_id.copy()
+        return self.get_vocab()
 
     @property
     def all_tokens(self) -> List[str]:

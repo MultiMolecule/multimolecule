@@ -24,15 +24,11 @@ from __future__ import annotations
 
 from typing import List
 
-import torch
-
 from ..alphabet import Alphabet
 from ..utils import SPECIAL_TOKENS_MAP
 
-torch.manual_seed(1016)
 
-
-def get_alphabet(alphabet: List[str] | str | None = None, nmers: int = 1, **kwargs) -> Alphabet:
+def get_alphabet(alphabet: Alphabet | List[str] | str | None = None, nmers: int = 1, **kwargs) -> Alphabet:
     if alphabet is None:
         alphabet = STANDARD_ALPHABET if nmers <= 1 else STREAMLINE_ALPHABET
     elif isinstance(alphabet, str):
@@ -45,11 +41,9 @@ def get_special_tokens_map():
 
 
 def get_tokenizer_config(add_special_tokens: bool = False):
-    config = TOKENIZER_CONFIG
+    config = TOKENIZER_CONFIG.copy()
     if add_special_tokens:
-        config.setdefault("added_tokens_decoder", {})
-        for i, v in enumerate(SPECIAL_TOKENS_MAP.values()):
-            config["added_tokens_decoder"][str(i)] = v  # type: ignore[index]
+        config["added_tokens_decoder"] = {str(i): token for i, token in enumerate(SPECIAL_TOKENS_MAP.values())}
     return config
 
 
@@ -69,6 +63,6 @@ ALPHABETS = {
 }
 
 TOKENIZER_CONFIG = {
-    "tokenizer_class": "SecondaryStructureTokenizer",
+    "tokenizer_class": "DotBracketTokenizer",
     "clean_up_tokenization_spaces": True,
 }

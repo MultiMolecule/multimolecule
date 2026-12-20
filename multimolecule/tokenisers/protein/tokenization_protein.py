@@ -31,18 +31,12 @@ from .utils import get_alphabet
 
 class ProteinTokenizer(Tokenizer):
     """
-    Tokenizer for Protein sequences.
+    Tokenizer for protein sequences.
 
     Args:
-        alphabet: alphabet to use for tokenization.
-
-            - If is `None`, the standard RNA alphabet will be used.
-            - If is a `string`, it should correspond to the name of a predefined alphabet. The options include
-                + `standard`
-                + `iupac`
-                + `streamline`
-            - If is an alphabet or a list of characters, that specific alphabet will be used.
-        do_upper_case: Whether to convert input to uppercase.
+        alphabet: An `Alphabet`, a symbol list, or a preset (`standard`, `iupac`, `streamline`, or `amino_acid`).
+            Defaults to `standard`.
+        do_upper_case: Convert the sequence to uppercase before tokenization.
 
     Examples:
         >>> from multimolecule import ProteinTokenizer
@@ -53,6 +47,11 @@ class ProteinTokenizer(Tokenizer):
         [1, 0, 1, 2, 3, 4, 5, 32, 33, 34, 35, 36, 2]
         >>> tokenizer('manlgcwmlv')["input_ids"]
         [1, 16, 6, 17, 15, 11, 7, 24, 16, 15, 23, 2]
+
+        >>> tokenizer = ProteinTokenizer("amino_acid")
+        >>> ids = tokenizer("ACDEFGHIKLMNPQRSTVWY", add_special_tokens=False)["input_ids"]
+        >>> tokenizer.decode(ids).replace(" ", "")
+        'ACDEFGHIKLMNPQRSTVWY'
     """
 
     model_input_names = ["input_ids", "attention_mask"]
@@ -72,8 +71,3 @@ class ProteinTokenizer(Tokenizer):
             do_upper_case=do_upper_case,
             **kwargs,
         )
-
-    def _tokenize(self, text: str, **kwargs):
-        if self.do_upper_case:
-            text = text.upper()
-        return list(text)

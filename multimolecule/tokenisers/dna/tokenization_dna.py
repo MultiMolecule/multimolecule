@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from typing import List, Tuple
 
-from ..alphabet import Alphabet
+from ..alphabet import Alphabet, resolve_alphabet
 from ..tokenization_utils import Tokenizer
 from .utils import get_alphabet
 
@@ -34,19 +34,12 @@ class DnaTokenizer(Tokenizer):
     Tokenizer for DNA sequences.
 
     Args:
-        alphabet: alphabet to use for tokenization.
-
-            - If is `None`, the standard DNA alphabet will be used.
-            - If is a `string`, it should correspond to the name of a predefined alphabet. The options include
-                + `standard`
-                + `iupac`
-                + `streamline`
-                + `nucleobase`
-            - If is an alphabet or a list of characters, that specific alphabet will be used.
-        nmers: Size of kmer to tokenize.
-        codon: Whether to tokenize into codons.
-        replace_U_with_T: Whether to replace U with T.
-        do_upper_case: Whether to convert input to uppercase.
+        alphabet: An `Alphabet`, a symbol list, or a preset (`standard`, `iupac`, `streamline`, or `nucleobase`).
+            Defaults to `standard` for single symbols and `streamline` for k-mers and codons.
+        nmers: Number of symbols in each overlapping k-mer. Defaults to the supplied alphabet's width or one.
+        codon: Split the sequence into non-overlapping triplets. The length must be a multiple of three.
+        replace_U_with_T: Convert U to T before tokenization.
+        do_upper_case: Convert the sequence to uppercase before tokenization.
 
     Examples:
         >>> from multimolecule import DnaTokenizer
@@ -76,19 +69,14 @@ class DnaTokenizer(Tokenizer):
     def __init__(
         self,
         alphabet: Alphabet | str | List[str] | None = None,
-        nmers: int = 1,
+        nmers: int | None = None,
         codon: bool = False,
         replace_U_with_T: bool = True,
         do_upper_case: bool = True,
         additional_special_tokens: List | Tuple | None = None,
         **kwargs,
     ):
-        if codon and (nmers > 1 and nmers != 3):
-            raise ValueError("Codon and nmers cannot be used together.")
-        if codon:
-            nmers = 3  # set to 3 to get correct vocab
-        if not isinstance(alphabet, Alphabet):
-            alphabet = get_alphabet(alphabet, nmers=nmers)
+        alphabet, nmers = resolve_alphabet(alphabet, nmers, codon, get_alphabet)
         super().__init__(
             alphabet=alphabet,
             nmers=nmers,

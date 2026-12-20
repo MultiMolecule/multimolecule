@@ -1,3 +1,5 @@
+import random
+
 import pytest
 import torch
 
@@ -19,3 +21,19 @@ def test_convert_word_embeddings_preserves_source_values(dtype, device):
         assert target.device == source.device
         torch.testing.assert_close(target[:2], source.flip(0), rtol=0, atol=0)
         torch.testing.assert_close(target[2], source.mean(0))
+
+
+def test_missing_mapping():
+    with pytest.raises(ValueError, match="vocab_mapping"):
+        convert_word_embeddings(torch.ones(1, 8), old_vocab=["A"], new_vocab=["A", "B"])
+
+
+def test_seeded_conversion_preserves_rng():
+    source = torch.ones(1, 8)
+    python_state = random.getstate()
+    torch_state = torch.get_rng_state()
+    first = convert_word_embeddings(source, old_vocab=["A"], new_vocab=["A", "B"], vocab_mapping={}, seed=42)
+    second = convert_word_embeddings(source, old_vocab=["A"], new_vocab=["A", "B"], vocab_mapping={}, seed=42)
+    torch.testing.assert_close(first, second)
+    assert random.getstate() == python_state
+    assert torch.equal(torch.get_rng_state(), torch_state)
