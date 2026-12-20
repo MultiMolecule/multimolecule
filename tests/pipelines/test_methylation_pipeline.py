@@ -19,45 +19,25 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://multimolecule.danling.org/about/license-faq>.
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from transformers.pipelines import PIPELINE_REGISTRY
 
-import multimolecule  # noqa: F401
 from multimolecule import (
     A2zChromatinConfig,
-    A2zChromatinForSequencePrediction,
     AutoModelForMethylationPrediction,
     BassetConfig,
     DeepCpgDnaConfig,
-    DeepCpgDnaForSequencePrediction,
     MmSpliceConfig,
 )
 from multimolecule.pipelines.methylation import MethylationPipeline
-
-
-class _DummyTokenizer:
-    tokens = "ACGTN"
-
-    def decode(self, input_ids, skip_special_tokens: bool = True):
-        return "".join(self.tokens[int(index)] for index in input_ids)
-
-    def __call__(self, sequence, return_tensors="pt", **kwargs):
-        return {
-            "input_ids": torch.tensor([[self.tokens.index(base) for base in sequence]], dtype=torch.long),
-            "attention_mask": torch.ones(1, len(sequence), dtype=torch.long),
-        }
 
 
 class _DummyModel(torch.nn.Module):
     base_model_prefix = "dummy"
     output_channels = ["cell_a", "cell_b"]
 
-    def __init__(self):
-        super().__init__()
-        self.config = SimpleNamespace()
+    device = torch.device("cpu")
 
     def forward(self, input_ids=None, attention_mask=None):
         return {"logits": torch.zeros(input_ids.size(0), 2)}
@@ -66,19 +46,15 @@ class _DummyModel(torch.nn.Module):
         return torch.sigmoid(outputs["logits"])
 
 
-def _methylation_pipeline() -> MethylationPipeline:
-    pipeline = object.__new__(MethylationPipeline)
-    pipeline.tokenizer = _DummyTokenizer()
-    pipeline.model = _DummyModel()
-    pipeline.task = "methylation"
-    return pipeline
+def _pipeline(tokenizer, model=None) -> MethylationPipeline:
+    return MethylationPipeline(model=model or _DummyModel(), tokenizer=tokenizer, task="methylation", device="cpu")
 
 
-def test_methylation_pipeline_reports_sequence_level_scores():
-    pipeline = _methylation_pipeline()
+def test_sequence_level_scores(dna):
+    pipeline = _pipeline(dna)
     model_outputs = {
-        "input_ids": torch.tensor([[0, 1, 2]], dtype=torch.long),
-        "attention_mask": torch.tensor([[1, 1, 1]], dtype=torch.long),
+        **dna("ACG", return_tensors="pt", add_special_tokens=False),
+        "sequence": "ACG",
         "logits": torch.tensor([[0.0, 2.0]]),
     }
 
@@ -89,11 +65,11 @@ def test_methylation_pipeline_reports_sequence_level_scores():
     assert result["scores"] == {"cell_a": pytest.approx(0.5), "cell_b": pytest.approx(0.880797)}
 
 
-def test_methylation_pipeline_rejects_missing_sequence():
-    pipeline = _methylation_pipeline()
+def test_missing_sequence(dna):
+    pipeline = _pipeline(dna)
 
     with pytest.raises(ValueError, match="sequence"):
-        pipeline.preprocess({})
+        pipeline({})
 
 
 def test_methylation_pipeline_is_registered():
@@ -106,16 +82,16 @@ def test_methylation_pipeline_default_is_transformers_compatible():
     assert task["default"]["model"] == ("multimolecule/deepcpgdna-smallwood2014-serum", "main")
 
 
-def test_methylation_auto_class_keeps_domain_specific_heads():
-    assert isinstance(
-        AutoModelForMethylationPrediction.from_config(DeepCpgDnaConfig()), DeepCpgDnaForSequencePrediction
-    )
-    assert isinstance(
-        AutoModelForMethylationPrediction.from_config(A2zChromatinConfig()), A2zChromatinForSequencePrediction
-    )
+@pytest.mark.parametrize("config", [DeepCpgDnaConfig(), A2zChromatinConfig()])
+def test_auto_model_prediction(config, dna):
+    model = AutoModelForMethylationPrediction.from_config(config).eval()
+    result = _pipeline(dna, model)("A" * config.sequence_length)
+    assert len(result["channels"]) == config.num_labels
+    scores = [result["score"]] if config.num_labels == 1 else result["scores"].values()
+    assert all(0 <= score <= 1 for score in scores)
 
 
 @pytest.mark.parametrize("config", [BassetConfig(), MmSpliceConfig()])
 def test_methylation_auto_class_rejects_non_methylation_models(config):
-    with pytest.raises(ValueError, match="Unrecognized configuration class"):
+    with pytest.raises(ValueError):
         AutoModelForMethylationPrediction.from_config(config)

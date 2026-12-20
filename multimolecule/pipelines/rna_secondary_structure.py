@@ -29,6 +29,8 @@ from transformers.pipelines.base import GenericTensor, Pipeline, PipelineExcepti
 
 from multimolecule.utils import contact_map_to_dot_bracket
 
+from ._utils import check_threshold, output_sequences, prepare_sequence_inputs, tokenize_sequence
+
 Matching = Literal["greedy", "blossom"]
 
 
@@ -44,8 +46,8 @@ class RnaSecondaryStructurePipeline(Pipeline):
 
     >>> predictor = pipeline("rna-secondary-structure", model="multimolecule/ernierna-ss")
     >>> output = predictor("UAGCUUAUCAGACUGAUGUUG")
-    >>> output["secondary_structure"]
-    '.....................'
+    >>> output["secondary_structure"]  # doctest: -ELLIPSIS
+    '.(.................).'
 
     ```
 
@@ -66,30 +68,31 @@ class RnaSecondaryStructurePipeline(Pipeline):
     def preprocess(
         self, inputs, return_tensors=None, tokenizer_kwargs=None, **preprocess_parameters
     ) -> Dict[str, GenericTensor]:
-        if return_tensors is None:
-            return_tensors = "pt"
-        if tokenizer_kwargs is None:
-            tokenizer_kwargs = {}
-
-        model_inputs = self.tokenizer(inputs, return_tensors=return_tensors, **tokenizer_kwargs)
-        return model_inputs
+        return tokenize_sequence(self.tokenizer, inputs, return_tensors, tokenizer_kwargs, add_special_tokens=True)
 
     def _forward(self, model_inputs):
-        model_outputs = self.model(**model_inputs)
+        sequence_mask = prepare_sequence_inputs(model_inputs)
+        sequence = model_inputs.pop("sequence")
+        # Transformers splits every returned field by sample, but attention tuples are indexed by layer.
+        outputs = self.model(**model_inputs)
+        model_outputs = {
+            key: outputs[key] for key in ("contact_map", "logits_ss", "logits") if outputs.get(key) is not None
+        }
         model_outputs["input_ids"] = model_inputs["input_ids"]
+        model_outputs["sequence"] = sequence
         model_outputs["attention_mask"] = model_inputs.get("attention_mask")
+        model_outputs["sequence_mask"] = sequence_mask
 
         if len(model_inputs["input_ids"]) > 1 and not getattr(self.model, "supports_batch_process", False):
             warn(
-                "The pipeline received a batch of sequences as input.\n"
-                "This RNA secondary-structure model does not declare batch-processing support.\n"
-                "The results may be less reliable in batch processing.\n",
+                "This model does not declare support for batched predictions.",
                 RuntimeWarning,
+                stacklevel=2,
             )
         return model_outputs
 
     def _postprocess(self, logits: GenericTensor) -> GenericTensor:
-        """Convert pre-activation pairing `logits` to a [0, 1] contact map: mask the diagonal, then sigmoid.
+        """Convert pre-activation pairing `logits` to a [0, 1] contact map: apply sigmoid and clear the diagonal.
 
         Applied only to `logits`/`logits_ss` outputs; `contact_map` outputs are already post-sigmoid.
         """
@@ -100,8 +103,7 @@ class RnaSecondaryStructurePipeline(Pipeline):
                 "Expected a 2D contact map of shape (L, L) or a 3D tensor of shape (L, L, 1), "
                 f"but got shape {tuple(logits.shape)}."
             )
-        logits.fill_diagonal_(torch.finfo(logits.dtype).min)
-        return logits.sigmoid()
+        return logits.sigmoid().fill_diagonal_(0)
 
     def postprocess(
         self,
@@ -119,6 +121,7 @@ class RnaSecondaryStructurePipeline(Pipeline):
         matching = cast(Matching, matching)
 
         input_ids = model_outputs["input_ids"]
+        attention_mask = model_outputs.get("attention_mask")
         # Output contract for RNA secondary-structure models:
         #   * `contact_map` (and whatever `model.postprocess` returns) is already in probability space [0, 1]
         #     and is used as-is;
@@ -127,7 +130,7 @@ class RnaSecondaryStructurePipeline(Pipeline):
             outputs = self.model.postprocess(
                 outputs=model_outputs,
                 input_ids=input_ids,
-                attention_mask=model_outputs.get("attention_mask"),
+                attention_mask=attention_mask,
                 threshold=threshold,
             )
             is_logits = False
@@ -149,22 +152,17 @@ class RnaSecondaryStructurePipeline(Pipeline):
         if outputs.ndim == 4 and outputs.shape[-1] == 1:
             outputs = outputs.squeeze(-1)
 
-        if len(input_ids) == 1:
-            sequence = self.tokenizer.decode(input_ids.squeeze(0), skip_special_tokens=True).replace(" ", "")
-            contact_map = outputs.squeeze(0)
-            contact_map = contact_map[: len(sequence), : len(sequence)]
-            if is_logits:
-                contact_map = self._postprocess(contact_map)
-            dot_bracket = contact_map_to_dot_bracket(contact_map, unsafe=True, threshold=threshold, matching=matching)
-            ret = {"sequence": sequence, "secondary_structure": dot_bracket}
-            if output_contact_map:
-                ret["contact_map"] = contact_map.detach().cpu().numpy()
-            return ret
-
-        sequences = [i.replace(" ", "") for i in self.tokenizer.batch_decode(input_ids, skip_special_tokens=True)]
+        if len(input_ids) == 1 and (outputs.ndim == 2 or len(outputs) != 1):
+            outputs = (outputs,)
+        sequences = output_sequences(model_outputs["sequence"])
         results = []
-        for sequence, contact_map in zip(sequences, outputs):
-            contact_map = contact_map[: len(sequence), : len(sequence)]
+        for i, (sequence, contact_map) in enumerate(zip(sequences, outputs)):
+            left_padding = (
+                not attention_mask[i, 0] if attention_mask is not None else self.tokenizer.padding_side == "left"
+            )
+            start = contact_map.size(0) - len(sequence) if left_padding else 0
+            window = slice(start, start + len(sequence))
+            contact_map = contact_map[window, window]
             if is_logits:
                 contact_map = self._postprocess(contact_map)
             result = {
@@ -174,9 +172,11 @@ class RnaSecondaryStructurePipeline(Pipeline):
                 ),
             }
             if output_contact_map:
+                if contact_map.dtype == torch.bfloat16:
+                    contact_map = contact_map.float()
                 result["contact_map"] = contact_map.detach().cpu().numpy()
             results.append(result)
-        return results
+        return results[0] if len(input_ids) == 1 else results
 
     def _sanitize_parameters(
         self,
@@ -186,26 +186,14 @@ class RnaSecondaryStructurePipeline(Pipeline):
         tokenizer_kwargs=None,
     ):
         preprocess_params = {}
+        postprocess_params: dict[str, Any] = {}
 
         if tokenizer_kwargs is not None:
             preprocess_params["tokenizer_kwargs"] = tokenizer_kwargs
 
-        postprocess_params: dict[str, Any] = {}
-
         if threshold is not None:
+            check_threshold(threshold, "rna-secondary-structure", getattr(self.model, "base_model_prefix", "model"))
             postprocess_params["threshold"] = threshold
-            if threshold >= 1:
-                raise PipelineException(
-                    "rna-secondary-structure",
-                    self.model.base_model_prefix,
-                    f"Threshold must be less than 1, but got {threshold}.",
-                )
-            if threshold <= 0:
-                raise PipelineException(
-                    "rna-secondary-structure",
-                    self.model.base_model_prefix,
-                    f"Threshold must be greater than 0, but got {threshold}.",
-                )
         if output_contact_map is not None:
             if not isinstance(output_contact_map, bool):
                 raise PipelineException(
@@ -237,36 +225,12 @@ class RnaSecondaryStructurePipeline(Pipeline):
             raise NotImplementedError("Only PyTorch is supported for RNA secondary structure prediction.")
         if threshold is None:
             threshold = getattr(getattr(self.model, "config", None), "threshold", None)
-        if threshold is not None:
-            if threshold >= 1:
-                raise PipelineException(
-                    "rna-secondary-structure",
-                    self.model.base_model_prefix,
-                    f"Threshold must be less than 1, but got {threshold}.",
-                )
-            if threshold <= 0:
-                raise PipelineException(
-                    "rna-secondary-structure",
-                    self.model.base_model_prefix,
-                    f"Threshold must be greater than 0, but got {threshold}.",
-                )
-            self.threshold = threshold
-        if output_contact_map is not None:
-            if not isinstance(output_contact_map, bool):
-                raise PipelineException(
-                    "rna-secondary-structure",
-                    self.model.base_model_prefix,
-                    f"output_contact_map must be a boolean, but got {type(output_contact_map)}.",
-                )
-            self.output_contact_map = output_contact_map
-        if matching is not None:
-            if matching not in ("greedy", "blossom"):
-                raise PipelineException(
-                    "rna-secondary-structure",
-                    self.model.base_model_prefix,
-                    f"matching must be 'greedy' or 'blossom', but got {matching!r}.",
-                )
-            self.matching = cast(Matching, matching)
+        _, _, params = self._sanitize_parameters(
+            threshold=threshold, output_contact_map=output_contact_map, matching=matching
+        )
+        self.threshold = params.get("threshold", self.threshold)
+        self.output_contact_map = params.get("output_contact_map", self.output_contact_map)
+        self.matching = params.get("matching", self.matching)
 
     def __call__(self, inputs, **kwargs):
         """

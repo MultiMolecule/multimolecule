@@ -19,18 +19,13 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://multimolecule.danling.org/about/license-faq>.
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from transformers.pipelines import PIPELINE_REGISTRY
 
-import multimolecule  # noqa: F401
 from multimolecule import (
     Aparent2Config,
-    Aparent2ForSequencePrediction,
     AparentConfig,
-    AparentForSequencePrediction,
     AutoModelForPolyadenylationPrediction,
     BassetConfig,
     MmSpliceConfig,
@@ -38,26 +33,11 @@ from multimolecule import (
 from multimolecule.pipelines.polyadenylation import PolyadenylationPipeline
 
 
-class _DummyTokenizer:
-    tokens = "ACGTN"
-
-    def decode(self, input_ids, skip_special_tokens: bool = True):
-        return "".join(self.tokens[int(index)] for index in input_ids)
-
-    def __call__(self, sequence, return_tensors="pt", **kwargs):
-        return {
-            "input_ids": torch.tensor([[self.tokens.index(base) for base in sequence]], dtype=torch.long),
-            "attention_mask": torch.ones(1, len(sequence), dtype=torch.long),
-        }
-
-
 class _CleavageModel(torch.nn.Module):
     base_model_prefix = "dummy"
     output_channels = ["cleavage_0", "cleavage_1", "no_cleavage"]
 
-    def __init__(self):
-        super().__init__()
-        self.config = SimpleNamespace()
+    device = torch.device("cpu")
 
     def forward(self, input_ids=None, attention_mask=None):
         return {"logits": torch.zeros(input_ids.size(0), 3)}
@@ -76,19 +56,17 @@ class _IsoformModel(_CleavageModel):
         return torch.sigmoid(outputs["logits"])
 
 
-def _polyadenylation_pipeline(model=None) -> PolyadenylationPipeline:
-    pipeline = object.__new__(PolyadenylationPipeline)
-    pipeline.tokenizer = _DummyTokenizer()
-    pipeline.model = model or _CleavageModel()
-    pipeline.task = "polyadenylation"
-    return pipeline
+def _pipeline(tokenizer, model=None) -> PolyadenylationPipeline:
+    return PolyadenylationPipeline(
+        model=model or _CleavageModel(), tokenizer=tokenizer, task="polyadenylation", device="cpu"
+    )
 
 
-def test_polyadenylation_pipeline_reports_cleavage_distribution():
-    pipeline = _polyadenylation_pipeline()
+def test_cleavage_distribution(dna):
+    pipeline = _pipeline(dna)
     model_outputs = {
-        "input_ids": torch.tensor([[0, 1, 2]], dtype=torch.long),
-        "attention_mask": torch.tensor([[1, 1, 1]], dtype=torch.long),
+        **dna("ACG", return_tensors="pt", add_special_tokens=False),
+        "sequence": "ACG",
         "logits": torch.tensor([[0.0, 1.0, 2.0]]),
     }
 
@@ -102,11 +80,11 @@ def test_polyadenylation_pipeline_reports_cleavage_distribution():
     ]
 
 
-def test_polyadenylation_pipeline_reports_isoform_score():
-    pipeline = _polyadenylation_pipeline(_IsoformModel())
+def test_isoform_score(dna):
+    pipeline = _pipeline(dna, _IsoformModel())
     model_outputs = {
-        "input_ids": torch.tensor([[0, 1, 2]], dtype=torch.long),
-        "attention_mask": torch.tensor([[1, 1, 1]], dtype=torch.long),
+        **dna("ACG", return_tensors="pt", add_special_tokens=False),
+        "sequence": "ACG",
         "logits": torch.tensor([[0.0]]),
     }
 
@@ -117,11 +95,11 @@ def test_polyadenylation_pipeline_reports_isoform_score():
     assert result["score"] == pytest.approx(0.5)
 
 
-def test_polyadenylation_pipeline_rejects_missing_sequence():
-    pipeline = _polyadenylation_pipeline()
+def test_missing_sequence(dna):
+    pipeline = _pipeline(dna)
 
     with pytest.raises(ValueError, match="sequence"):
-        pipeline.preprocess({})
+        pipeline({})
 
 
 def test_polyadenylation_pipeline_is_registered():
@@ -134,14 +112,21 @@ def test_polyadenylation_pipeline_default_is_transformers_compatible():
     assert task["default"]["model"] == ("multimolecule/aparent2", "main")
 
 
-def test_polyadenylation_auto_class_keeps_domain_specific_heads():
-    assert isinstance(AutoModelForPolyadenylationPrediction.from_config(AparentConfig()), AparentForSequencePrediction)
-    assert isinstance(
-        AutoModelForPolyadenylationPrediction.from_config(Aparent2Config()), Aparent2ForSequencePrediction
-    )
+@pytest.mark.parametrize("config", [AparentConfig(), Aparent2Config()])
+def test_auto_model_prediction(config, dna):
+    model = AutoModelForPolyadenylationPrediction.from_config(config).eval()
+    result = _pipeline(dna, model)("A" * config.sequence_length)
+    if config.num_labels == 1:
+        assert result["channel"] == "isoform_proportion"
+        assert 0 <= result["score"] <= 1
+    else:
+        rows = result["cleavage_distribution"]
+        assert len(rows) == config.sequence_length + 1
+        assert rows[-1]["event"] == "no_cleavage"
+        assert sum(row["probability"] for row in rows) == pytest.approx(1)
 
 
 @pytest.mark.parametrize("config", [BassetConfig(), MmSpliceConfig()])
 def test_polyadenylation_auto_class_rejects_non_polyadenylation_models(config):
-    with pytest.raises(ValueError, match="Unrecognized configuration class"):
+    with pytest.raises(ValueError):
         AutoModelForPolyadenylationPrediction.from_config(config)

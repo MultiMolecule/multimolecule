@@ -21,12 +21,20 @@
 
 from __future__ import annotations
 
-from inspect import signature
 from typing import Any, Mapping
 
 import torch
 from torch import Tensor
 from transformers.pipelines.base import GenericTensor, Pipeline
+
+from ._utils import (
+    model_accepts_argument,
+    output_channels,
+    output_sequences,
+    prepare_sequence_inputs,
+    sample_tensors,
+    tokenize_sequence,
+)
 
 
 class MeanRibosomeLoadPipeline(Pipeline):
@@ -43,30 +51,30 @@ class MeanRibosomeLoadPipeline(Pipeline):
         tokenizer_kwargs: dict[str, Any] | None = None,
         **preprocess_parameters,
     ) -> dict[str, GenericTensor]:
-        if return_tensors is None:
-            return_tensors = "pt"
         sequence, extra_inputs = _resolve_inputs(inputs)
-        tokenizer_kwargs = _tokenizer_kwargs(tokenizer_kwargs)
-        model_inputs = self.tokenizer(sequence, return_tensors=return_tensors, **tokenizer_kwargs)
+        model_inputs = tokenize_sequence(
+            self.tokenizer, sequence, return_tensors, tokenizer_kwargs, add_special_tokens=True
+        )
         model_inputs.update(extra_inputs)
         return model_inputs
 
     def _forward(self, model_inputs):
+        attention_mask = prepare_sequence_inputs(model_inputs)
+        sequence = model_inputs.pop("sequence")
         outputs = _call_model(self.model, model_inputs)
         outputs["input_ids"] = model_inputs["input_ids"]
-        outputs["attention_mask"] = model_inputs.get("attention_mask")
+        outputs["sequence"] = sequence
+        outputs["attention_mask"] = attention_mask
         return outputs
 
     def postprocess(self, model_outputs):
-        input_ids = model_outputs["input_ids"]
-        attention_mask = model_outputs.get("attention_mask")
-        sequences = _decode_sequences(self.tokenizer, input_ids, attention_mask)
+        sequences = output_sequences(model_outputs["sequence"])
         scores = _get_scores(model_outputs)
-        channels = _output_channels(self.model, scores)
+        channels = output_channels(self.model, scores, "mean_ribosome_load")
 
         results = [
             _mean_ribosome_load_result(sequence, sample_scores, channels)
-            for sequence, sample_scores in zip(sequences, _sample_tensors(scores, len(sequences)))
+            for sequence, sample_scores in zip(sequences, sample_tensors(scores, len(sequences)))
         ]
         if len(results) == 1:
             return results[0]
@@ -104,26 +112,15 @@ def _call_model(model, model_inputs: Mapping[str, Any]):
         **{
             key: value
             for key, value in model_inputs.items()
-            if key in {"input_ids", "attention_mask"} or _model_accepts_argument(model, key)
+            if key in {"input_ids", "attention_mask"} or model_accepts_argument(model, key)
         }
     )
-
-
-def _model_accepts_argument(model, argument: str) -> bool:
-    try:
-        parameters = signature(model.forward).parameters
-    except (TypeError, ValueError):
-        return False
-    return argument in parameters
 
 
 def _prepare_tensor(value: Any) -> Any:
     if value is None:
         return None
-    if isinstance(value, Tensor):
-        tensor = value
-    else:
-        tensor = torch.as_tensor(value)
+    tensor = value if isinstance(value, Tensor) else torch.as_tensor(value)
     if tensor.ndim == 0:
         tensor = tensor.reshape(1, 1)
     elif tensor.ndim == 1:
@@ -140,22 +137,6 @@ def _get_scores(model_outputs: Any) -> Tensor:
     return logits.detach().float().cpu()
 
 
-def _output_channels(model, scores: Tensor) -> list[str]:
-    output_channels = getattr(model, "output_channels", None)
-    if output_channels is not None:
-        return list(output_channels)
-    size = int(scores.shape[-1]) if scores.ndim > 0 else 1
-    return [f"mean_ribosome_load_{index}" for index in range(size)]
-
-
-def _sample_tensors(scores: Tensor, batch_size: int) -> list[Tensor]:
-    if scores.ndim == 0:
-        scores = scores.reshape(1, 1)
-    elif scores.ndim == 1:
-        scores = scores.unsqueeze(-1) if batch_size == scores.shape[0] else scores.unsqueeze(0)
-    return [scores[index] for index in range(batch_size)]
-
-
 def _mean_ribosome_load_result(sequence: str, scores: Tensor, channels: list[str]) -> dict[str, Any]:
     values = scores.reshape(-1).tolist()
     result: dict[str, Any] = {"sequence": sequence}
@@ -166,24 +147,3 @@ def _mean_ribosome_load_result(sequence: str, scores: Tensor, channels: list[str
         result["channels"] = channels[: len(values)]
         result["scores"] = {channel: float(values[index]) for index, channel in enumerate(channels[: len(values)])}
     return result
-
-
-def _decode_sequences(tokenizer, input_ids: Tensor, attention_mask: Tensor | None) -> list[str]:
-    if input_ids.ndim == 1:
-        input_ids = input_ids.unsqueeze(0)
-    if attention_mask is not None and attention_mask.ndim == 1:
-        attention_mask = attention_mask.unsqueeze(0)
-
-    sequences = []
-    for index, ids in enumerate(input_ids):
-        if attention_mask is not None:
-            ids = ids[attention_mask[index].bool()]
-        sequences.append(tokenizer.decode(ids, skip_special_tokens=True).replace(" ", ""))
-    return sequences
-
-
-def _tokenizer_kwargs(tokenizer_kwargs: dict[str, Any] | None) -> dict[str, Any]:
-    kwargs = {"add_special_tokens": False}
-    if tokenizer_kwargs is not None:
-        kwargs.update(tokenizer_kwargs)
-    return kwargs
