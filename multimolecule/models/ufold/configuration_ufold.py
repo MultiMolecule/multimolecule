@@ -27,14 +27,9 @@ from ..configuration_utils import PreTrainedConfig
 
 class UfoldConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`UfoldModel`][multimolecule.models.UfoldModel]. It is used to instantiate a UFold model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the UFold [uci-cbcl/UFold](https://github.com/uci-cbcl/UFold) architecture.
+    Configuration for [`UfoldModel`][multimolecule.models.UfoldModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the UFold [uci-cbcl/UFold](https://github.com/uci-cbcl/UFold) architecture.
 
     Args:
         vocab_size:
@@ -49,7 +44,8 @@ class UfoldConfig(PreTrainedConfig):
         min_size:
             Minimum padded image size used before the U-Net. The original short-sequence dataset pads to 80.
         size_multiple:
-            Spatial size multiple required by the four downsampling stages.
+            For lengths above `min_size`, pad to a multiple of both this value and 16. Shorter sequences
+            use `min_size` rounded up to a multiple of 16 for the four downsampling stages.
         batch_norm_eps:
             Epsilon used by the BatchNorm2d layers.
         batch_norm_momentum:

@@ -123,7 +123,7 @@ class SpotRnaModel(SpotRnaPreTrainedModel):
         ).reshape(1, 1, 1, 8)
         return mean, std
 
-    def postprocess(self, outputs, input_ids=None, threshold: float | None = None, **kwargs):
+    def postprocess(self, outputs, input_ids=None, threshold: float | None = None, attention_mask=None, **kwargs):
         contact_map = outputs["contact_map"]
         if contact_map.ndim == 2:
             contact_map = contact_map.unsqueeze(0)
@@ -133,22 +133,19 @@ class SpotRnaModel(SpotRnaPreTrainedModel):
         if contact_map.ndim == 4 and contact_map.shape[-1] == 1:
             contact_map = contact_map.squeeze(-1)
 
-        valid_tokens = None
-        if input_ids is not None:
-            if isinstance(input_ids, NestedTensor):
-                input_ids = input_ids.tensor
-            if input_ids.ndim == 1:
-                input_ids = input_ids.unsqueeze(0)
-            num_bases = self.config.input_channels // 2
-            valid_tokens = (input_ids >= 0) & (input_ids < num_bases)
-
-        processed = self._postprocess(contact_map, valid_tokens=valid_tokens, threshold=threshold)
+        if isinstance(input_ids, NestedTensor):
+            input_ids, attention_mask = input_ids.tensor, input_ids.mask
+        processed = self._postprocess(contact_map, input_ids, attention_mask, threshold)
         if squeeze_batch:
             return processed.squeeze(0)
         return processed
 
     def _postprocess(
-        self, contact_map: Tensor, valid_tokens: Tensor | None = None, threshold: float | None = None
+        self,
+        contact_map: Tensor,
+        input_ids: Tensor | None,
+        attention_mask: Tensor | None,
+        threshold: float | None = None,
     ) -> Tensor:
         """Deterministic post-processing: pairing-probability map -> binary contact map.
 
@@ -157,6 +154,12 @@ class SpotRnaModel(SpotRnaPreTrainedModel):
         """
         if threshold is None:
             threshold = self.config.threshold
+        valid_tokens = attention_mask.bool() if attention_mask is not None else None
+        if input_ids is not None:
+            canonical = (input_ids >= 0) & (input_ids < self.config.input_channels // 2)
+            valid_tokens = canonical if valid_tokens is None else canonical & valid_tokens
+        if valid_tokens is not None:
+            valid_tokens = valid_tokens.expand(contact_map.size(0), -1)
 
         processed = torch.zeros_like(contact_map)
         for batch_index, scores in enumerate(contact_map):
@@ -237,26 +240,24 @@ class SpotRnaModel(SpotRnaPreTrainedModel):
             self._initialized = True
         hidden_state = (hidden_state - self.input_mean.to(hidden_state.dtype)) / self.input_std.to(hidden_state.dtype)
 
-        member_logits = [member(hidden_state) for member in self.members]
+        member_logits = [member(hidden_state, attention_mask) for member in self.members]
         contact_map = torch.stack([torch.sigmoid(logits) for logits in member_logits]).mean(dim=0)
         logits = torch.stack(member_logits).mean(dim=0)
 
         should_postprocess = self.config.use_postprocess if use_postprocess is None else use_postprocess
         if should_postprocess:
-            valid_tokens = None
-            if input_ids is not None:
-                num_bases = self.config.input_channels // 2
-                valid_tokens = (input_ids >= 0) & (input_ids < num_bases)
             with torch.no_grad():
-                contact_map = self._postprocess(contact_map, valid_tokens=valid_tokens)
+                contact_map = self._postprocess(contact_map, input_ids, attention_mask)
 
         loss = None
         if labels is not None:
-            sequence_length = logits.size(1)
-            upper_triangle_mask = torch.triu(
-                torch.ones(sequence_length, sequence_length, device=logits.device, dtype=torch.bool), diagonal=2
-            )
-            loss = self.criterion(logits[:, upper_triangle_mask], labels[:, upper_triangle_mask].to(dtype=logits.dtype))
+            pair_mask = torch.ones_like(logits, dtype=torch.bool).triu(diagonal=2)
+            if attention_mask is not None:
+                valid = attention_mask.bool()
+                pair_mask &= valid.unsqueeze(-2) & valid.unsqueeze(-1)
+            pair_logits = logits[pair_mask]
+            targets = labels[pair_mask].to(dtype=logits.dtype)
+            loss = self.criterion(pair_logits, targets) if pair_logits.numel() else pair_logits.sum()
 
         return SpotRnaModelOutput(
             loss=loss,
@@ -306,30 +307,32 @@ class SpotRnaModule(nn.Module):
         output_size = module_config.fc_hidden_size if module_config.num_fc_blocks > 0 else classifier_input_size
         self.prediction = nn.Linear(output_size, 1)
 
-    def forward(self, hidden_state: Tensor) -> Tensor:
+    def forward(self, hidden_state: Tensor, attention_mask: Tensor | None = None) -> Tensor:
+        batch_size, sequence_length = hidden_state.shape[:2]
+        positions = torch.arange(sequence_length, device=hidden_state.device)
+        if attention_mask is None:
+            valid = torch.ones(batch_size, sequence_length, device=hidden_state.device, dtype=torch.bool)
+        else:
+            valid = attention_mask.to(device=hidden_state.device, dtype=torch.bool).expand(batch_size, -1)
+        # Padding follows the last valid token; each sequence is processed as if it were alone.
+        lengths = (valid * (positions + 1)).amax(-1)
+        pair_map = (valid.unsqueeze(-1) & valid.unsqueeze(-2)).unsqueeze(1).to(hidden_state.dtype)
+        valid_pair_mask = pair_map.triu(diagonal=2)
+
         hidden_state = hidden_state * self.input_scale + self.input_bias
-
-        sequence_length = hidden_state.size(1)
-        valid_pair_mask = (
-            torch.triu(
-                torch.ones(sequence_length, sequence_length, device=hidden_state.device, dtype=hidden_state.dtype),
-                diagonal=2,
-            )
-            .unsqueeze(0)
-            .unsqueeze(0)
-        )
-
-        hidden_state = hidden_state.permute(0, 3, 1, 2)
+        hidden_state = hidden_state.permute(0, 3, 1, 2) * pair_map
         hidden_state = self.projection(hidden_state)
 
         for layer in self.layers:
             if self.gradient_checkpointing and self.training:
-                hidden_state = self._gradient_checkpointing_func(layer.__call__, hidden_state, valid_pair_mask)
+                hidden_state = self._gradient_checkpointing_func(
+                    layer.__call__, hidden_state, valid_pair_mask, pair_map
+                )
             else:
-                hidden_state = layer(hidden_state, valid_pair_mask)
+                hidden_state = layer(hidden_state, valid_pair_mask, pair_map)
 
         hidden_state = self.activation(hidden_state)
-        hidden_state = self.layer_norm(hidden_state)
+        hidden_state = self.layer_norm(hidden_state, pair_map)
         hidden_state = hidden_state.permute(0, 2, 3, 1)
 
         upper_triangle_mask = torch.triu(
@@ -340,10 +343,10 @@ class SpotRnaModule(nn.Module):
             hidden_state = hidden_state * valid_pair_mask[:, 0].unsqueeze(-1)
             hidden_state = hidden_state.permute(0, 3, 1, 2)
             if self.gradient_checkpointing and self.training:
-                hidden_state = self._gradient_checkpointing_func(self.bilstm.__call__, hidden_state)
+                hidden_state = self._gradient_checkpointing_func(self.bilstm.__call__, hidden_state, lengths)
             else:
-                hidden_state = self.bilstm(hidden_state)
-            hidden_state = hidden_state.flip(dims=[2])
+                hidden_state = self.bilstm(hidden_state, lengths)
+            hidden_state = _reverse_columns(hidden_state, lengths)
 
         batch_size = hidden_state.size(0)
         hidden_state = hidden_state[:, upper_triangle_mask, :]
@@ -385,16 +388,16 @@ class SpotRnaConvBlock(nn.Module):
         self.conv2 = nn.Conv2d(channels, channels, kernel_size=5, padding=2 * dilation2, dilation=dilation2)
         self.dropout = nn.Dropout(config.conv_dropout)
 
-    def forward(self, hidden_state: Tensor, valid_pair_mask: Tensor) -> Tensor:
+    def forward(self, hidden_state: Tensor, valid_pair_mask: Tensor, pair_map: Tensor) -> Tensor:
         residual = hidden_state
 
         hidden_state = self.act1(hidden_state)
-        hidden_state = self.norm1(hidden_state)
+        hidden_state = self.norm1(hidden_state, pair_map)
         hidden_state = hidden_state * valid_pair_mask
         hidden_state = self.conv1(hidden_state)
 
         hidden_state = self.act2(hidden_state)
-        hidden_state = self.norm2(hidden_state)
+        hidden_state = self.norm2(hidden_state, pair_map)
         hidden_state = hidden_state * valid_pair_mask
         hidden_state = self.dropout(hidden_state)
         hidden_state = self.conv2(hidden_state)
@@ -411,25 +414,27 @@ class SpotRna2DBiLSTM(nn.LSTM):
             bidirectional=True,
         )
 
-    def forward(self, hidden_state: Tensor, hx=None):  # type: ignore[override]
+    def forward(self, hidden_state: Tensor, lengths: Tensor, hx=None):  # type: ignore[override]
         batch_size, channels, num_rows, num_cols = hidden_state.shape
         hidden_state = hidden_state.permute(0, 2, 3, 1)
 
-        flipped = hidden_state.flip(dims=[2])
+        flipped = _reverse_columns(hidden_state, lengths)
+        # Row i and flipped column j each hold `length - 1 - index` pairs of the upper triangle.
+        lengths = (lengths[:, None] - 1 - torch.arange(num_rows, device=lengths.device)).clamp_min(0).flatten()
 
         row_input = flipped.reshape(batch_size * num_rows, num_cols, channels)
-        row_output = self._forward_packed(row_input, num_cols, batch_size, hx)
+        row_output = self._forward_packed(row_input, lengths, hx)
         row_output = row_output.reshape(batch_size, num_rows, num_cols, -1)
 
         # The TensorFlow graph reuses the same BLSTM weights on the transposed pair map.
         column_input = flipped.permute(0, 2, 1, 3).reshape(batch_size * num_cols, num_rows, channels)
-        column_output = self._forward_packed(column_input, num_rows, batch_size, hx)
+        column_output = self._forward_packed(column_input, lengths, hx)
         column_output = column_output.reshape(batch_size, num_cols, num_rows, -1).permute(0, 2, 1, 3)
 
         return torch.cat([row_output, column_output], dim=-1)
 
-    def _forward_packed(self, sequence: Tensor, sequence_length: int, batch_size: int, hx=None) -> Tensor:
-        lengths = torch.arange(sequence_length - 1, -1, -1, device=sequence.device, dtype=torch.long).repeat(batch_size)
+    def _forward_packed(self, sequence: Tensor, lengths: Tensor, hx=None) -> Tensor:
+        sequence_length = sequence.size(1)
         valid_sequences = lengths > 0
         output = sequence.new_zeros(sequence.size(0), sequence.size(1), self.hidden_size * 2)
         if not valid_sequences.any():
@@ -477,11 +482,20 @@ class SpotRnaLayerNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(channels))
         self.bias = nn.Parameter(torch.zeros(channels))
 
-    def forward(self, hidden_state: Tensor) -> Tensor:
-        mean = hidden_state.mean(dim=(1, 2, 3), keepdim=True)
-        var = hidden_state.var(dim=(1, 2, 3), keepdim=True, unbiased=False)
+    def forward(self, hidden_state: Tensor, pair_map: Tensor) -> Tensor:
+        count = pair_map.sum(dim=(1, 2, 3), keepdim=True) * hidden_state.size(1)
+        mean = (hidden_state * pair_map).sum(dim=(1, 2, 3), keepdim=True) / count
+        var = ((hidden_state - mean).square() * pair_map).sum(dim=(1, 2, 3), keepdim=True) / count
         hidden_state = (hidden_state - mean) / torch.sqrt(var + 1e-12)
         return hidden_state * self.weight[None, :, None, None] + self.bias[None, :, None, None]
+
+
+def _reverse_columns(hidden_state: Tensor, lengths: Tensor) -> Tensor:
+    """Reverse the columns of a `(batch, rows, columns, channels)` map within each sequence length."""
+    columns = torch.arange(hidden_state.size(2), device=hidden_state.device)
+    index = torch.where(columns < lengths[:, None], lengths[:, None] - 1 - columns, columns)
+    index = index[:, None, :, None].expand_as(hidden_state)
+    return hidden_state.gather(2, index)
 
 
 def _outer_concatenate(inputs_embeds: Tensor) -> Tensor:
@@ -567,7 +581,7 @@ class SpotRnaModelOutput(ModelOutput):
     Output type for SPOT-RNA model.
 
     Args:
-        loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+        loss (`torch.FloatTensor`, *optional*, returned when `labels` are provided):
             Binary cross-entropy loss for base-pair prediction.
         logits (`torch.FloatTensor` of shape `(batch_size, seq_len, seq_len)`):
             Raw pre-sigmoid prediction scores averaged over ensemble members:

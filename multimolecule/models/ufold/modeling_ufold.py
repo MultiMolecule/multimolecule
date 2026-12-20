@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import math
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
@@ -97,6 +98,11 @@ class UfoldModel(UfoldPreTrainedModel):
             batch_norm_momentum=config.batch_norm_momentum,
         )
         self.supports_batch_process = True
+        self._reset_prior_buffers()
+        self.post_init()
+
+    def _reset_prior_buffers(self) -> None:
+        device, dtype = self.device, self.dtype
         self.register_buffer(
             "pair_score",
             torch.tensor(
@@ -105,36 +111,19 @@ class UfoldModel(UfoldPreTrainedModel):
                     [0.0, 0.0, 3.0, 0.0],
                     [0.0, 3.0, 0.0, 0.8],
                     [2.0, 0.0, 0.8, 0.0],
-                ]
+                ],
+                device=device,
+                dtype=dtype,
             ),
             persistent=False,
         )
         self.register_buffer(
             "gaussian_weights",
-            torch.exp(-0.5 * torch.arange(30, dtype=torch.float32).pow(2)),
+            torch.exp(-0.5 * torch.arange(30, device=device, dtype=dtype).pow(2)),
             persistent=False,
         )
-        self.register_buffer("pos_weight", torch.tensor([config.pos_weight]), persistent=False)
-        self.post_init()
-
-    def _reset_prior_buffers(self) -> None:
-        self.pair_score = torch.tensor(
-            [
-                [0.0, 0.0, 0.0, 2.0],
-                [0.0, 0.0, 3.0, 0.0],
-                [0.0, 3.0, 0.0, 0.8],
-                [2.0, 0.0, 0.8, 0.0],
-            ],
-            device=self.pair_score.device,
-            dtype=self.pair_score.dtype,
-        )
-        self.gaussian_weights = torch.exp(
-            -0.5 * torch.arange(30, device=self.gaussian_weights.device, dtype=self.gaussian_weights.dtype).pow(2)
-        )
-        self.pos_weight = torch.tensor(
-            [self.config.pos_weight],
-            device=self.pos_weight.device,
-            dtype=self.pos_weight.dtype,
+        self.register_buffer(
+            "pos_weight", torch.tensor([self.config.pos_weight], device=device, dtype=dtype), persistent=False
         )
 
     def postprocess(self, outputs, input_ids=None, attention_mask=None, threshold=None, **kwargs):
@@ -180,11 +169,12 @@ class UfoldModel(UfoldPreTrainedModel):
 
         inputs_embeds = self._prepare_inputs_embeds(input_ids, attention_mask, inputs_embeds)
         lengths = _get_lengths(inputs_embeds, attention_mask)
-        inputs_embeds = self._pad_inputs_embeds(inputs_embeds, lengths)
+        max_length = int(lengths.max().item()) if lengths.numel() > 0 else 0
+        padded_length = _get_padded_length(max_length, self.config.min_size, self.config.size_multiple)
+        inputs_embeds = _fit_length(inputs_embeds, padded_length)
 
         features = ufold_features(inputs_embeds, self.pair_score, self.gaussian_weights)
         logits_padded = self.encoder(features)
-        max_length = int(lengths.max().item()) if lengths.numel() > 0 else 0
         logits = _crop_batch(logits_padded, lengths, max_length)
 
         should_postprocess = self.config.use_postprocess if use_postprocess is None else use_postprocess
@@ -228,18 +218,6 @@ class UfoldModel(UfoldPreTrainedModel):
         if attention_mask is not None:
             one_hot = one_hot * attention_mask.unsqueeze(-1).to(one_hot.dtype)
         return one_hot
-
-    def _pad_inputs_embeds(self, inputs_embeds: Tensor, lengths: Tensor | None = None) -> Tensor:
-        if lengths is None:
-            max_length = inputs_embeds.size(1)
-        else:
-            max_length = int(lengths.max().item()) if lengths.numel() > 0 else 0
-        padded_length = _get_padded_length(
-            max_length,
-            min_length=self.config.min_size,
-            multiple=self.config.size_multiple,
-        )
-        return _fit_length(inputs_embeds, padded_length)
 
     def _postprocess(self, logits: Tensor, base_one_hot: Tensor, threshold: float | None = None) -> Tensor:
         if threshold is None:
@@ -321,47 +299,31 @@ class UfoldEncoder(nn.Module):
         )
         self.prediction = nn.Conv2d(channels[0], output_channels, kernel_size=1, stride=1, padding=0)
 
+    def _run_block(self, block: nn.Module, hidden_states: Tensor) -> Tensor:
+        if self.gradient_checkpointing and self.training:
+            return self._gradient_checkpointing_func(
+                block.__call__,
+                hidden_states,
+                context_fn=lambda: (nullcontext(), preserve_batch_norm_stats(block)),
+            )
+        return block(hidden_states)
+
     def forward(self, hidden_states: Tensor) -> Tensor:
         residual_states = []
         for block_index, block in enumerate(self.down_blocks):
             if block_index > 0:
                 hidden_states = self.pooling(hidden_states)
-            if self.gradient_checkpointing and self.training:
-                hidden_states = self._gradient_checkpointing_func(
-                    block.__call__,
-                    hidden_states,
-                    context_fn=lambda block=block: (nullcontext(), preserve_batch_norm_stats(block)),
-                )
-            else:
-                hidden_states = block(hidden_states)
+            hidden_states = self._run_block(block, hidden_states)
             residual_states.append(hidden_states)
 
-        hidden_states = residual_states[-1]
         for up_block, decoder_block, residual_state in zip(
             self.up_blocks,
             self.decoder_blocks,
             reversed(residual_states[:-1]),
         ):
-            if self.gradient_checkpointing and self.training:
-                hidden_states = self._gradient_checkpointing_func(
-                    up_block.__call__,
-                    hidden_states,
-                    context_fn=lambda up_block=up_block: (nullcontext(), preserve_batch_norm_stats(up_block)),
-                )
-            else:
-                hidden_states = up_block(hidden_states)
+            hidden_states = self._run_block(up_block, hidden_states)
             hidden_states = torch.cat((residual_state, hidden_states), dim=1)
-            if self.gradient_checkpointing and self.training:
-                hidden_states = self._gradient_checkpointing_func(
-                    decoder_block.__call__,
-                    hidden_states,
-                    context_fn=lambda decoder_block=decoder_block: (
-                        nullcontext(),
-                        preserve_batch_norm_stats(decoder_block),
-                    ),
-                )
-            else:
-                hidden_states = decoder_block(hidden_states)
+            hidden_states = self._run_block(decoder_block, hidden_states)
 
         logits = self.prediction(hidden_states).squeeze(1)
         return logits.transpose(-1, -2) * logits
@@ -470,7 +432,8 @@ def _get_lengths(one_hot: Tensor, attention_mask: Tensor | None) -> Tensor:
 
 def _get_padded_length(length: int, min_length: int, multiple: int) -> int:
     if length <= min_length:
-        return min_length
+        return ((min_length + 15) // 16) * 16
+    multiple = math.lcm(multiple, 16)
     return ((length - 1) // multiple + 1) * multiple
 
 
@@ -532,7 +495,7 @@ class UfoldModelOutput(ModelOutput):
     Output type for UFold.
 
     Args:
-        loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+        loss (`torch.FloatTensor`, *optional*, returned when `labels` are provided):
             Binary cross-entropy loss (with positive-class weighting) for base-pair prediction.
         logits (`torch.FloatTensor` of shape `(batch_size, seq_len, seq_len)`):
             Raw pre-sigmoid prediction scores. These are NOT probabilities; apply `torch.sigmoid` to obtain

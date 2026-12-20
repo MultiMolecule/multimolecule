@@ -27,14 +27,9 @@ from ..configuration_utils import PreTrainedConfig
 
 class BpfoldConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`BpfoldModel`][multimolecule.models.BpfoldModel]. It is used to instantiate a BPfold model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the BPfold [heqin-zhu/BPfold](https://github.com/heqin-zhu/BPfold) architecture.
+    Configuration for [`BpfoldModel`][multimolecule.models.BpfoldModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the BPfold [heqin-zhu/BPfold](https://github.com/heqin-zhu/BPfold) architecture.
 
     Args:
         vocab_size:
@@ -52,7 +47,8 @@ class BpfoldConfig(PreTrainedConfig):
         positional_embedding:
             Positional bias type used by self-attention. The original checkpoint uses `"dyn"`.
         num_pairwise_convolutions:
-            Number of convolutional layers applied to the pairwise energy map.
+            Number of convolutional layers applied to the pairwise energy map. Without convolutions the
+            pairwise features must have one shared channel or one channel per attention head.
         pairwise_kernel_size:
             Kernel size for pairwise energy convolutions.
         use_squeeze_excitation:
@@ -100,6 +96,7 @@ class BpfoldConfig(PreTrainedConfig):
     """
 
     model_type = "bpfold"
+    max_length: int = 600
 
     def __init__(
         self,

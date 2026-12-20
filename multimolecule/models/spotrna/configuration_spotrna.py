@@ -71,15 +71,9 @@ class SpotRnaModuleConfig(FlatDict):
 
 class SpotRnaConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`SpotRnaModel`][multimolecule.models.SpotRnaModel]. It is used to instantiate a SPOT-RNA model according to
-    the specified arguments, defining the model architecture. Instantiating a configuration with the defaults will
-    yield a similar configuration to that of the SPOT-RNA
-    [jaswindersingh2/SPOT-RNA](https://github.com/jaswindersingh2/SPOT-RNA) architecture.
+    Configuration for [`SpotRnaModel`][multimolecule.models.SpotRnaModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the SPOT-RNA [jaswindersingh2/SPOT-RNA](https://github.com/jaswindersingh2/SPOT-RNA) architecture.
 
     Args:
         vocab_size:
@@ -88,8 +82,8 @@ class SpotRnaConfig(PreTrainedConfig):
             List of internal architecture configurations. Each entry is a [`SpotRnaModuleConfig`] object. If None,
             defaults to the released SPOT-RNA architecture.
         input_channels:
-            Number of input feature channels after outer concatenation. Defaults to 8 for the canonical four-base
-            pairwise representation.
+            Number of input feature channels after outer concatenation. The fixed normalization statistics
+            require 8 channels for the four-base pairwise representation.
         hidden_act:
             The non-linear activation function in the convolutional and fully connected blocks.
         conv_dropout:
@@ -123,8 +117,8 @@ class SpotRnaConfig(PreTrainedConfig):
         **kwargs,
     ):
         super().__init__(**kwargs)
-        if input_channels % 2 != 0:
-            raise ValueError(f"SpotRnaConfig.input_channels must be even, but got {input_channels}.")
+        if input_channels != 8:
+            raise ValueError(f"SPOT-RNA expects 8 input channels, but got {input_channels}.")
         self.vocab_size = vocab_size
         if module_configs is None:
             module_configs = [

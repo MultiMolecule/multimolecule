@@ -74,6 +74,9 @@ class BpfoldPreTrainedModel(PreTrainedModel):
 
 class BpfoldModel(BpfoldPreTrainedModel):
     """
+    External pair features may use base coordinates or include boundary tokens.
+    When including boundary tokens, pad both axes to the width of ``input_ids``.
+
     Examples:
         >>> import torch
         >>> from multimolecule import BpfoldConfig, BpfoldModel
@@ -92,7 +95,6 @@ class BpfoldModel(BpfoldPreTrainedModel):
     outer_energy: Tensor
     inner_chain_energy: Tensor
     inner_hairpin_energy: Tensor
-    _pair_index: Tensor
 
     def __init__(self, config: BpfoldConfig):
         super().__init__(config)
@@ -108,9 +110,14 @@ class BpfoldModel(BpfoldPreTrainedModel):
         self.register_buffer("outer_energy", torch.zeros(outer_shape))
         self.register_buffer("inner_chain_energy", torch.zeros(inner_chain_shape))
         self.register_buffer("inner_hairpin_energy", torch.zeros(inner_hairpin_shape))
-        self.register_buffer("_pair_index", _pair_index_matrix(), persistent=False)
 
         self.post_init()
+
+    @property
+    def _base_slice(self) -> slice:
+        return slice(
+            1 if self.config.bos_token_id is not None else 0, -1 if self.config.eos_token_id is not None else None
+        )
 
     def postprocess(self, outputs, input_ids=None, attention_mask=None, threshold=None, **kwargs):
         # ``use_postprocess`` defaults to False, so ``contact_map`` is usually the raw sigmoid. Recompute the
@@ -123,8 +130,11 @@ class BpfoldModel(BpfoldPreTrainedModel):
                 input_ids = input_ids.tensor
             if input_ids.ndim == 1:
                 input_ids = input_ids.unsqueeze(0)
-            _, _, _, _, base_one_hot = self._prepare_input_ids(input_ids, attention_mask=attention_mask)
-            base_one_hot = base_one_hot[:, : logits.size(-1)]
+            _, _, base_indices, base_mask = self._prepare_input_ids(input_ids, attention_mask)
+            base_one_hot = self._base_one_hot(base_indices, base_mask)[:, : logits.size(-1)]
+            # After unbatching, logits may still include padding from a longer sequence.
+            length = base_one_hot.size(1)
+            logits = logits[:, :length, :length]
             with torch.no_grad():
                 return self._postprocess(logits, base_one_hot, is_noncanonical=False, threshold=threshold)
         return _bpfold_finalize_contact_map(contact_map)
@@ -146,16 +156,14 @@ class BpfoldModel(BpfoldPreTrainedModel):
 
         if input_ids is not None and inputs_embeds is not None:
             raise ValueError("You cannot specify both input_ids and inputs_embeds at the same time")
-        if input_ids is None and inputs_embeds is None:
-            raise ValueError("You have to specify either input_ids or inputs_embeds")
-        if inputs_embeds is not None and isinstance(inputs_embeds, NestedTensor):
+        if isinstance(inputs_embeds, NestedTensor):
             raise TypeError("BpfoldModel does not support NestedTensor inputs_embeds")
 
         if inputs_embeds is not None:
             inputs_embeds, attention_mask = self._prepare_inputs_embeds(inputs_embeds, attention_mask)
             network_length = inputs_embeds.size(1)
-            base_one_hot = None
-            valid_mask = _pair_mask(attention_mask.sum(dim=-1).long(), network_length, attention_mask.device)
+            base_indices = None
+            base_mask = attention_mask
             if self.config.use_base_pair_energy:
                 if base_pair_energy is None:
                     raise ValueError(
@@ -167,23 +175,27 @@ class BpfoldModel(BpfoldPreTrainedModel):
             if base_pair_probability is not None:
                 base_pair_probability = _fit_pairwise_feature(base_pair_probability, network_length)
             token_ids = None
-        else:
-            token_ids, attention_mask, base_indices, base_lengths, base_one_hot = self._prepare_input_ids(
-                input_ids, attention_mask
-            )
+        elif input_ids is not None:
+            input_length = input_ids.size(1)
+            token_ids, attention_mask, base_indices, base_mask = self._prepare_input_ids(input_ids, attention_mask)
+            base_lengths = _sequence_lengths(base_mask)
             network_length = token_ids.size(1)
-            base_start = 1 if self.config.bos_token_id is not None else 0
+            base_start = self._base_slice.start
             if self.config.use_base_pair_energy:
                 if base_pair_energy is None:
                     base_pair_energy = self._base_pair_energy(base_indices, base_lengths, network_length, base_start)
                 else:
-                    base_pair_energy = _pad_pairwise_feature(base_pair_energy, base_lengths, network_length, base_start)
+                    base_pair_energy = _pad_pairwise_feature(
+                        base_pair_energy, base_lengths, input_length, network_length, base_start
+                    )
             else:
                 base_pair_energy = None
             if base_pair_probability is not None:
                 base_pair_probability = _pad_pairwise_feature(
-                    base_pair_probability, base_lengths, network_length, base_start
+                    base_pair_probability, base_lengths, input_length, network_length, base_start
                 )
+        else:
+            raise ValueError("You have to specify either input_ids or inputs_embeds")
 
         member_logits = [
             member(
@@ -195,23 +207,18 @@ class BpfoldModel(BpfoldPreTrainedModel):
             )
             for member in self.members
         ]
-        logits_with_tokens = sum(member_logits[1:], member_logits[0]) / len(member_logits)
-
-        if inputs_embeds is not None:
-            logits = logits_with_tokens
-        else:
-            logits, valid_mask, _ = self._remove_special_tokens_2d(
-                logits_with_tokens.unsqueeze(-1), attention_mask, token_ids
-            )
-            logits = logits.squeeze(-1)
-            valid_mask = valid_mask.bool()
+        logits = sum(member_logits[1:], member_logits[0]) / len(member_logits)
+        valid_mask = base_mask.unsqueeze(1) & base_mask.unsqueeze(2)
+        if token_ids is not None:
+            logits = logits[:, self._base_slice, self._base_slice] * valid_mask
 
         should_postprocess = self.config.use_postprocess if use_postprocess is None else use_postprocess
         noncanonical_contact_map = None
         if should_postprocess:
-            if base_one_hot is None:
+            if base_indices is None:
                 raise ValueError("input_ids are required for BPfold post-processing when using inputs_embeds.")
             with torch.no_grad():
+                base_one_hot = self._base_one_hot(base_indices, base_mask)
                 contact_map = self._postprocess(logits, base_one_hot, is_noncanonical=False)
                 if return_noncanonical:
                     noncanonical_contact_map = self._postprocess(logits, base_one_hot, is_noncanonical=True)
@@ -245,95 +252,33 @@ class BpfoldModel(BpfoldPreTrainedModel):
         if attention_mask is None:
             attention_mask = torch.ones(inputs_embeds.size()[:2], dtype=torch.bool, device=inputs_embeds.device)
         else:
-            attention_mask = attention_mask.to(device=inputs_embeds.device, dtype=torch.bool)
-        network_length = int(attention_mask.long().sum(dim=-1).max().item()) if attention_mask.numel() > 0 else 0
+            attention_mask = attention_mask.to(device=inputs_embeds.device, dtype=torch.bool).expand(
+                inputs_embeds.shape[:2]
+            )
+        network_length = _sequence_lengths(attention_mask).max().item()
         return inputs_embeds[:, :network_length], attention_mask[:, :network_length]
 
     def _prepare_input_ids(
         self,
-        input_ids: Tensor | None,
+        input_ids: Tensor,
         attention_mask: Tensor | None,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-        if input_ids is None:
-            raise ValueError("You have to specify either input_ids or inputs_embeds")
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         if attention_mask is None:
             attention_mask = input_ids.ne(self.config.pad_token_id)
         else:
-            attention_mask = attention_mask.to(device=input_ids.device, dtype=torch.bool)
-        network_length = int(attention_mask.long().sum(dim=-1).max().item()) if attention_mask.numel() > 0 else 0
+            attention_mask = attention_mask.to(device=input_ids.device, dtype=torch.bool).expand(input_ids.shape)
+        network_length = _sequence_lengths(attention_mask).max().item()
         token_ids = input_ids[:, :network_length].clamp(min=0, max=self.config.vocab_size - 1)
         attention_mask = attention_mask[:, :network_length]
-        _, base_mask, base_token_ids = self._remove_special_tokens(
-            torch.ones_like(token_ids, dtype=torch.float32).unsqueeze(-1),
-            attention_mask,
-            token_ids,
-        )
-        base_mask = base_mask.bool()
-        base_lengths = base_mask.sum(dim=-1).long()
-        base_indices = self._base_indices(base_token_ids)
-        base_one_hot = F.one_hot(base_indices, num_classes=4).to(dtype=self.outer_energy.dtype)
-        base_one_hot = base_one_hot * base_mask.unsqueeze(-1).to(base_one_hot.dtype)
-        return token_ids, attention_mask, base_indices, base_lengths, base_one_hot
-
-    def _remove_special_tokens(
-        self,
-        output: Tensor,
-        attention_mask: Tensor | None = None,
-        input_ids: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        if self.config.bos_token_id is not None:
-            output = output[..., 1:, :]
-            if attention_mask is not None:
-                attention_mask = attention_mask[..., 1:]
-            if input_ids is not None:
-                input_ids = input_ids[..., 1:]
+        base_ids = token_ids[:, self._base_slice]
+        base_mask = attention_mask[:, self._base_slice]
         if self.config.eos_token_id is not None:
-            if input_ids is not None:
-                eos_mask = input_ids.ne(self.config.eos_token_id).to(output.device)
-                input_ids = input_ids.masked_fill(~eos_mask, self.config.pad_token_id or 0)[..., :-1]
-            elif attention_mask is not None:
-                last_valid_indices = attention_mask.sum(dim=-1) - 1
-                seq_length = attention_mask.size(-1)
-                eos_mask = torch.arange(seq_length, device=output.device) != last_valid_indices.unsqueeze(1)
-            else:
-                raise ValueError("Unable to remove EOS tokens because input_ids and attention_mask are both None")
-            output = (output * eos_mask.unsqueeze(-1))[..., :-1, :]
-            if attention_mask is not None:
-                attention_mask = (attention_mask * eos_mask)[..., :-1]
-        if attention_mask is not None:
-            output = output * attention_mask.unsqueeze(-1)
-        return output, attention_mask, input_ids
+            base_mask = base_mask & base_ids.ne(self.config.eos_token_id)
+        return token_ids, attention_mask, self._base_indices(base_ids), base_mask
 
-    def _remove_special_tokens_2d(
-        self,
-        output: Tensor,
-        attention_mask: Tensor | None = None,
-        input_ids: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        if self.config.bos_token_id is not None:
-            output = output[..., 1:, 1:, :]
-            if attention_mask is not None:
-                attention_mask = attention_mask[..., 1:]
-            if input_ids is not None:
-                input_ids = input_ids[..., 1:]
-        if self.config.eos_token_id is not None:
-            if input_ids is not None:
-                eos_mask = input_ids.ne(self.config.eos_token_id).to(output.device)
-                input_ids = input_ids.masked_fill(~eos_mask, self.config.pad_token_id or 0)[..., :-1]
-            elif attention_mask is not None:
-                last_valid_indices = attention_mask.sum(dim=-1) - 1
-                seq_length = attention_mask.size(-1)
-                eos_mask = torch.arange(seq_length, device=output.device) != last_valid_indices.unsqueeze(1)
-            else:
-                raise ValueError("Unable to remove EOS tokens because input_ids and attention_mask are both None")
-            if attention_mask is not None:
-                attention_mask = (attention_mask * eos_mask)[..., :-1]
-            eos_mask = eos_mask.unsqueeze(1) * eos_mask.unsqueeze(2)
-            output = (output * eos_mask.unsqueeze(-1))[..., :-1, :-1, :]
-        if attention_mask is not None:
-            attention_mask = attention_mask.unsqueeze(1) * attention_mask.unsqueeze(2)
-            output = output * attention_mask.unsqueeze(-1)
-        return output, attention_mask, input_ids
+    def _base_one_hot(self, base_indices: Tensor, base_mask: Tensor) -> Tensor:
+        one_hot = F.one_hot(base_indices, num_classes=4).to(dtype=self.outer_energy.dtype)
+        return one_hot * base_mask.unsqueeze(-1)
 
     def _base_indices(self, input_ids: Tensor) -> Tensor:
         if self.config.null_token_id is None:
@@ -423,7 +368,8 @@ class BpfoldModel(BpfoldPreTrainedModel):
         if is_noncanonical:
             # Non-canonical map mirrors upstream BPfold: greedy matching + lone-pair removal is canonical-only.
             return contact_map * _noncanonical_matrix(base_one_hot).to(dtype=logits.dtype)
-        return _bpfold_finalize_contact_map(contact_map)
+        lengths = _sequence_lengths(base_one_hot.any(-1))
+        return _bpfold_finalize_contact_map(contact_map, lengths.tolist())
 
 
 class BpfoldForRnaSecondaryStructurePrediction(BpfoldModel):
@@ -438,9 +384,7 @@ class BpfoldModule(nn.Module):
         self.separate_outer_inner_energy = config.separate_outer_inner_energy
         self.embeddings = nn.Embedding(config.vocab_size, config.hidden_size, padding_idx=config.pad_token_id)
 
-        pairwise_channels = 0
-        if config.use_base_pair_probability:
-            pairwise_channels += 1
+        pairwise_channels = int(config.use_base_pair_probability)
         if config.use_base_pair_energy:
             pairwise_channels += 2 if config.separate_outer_inner_energy else 1
 
@@ -467,14 +411,12 @@ class BpfoldModule(nn.Module):
     ) -> Tensor:
         if attention_mask is None:
             raise ValueError("attention_mask must be provided.")
-        sequence_length = int(attention_mask.sum(dim=-1).max().item())
-        attention_mask = attention_mask[:, :sequence_length]
+        sequence_length = attention_mask.size(1)
         if inputs_embeds is not None:
-            hidden_states = inputs_embeds[:, :sequence_length]
+            hidden_states = inputs_embeds
         else:
             if input_ids is None:
                 raise ValueError("You have to specify either input_ids or inputs_embeds")
-            input_ids = input_ids[:, :sequence_length]
             hidden_states = self.embeddings(input_ids)
 
         pairwise_features = []
@@ -483,14 +425,14 @@ class BpfoldModule(nn.Module):
                 base_pair_probability = hidden_states.new_zeros(
                     hidden_states.size(0), 1, sequence_length, sequence_length
                 )
-            pairwise_features.append(base_pair_probability[:, :, :sequence_length, :sequence_length])
+            pairwise_features.append(base_pair_probability)
         if self.use_base_pair_energy:
             if base_pair_energy is None:
                 channels = 2 if self.separate_outer_inner_energy else 1
                 base_pair_energy = hidden_states.new_zeros(
                     hidden_states.size(0), channels, sequence_length, sequence_length
                 )
-            pairwise_features.append(base_pair_energy[:, :, :sequence_length, :sequence_length])
+            pairwise_features.append(base_pair_energy)
         attention_bias = torch.cat(pairwise_features, dim=1) if pairwise_features else None
 
         hidden_states = self.encoder(hidden_states, attention_bias, attention_mask=attention_mask)
@@ -969,9 +911,9 @@ def _encode_tensor_ranges(seq: Tensor, start: Tensor, end: Tensor, max_width: in
     return code
 
 
-def _sequence_mask(lengths: Tensor, max_length: int, device: torch.device) -> Tensor:
-    positions = torch.arange(max_length, device=device)
-    return positions.unsqueeze(0) < lengths.unsqueeze(1)
+def _sequence_lengths(mask: Tensor) -> Tensor:
+    """Trim only trailing padding, keeping masked positions inside the sequence."""
+    return mask.flip(-1).cummax(-1).values.sum(dim=-1)
 
 
 def _fit_pairwise_feature(feature: Tensor, target_length: int) -> Tensor:
@@ -986,12 +928,15 @@ def _fit_pairwise_feature(feature: Tensor, target_length: int) -> Tensor:
     return feature[:, :, :target_length, :target_length]
 
 
-def _pad_pairwise_feature(feature: Tensor, lengths: Tensor, target_length: int, base_start: int) -> Tensor:
+def _pad_pairwise_feature(
+    feature: Tensor, lengths: Tensor, input_length: int, target_length: int, base_start: int
+) -> Tensor:
     if feature.dim() == 3:
         feature = feature.unsqueeze(1)
     if feature.dim() != 4:
         raise ValueError(f"Pairwise feature must have shape (B, L, L) or (B, C, L, L), got {feature.shape}.")
-    if feature.size(-1) == target_length and feature.size(-2) == target_length:
+    # Only the original input width identifies features that include boundary tokens.
+    if feature.shape[-2:] == (input_length, input_length):
         return feature[:, :, :target_length, :target_length]
     output = feature.new_zeros((feature.size(0), feature.size(1), target_length, target_length))
     for batch_index, length in enumerate(lengths.tolist()):
@@ -999,11 +944,6 @@ def _pad_pairwise_feature(feature: Tensor, lengths: Tensor, target_length: int, 
             base_end = base_start + length
             output[batch_index, :, base_start:base_end, base_start:base_end] = feature[batch_index, :, :length, :length]
     return output
-
-
-def _pair_mask(lengths: Tensor, max_length: int, device: torch.device) -> Tensor:
-    mask = _sequence_mask(lengths, max_length, device)
-    return mask.unsqueeze(1) & mask.unsqueeze(2)
 
 
 def _constraint_matrix(x: Tensor, loop_min_len: int = 2, is_noncanonical: bool = False) -> Tensor:
@@ -1025,22 +965,18 @@ def _constraint_matrix(x: Tensor, loop_min_len: int = 2, is_noncanonical: bool =
     return pair_mask * sharp_loop.to(dtype=pair_mask.dtype)
 
 
-def _bpfold_finalize_contact_map(contact_map: Tensor) -> Tensor:
-    if contact_map.ndim == 2:
-        return _bpfold_finalize_single_contact_map(contact_map)
-    return torch.stack([_bpfold_finalize_single_contact_map(contact_map[i]) for i in range(contact_map.size(0))])
-
-
-def _bpfold_finalize_single_contact_map(contact_map: Tensor) -> Tensor:
-    length = contact_map.size(0)
-    pair_i, pair_j = _bpfold_greedy_pairs(contact_map)
-    pair_i, pair_j = _bpfold_remove_lone_pairs(pair_i, pair_j, length)
-
-    output = torch.zeros_like(contact_map)
-    if pair_i.numel() > 0:
-        output[pair_i, pair_j] = 1
-        output[pair_j, pair_i] = 1
-    return output
+def _bpfold_finalize_contact_map(contact_map: Tensor, lengths: list[int] | None = None) -> Tensor:
+    batch = contact_map.unsqueeze(0) if contact_map.ndim == 2 else contact_map
+    if lengths is None:
+        lengths = [batch.size(1)] * batch.size(0)
+    output = torch.zeros_like(batch)
+    for i, length in enumerate(lengths):
+        # Padding is not a neighbouring base when deciding whether a pair is isolated.
+        pair_i, pair_j = _bpfold_greedy_pairs(batch[i, :length, :length])
+        pair_i, pair_j = _bpfold_remove_lone_pairs(pair_i, pair_j, length)
+        output[i, pair_i, pair_j] = 1
+        output[i, pair_j, pair_i] = 1
+    return output.view_as(contact_map)
 
 
 def _bpfold_greedy_pairs(contact_map: Tensor, loop_min_len: int = 3) -> tuple[Tensor, Tensor]:
@@ -1151,7 +1087,7 @@ class BpfoldModelOutput(ModelOutput):
     Output type for BPfold model.
 
     Args:
-        loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+        loss (`torch.FloatTensor`, *optional*, returned when `labels` are provided):
             Binary cross-entropy loss (with positive-class weighting) for base-pair prediction.
         logits (`torch.FloatTensor` of shape `(batch_size, seq_len, seq_len)`):
             Raw pre-sigmoid prediction scores averaged over ensemble members:
