@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 from torch import Tensor
-from torchmetrics.functional.classification import binary_confusion_matrix, binary_precision_recall_curve
+from torchmetrics.functional.classification import binary_confusion_matrix
 
 from .common import (
     confusion_from_items,
@@ -34,14 +34,19 @@ from .common import (
     precision_from_confusion,
     recall_from_confusion,
 )
-from .functional import binary_f1_score, binary_mcc, binary_precision, binary_recall
+from .functional import (
+    binary_f1_score,
+    binary_mcc,
+    binary_precision,
+    binary_precision_recall_curve,
+    binary_recall,
+    ranking_scores,
+)
 from .stems import (
     event_stem_ids,
+    stem_candidate_curve,
     stem_candidate_segments,
-    stem_ids_from_arrays,
-    stem_labels_from_gt,
     stem_match_indices,
-    stems_from_arrays,
     subset_stem_data,
 )
 
@@ -82,78 +87,21 @@ def crossing_events_recall(context: RnaSecondaryStructureContext) -> Tensor:
 
 
 def crossing_events_precision_recall_curve(context: RnaSecondaryStructureContext) -> Tuple[Tensor, Tensor, Tensor]:
-    pred = context.pred
-    device = pred.device
-    base = context.length + 1
+    cand_scores, start_i, start_j, cand_lengths, cand_pair_ids, cand_pair_stem = stem_candidate_segments(context.pred)
 
-    (
-        cand_scores,
-        cand_start_i,
-        cand_start_j,
-        cand_lengths,
-        cand_pair_ids,
-        cand_pair_stem,
-    ) = stem_candidate_segments(pred)
+    # Stems are ordered by their first endpoint, so the upper triangle visits each crossing once.
+    num_stems = cand_lengths.numel()
+    i, j = torch.triu_indices(num_stems, num_stems, offset=1, device=cand_scores.device)
+    crosses = (start_i[j] < start_j[i]) & (start_j[i] < start_j[j])
+    i, j = i[crosses], j[crosses]
 
-    if cand_scores.numel() == 0:
-        return binary_precision_recall_curve(
-            torch.tensor([0.0], device=device, dtype=torch.float32),
-            torch.tensor([0], device=device, dtype=torch.int64),
-        )
-
-    cand_stems = stems_from_arrays(cand_start_i, cand_start_j, cand_lengths)
-    order = torch.argsort(cand_start_i * base + cand_start_j)
-    cand_stems = cand_stems[order]
-    cand_scores = cand_scores[order]
-
-    num_stems = cand_stems.shape[0]
-    tri = torch.triu_indices(num_stems, num_stems, offset=1, device=device)
-    idx_i = tri[0]
-    idx_j = tri[1]
-    a5 = cand_stems[idx_i, 0]
-    a3 = cand_stems[idx_i, 2]
-    b5 = cand_stems[idx_j, 0]
-    b3 = cand_stems[idx_j, 2]
-    cross_mask = (a5 < b5) & (b5 < a3) & (a3 < b3)
-    event_indices = torch.stack([idx_i[cross_mask], idx_j[cross_mask]], dim=1)
-
-    if event_indices.numel() == 0:
-        pred_events = cand_start_i.new_empty((0, 8), dtype=torch.long)
-        pred_event_scores = cand_scores.new_empty((0,), dtype=torch.float32)
-    else:
-        ev_a = cand_stems[event_indices[:, 0]]
-        ev_b = cand_stems[event_indices[:, 1]]
-        events = torch.stack([ev_a, ev_b], dim=1)
-        pred_events = events.reshape(-1, 8).to(dtype=torch.long)
-        pred_event_scores = torch.minimum(cand_scores[event_indices[:, 0]], cand_scores[event_indices[:, 1]]).to(
-            dtype=torch.float32
-        )
-        uniq_pred, inv_pred = torch.unique(pred_events, return_inverse=True, dim=0)
-        if uniq_pred.shape[0] != pred_events.shape[0]:
-            agg_scores = torch.zeros(uniq_pred.shape[0], dtype=torch.float32, device=device)
-            agg_scores.scatter_reduce_(0, inv_pred, pred_event_scores, reduce="amax", include_self=False)
-            pred_events = uniq_pred
-            pred_event_scores = agg_scores
-
-    gt_events = context.target_crossing_events
-
-    if pred_events.numel() == 0:
-        return binary_precision_recall_curve(
-            torch.tensor([0.0], device=device, dtype=torch.float32),
-            torch.tensor([0], device=device, dtype=torch.int64),
-        )
-    if gt_events.numel() == 0:
-        labels_t = torch.zeros_like(pred_event_scores, dtype=torch.int64)
-        return binary_precision_recall_curve(pred_event_scores, labels_t)
+    pred_event_scores = torch.minimum(cand_scores[i], cand_scores[j])
+    labels = torch.zeros_like(pred_event_scores, dtype=torch.int64)
+    if i.numel() == 0 or context.target_crossing_events.numel() == 0:
+        return binary_precision_recall_curve(pred_event_scores, labels)
 
     tgt_mask = torch.isin(context.target_stem_ids, context.target_crossing_stem_ids)
-    tgt_start_i = context.target_stem_start_i[tgt_mask]
-    tgt_start_j = context.target_stem_start_j[tgt_mask]
-    tgt_lengths = context.target_stem_lengths[tgt_mask]
-    if tgt_lengths.numel() == 0:
-        labels_t = torch.zeros_like(pred_event_scores, dtype=torch.int64)
-        return binary_precision_recall_curve(pred_event_scores, labels_t)
-
+    tgt_ids = context.target_stem_ids[tgt_mask]
     tgt_lengths_sub, tgt_pair_ids, tgt_pair_stem = subset_stem_data(
         context.target_stem_lengths,
         context.target_stem_pair_ids,
@@ -168,22 +116,14 @@ def crossing_events_precision_recall_curve(context: RnaSecondaryStructureContext
         tgt_pair_ids,
         tgt_pair_stem,
     )
-    cand_ids = stem_ids_from_arrays(cand_start_i, cand_start_j, cand_lengths, base)
-    tgt_ids = stem_ids_from_arrays(tgt_start_i, tgt_start_j, tgt_lengths, base)
-    matched_pred_ids = cand_ids[matched_pred]
-    matched_tgt_ids = tgt_ids[matched_tgt]
-
-    target_event_ids = event_stem_ids(gt_events, base)
-    if target_event_ids.numel():
-        target_event_ids = torch.unique(target_event_ids, dim=0)
-    pred_event_ids = event_stem_ids(pred_events, base)
-    labels = torch.zeros(pred_event_ids.shape[0], device=device, dtype=torch.int64)
-    mapped = _map_event_ids(pred_event_ids, matched_pred_ids, matched_tgt_ids)
+    matched_ids = cand_lengths.new_full(cand_lengths.shape, -1)
+    matched_ids[matched_pred] = tgt_ids[matched_tgt]
+    mapped = torch.stack([matched_ids[i], matched_ids[j]], dim=1)
     mapped_mask = (mapped >= 0).all(dim=1)
     if mapped_mask.any():
         mapped_valid = mapped[mapped_mask]
         mapped_sorted = torch.sort(mapped_valid, dim=1).values
-        target_sorted = torch.sort(target_event_ids, dim=1).values
+        target_sorted = torch.sort(event_stem_ids(context.target_crossing_events, context.length + 1), dim=1).values
         matches = (mapped_sorted[:, None, :] == target_sorted[None, :, :]).all(dim=2)
         labels[mapped_mask] = matches.any(dim=1).to(dtype=torch.int64)
     return binary_precision_recall_curve(pred_event_scores, labels)
@@ -218,12 +158,6 @@ def crossing_nucleotides_precision_recall_curve(context: RnaSecondaryStructureCo
     pred = context.pred
     device = pred.device
     scores_nt = _crossing_nt_scores(pred)
-    if scores_nt.numel() == 0:
-        return binary_precision_recall_curve(
-            torch.tensor([0.0], device=device, dtype=torch.float32),
-            torch.tensor([0], device=device, dtype=torch.int64),
-        )
-
     length = context.length
     target_idx = context.target_topology.crossing_nucleotides
     y_nt = torch.zeros(length, dtype=torch.int64, device=device)
@@ -233,20 +167,14 @@ def crossing_nucleotides_precision_recall_curve(context: RnaSecondaryStructureCo
 
 
 def _crossing_nt_scores(pred: Tensor) -> Tensor:
-    if pred.ndim != 2 or pred.shape[0] != pred.shape[1]:
-        raise ValueError("pred must be a square 2D contact map")
     n = int(pred.shape[0])
-    if n == 0:
-        return pred.new_empty((0,), dtype=torch.float32)
-
-    scores = pred.to(dtype=torch.float32)
-    scores = (scores + scores.T) / 2
-    scores = scores.clone()
-    scores.fill_diagonal_(0)
-
-    best = torch.zeros(n, device=scores.device, dtype=torch.float32)
-    if n <= 2:
+    scores = ranking_scores(pred)
+    best = scores.new_zeros((n,))
+    if n < 4:
         return best
+
+    scores = (scores + scores.T) / 2
+    scores.fill_diagonal_(0)
 
     neg_inf = scores.new_full((), float("-inf"))
     row_idx = torch.arange(n, device=scores.device)[:, None]
@@ -340,36 +268,4 @@ def crossing_stem_recall(context: RnaSecondaryStructureContext) -> Tensor:
 
 
 def crossing_stem_precision_recall_curve(context: RnaSecondaryStructureContext) -> Tuple[Tensor, Tensor, Tensor]:
-    pred = context.pred
-    device = pred.device
-
-    (
-        candidate_scores,
-        _,
-        _,
-        cand_lengths,
-        cand_pair_ids,
-        cand_pair_stem,
-    ) = stem_candidate_segments(pred)
-    if candidate_scores.numel() == 0:
-        return binary_precision_recall_curve(
-            torch.tensor([0.0], device=device, dtype=torch.float32),
-            torch.tensor([0], device=device, dtype=torch.int64),
-        )
-
-    gt_lengths = context.target_stem_lengths
-    gt_mask = torch.isin(context.target_stem_ids, context.target_crossing_stem_ids)
-
-    labels = stem_labels_from_gt(
-        cand_lengths,
-        gt_lengths,
-        cand_pair_ids=cand_pair_ids,
-        cand_pair_stem=cand_pair_stem,
-        gt_pair_ids=context.target_stem_pair_ids,
-        gt_pair_stem=context.target_stem_pair_stem,
-        gt_mask=gt_mask,
-    )
-
-    scores_t = candidate_scores.to(dtype=torch.float32)
-    labels_t = labels.to(dtype=torch.int64)
-    return binary_precision_recall_curve(scores_t, labels_t)
+    return stem_candidate_curve(context, crossing=True)

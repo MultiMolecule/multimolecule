@@ -25,40 +25,38 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 from torch import Tensor
-from torchmetrics.functional.classification import binary_precision_recall_curve
 
-from ....utils.rna.secondary_structure import StemEdgeType, contact_map_to_pairs, pairs_to_stem_segment_arrays
+from ....utils.rna.secondary_structure import StemEdgeType, contact_map_to_pairs, pairs_to_duplex_segment_arrays
+from ....utils.rna.secondary_structure.notations import _torch_contact_map_to_pairs_float
 from .common import (
     MATCH_TIEBREAK_OVERLAP,
     MATCH_TIEBREAK_SIZE,
     bipartite_match,
     f1_from_confusion,
     make_confusion_matrix,
+    neighbor_match_score,
     pack_neighbors,
     pair_overlap_score_matrix,
     precision_from_confusion,
     recall_from_confusion,
 )
+from .functional import binary_precision_recall_curve, ranking_scores
 
 if TYPE_CHECKING:
     from .context import RnaSecondaryStructureContext
 
-# Fixed evaluation constants; keep internal to avoid tunable metrics.
 _STEM_PR_MIN_LEN = 2
-_STEM_PR_SCORE_AGG = "min"
 
 
-def stems_from_arrays(start_i: Tensor, start_j: Tensor, lengths: Tensor) -> Tensor:
-    stop_i = start_i + lengths - 1
-    stop_j = start_j - lengths + 1
-    return torch.stack([start_i, stop_i, start_j, stop_j], dim=1)
+def stems_from_arrays(lengths: Tensor, pair_ids: Tensor, base: int) -> Tensor:
+    """Recover each stem's endpoints from its first and last actual pairs."""
+    ends = lengths.cumsum(0)
+    first, last = pair_ids[ends - lengths], pair_ids[ends - 1]
+    return torch.stack([first // base, last // base, first % base, last % base], dim=1)
 
 
-def stem_ids_from_arrays(start_i: Tensor, start_j: Tensor, lengths: Tensor, base: int) -> Tensor:
-    stop_i = start_i + lengths - 1
-    stop_j = start_j - lengths + 1
-    base = int(base)
-    return (((start_i * base + stop_i) * base + start_j) * base) + stop_j
+def stem_ids_from_arrays(lengths: Tensor, pair_ids: Tensor, base: int) -> Tensor:
+    return _stem_ids_from_stems(stems_from_arrays(lengths, pair_ids, base), base)
 
 
 def _stem_ids_from_stems(stems: Tensor, base: int) -> Tensor:
@@ -70,65 +68,26 @@ def _stem_ids_from_stems(stems: Tensor, base: int) -> Tensor:
 
 
 def event_stem_ids(events: Tensor, base: int) -> Tensor:
-    if events.numel() == 0:
-        return events.new_empty((0, 2), dtype=torch.long)
-    stems = events.reshape(-1, 2, 4).to(dtype=torch.long)
-    stem_a = _stem_ids_from_stems(stems[:, 0], base)
-    stem_b = _stem_ids_from_stems(stems[:, 1], base)
-    return torch.stack([stem_a, stem_b], dim=1)
+    return _stem_ids_from_stems(events.reshape(-1, 4), base).reshape(-1, 2)
 
 
 def stem_ids_from_events(events: Tensor, base: int) -> Tensor:
-    if events.numel() == 0:
-        return events.new_empty((0,), dtype=torch.long)
-    base = int(base)
-    stems = events.to(dtype=torch.long)
-    a = stems[:, 0]
-    b = stems[:, 1]
-    stem_a = (((a[:, 0] * base + a[:, 1]) * base + a[:, 2]) * base) + a[:, 3]
-    stem_b = (((b[:, 0] * base + b[:, 1]) * base + b[:, 2]) * base) + b[:, 3]
-    return torch.unique(torch.cat([stem_a, stem_b]))
+    return torch.unique(event_stem_ids(events, base))
 
 
 def stem_segment_data(pairs: Tensor, base: int) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    if pairs.numel() == 0:
-        empty = pairs.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty, empty, empty
-    start_i, start_j, lengths = pairs_to_stem_segment_arrays(pairs)
-    if start_i.numel() == 0:
-        empty = pairs.new_empty((0,), dtype=torch.long)
-        return empty, empty, empty, empty, empty
-    num_stems = int(start_i.numel())
-    total_pairs = lengths.sum()
-    stem_ids = torch.repeat_interleave(torch.arange(num_stems, device=pairs.device), lengths)
-    prefix = lengths.cumsum(0)
-    offsets = torch.arange(total_pairs, device=pairs.device) - torch.repeat_interleave(prefix - lengths, lengths)
-    pair_i = start_i[stem_ids] + offsets
-    pair_j = start_j[stem_ids] - offsets
-    base = int(base)
-    pair_ids = (pair_i * base + pair_j).to(dtype=torch.long)
-    return start_i, start_j, lengths, pair_ids, stem_ids.to(dtype=torch.long)
+    # A stem can span bulges, so its pairs need not be adjacent on either strand.
+    pair_i, pair_j, starts, lengths = pairs_to_duplex_segment_arrays(pairs)
+    stem_ids = torch.repeat_interleave(torch.arange(starts.numel(), device=pairs.device), lengths)
+    pair_ids = pair_i * base + pair_j
+    return pair_i[starts], pair_j[starts], lengths, pair_ids, stem_ids
 
 
 def stem_pair_data_from_segments(segments, base: int, device: torch.device) -> Tuple[Tensor, Tensor, Tensor]:
-    if not segments:
-        empty = torch.empty((0,), device=device, dtype=torch.long)
-        return empty, empty, empty
-    starts_5p = torch.tensor([seg.start_5p for seg in segments], device=device, dtype=torch.long)
-    starts_3p = torch.tensor([seg.start_3p for seg in segments], device=device, dtype=torch.long)
     lengths = torch.tensor([len(seg) for seg in segments], device=device, dtype=torch.long)
-    total_pairs = lengths.sum()
-    if total_pairs.numel() == 0 or int(total_pairs.item()) == 0:
-        empty = torch.empty((0,), device=device, dtype=torch.long)
-        return lengths, empty, empty
     stem_ids = torch.repeat_interleave(torch.arange(len(segments), device=device), lengths)
-    offsets = torch.arange(int(total_pairs.item()), device=device) - torch.repeat_interleave(
-        lengths.cumsum(0) - lengths, lengths
-    )
-    pair_i = starts_5p[stem_ids] + offsets
-    pair_j = starts_3p[stem_ids] - offsets
-    pair_ids = (pair_i * base + pair_j).to(dtype=torch.long)
-    return lengths, pair_ids, stem_ids.to(dtype=torch.long)
+    pair_ids = torch.tensor([i * base + j for seg in segments for i, j in seg.pairs], device=device, dtype=torch.long)
+    return lengths, pair_ids, stem_ids
 
 
 def stem_edge_adjacency_by_type(edges, stem_count: int) -> dict[int, dict[int, set[int]]]:
@@ -137,15 +96,13 @@ def stem_edge_adjacency_by_type(edges, stem_count: int) -> dict[int, dict[int, s
     }
     for edge in edges:
         if hasattr(edge, "src"):
-            src = int(edge.src)
-            dst = int(edge.dst)
-            edge_type = int(edge.type)
+            src, dst, edge_type = int(edge.src), int(edge.dst), int(edge.type)
         else:
             src, dst, edge_type = edge
-        if src < 0 or dst < 0 or src >= stem_count or dst >= stem_count:
-            continue
+        if src not in adj or dst not in adj:
+            raise ValueError(f"Invalid stem edge endpoints ({src}, {dst}) for {stem_count} stems")
         if edge_type not in adj[src]:
-            continue
+            raise ValueError(f"Unknown stem edge type {edge_type}")
         adj[src][edge_type].add(dst)
     return adj
 
@@ -216,27 +173,8 @@ def _stem_adjacency_score_matrix(
             typed[pi, tj] = torch.where(max_val >= 0, torch.minimum(max_val / denom, one), typed[pi, tj])
 
         mask_general = (pred_len > 1) & (tgt_len > 1)
-        if mask_general.any():
-            pair_idx = torch.nonzero(mask_general, as_tuple=False)
-            for pair in pair_idx:
-                i = int(pair[0].item())
-                j = int(pair[1].item())
-                pred_ids = pred_padded[i]
-                tgt_ids = tgt_padded[j]
-                pred_ids = pred_ids[pred_ids >= 0]
-                tgt_ids = tgt_ids[tgt_ids >= 0]
-                if pred_ids.numel() == 0 or tgt_ids.numel() == 0:
-                    continue
-                sub = scores[pred_ids][:, tgt_ids]
-                if not bool((sub >= 0).any().item()):
-                    continue
-                matched_pred, matched_tgt = bipartite_match(sub)
-                if matched_pred.numel() == 0:
-                    continue
-                sim_sum = sub[matched_pred, matched_tgt].sum()
-                denom = float(max(pred_ids.numel(), tgt_ids.numel()))
-                if denom > 0:
-                    typed[i, j] = torch.minimum(sim_sum / denom, one)
+        for i, j in torch.nonzero(mask_general).tolist():
+            typed[i, j] = neighbor_match_score(scores, pred_padded[i], tgt_padded[j])
 
         score_mat += typed
 
@@ -279,53 +217,6 @@ def stem_score_matrix(
         tgt_size_mat = tgt_lengths.unsqueeze(0).to(dtype=torch.float32).expand_as(score_mat)
         score_mat[valid] += tgt_size_mat[valid] * MATCH_TIEBREAK_SIZE
     return score_mat
-
-
-def _stem_topology_confusion(context: RnaSecondaryStructureContext) -> Tensor:
-    device = context.device
-    pred_segments, pred_edges = context.pred_topology.stem_graph_components()
-    tgt_segments, tgt_edges = context.target_topology.stem_graph_components()
-    pred_total = len(pred_segments)
-    tgt_total = len(tgt_segments)
-
-    if pred_total == 0 and tgt_total == 0:
-        return torch.zeros((2, 2), dtype=torch.float32, device=device)
-    if pred_total == 0:
-        tgt_total_t = torch.tensor(float(tgt_total), device=device)
-        zero = tgt_total_t.new_zeros(())
-        return make_confusion_matrix(zero, zero, tgt_total_t)
-    if tgt_total == 0:
-        pred_total_t = torch.tensor(float(pred_total), device=device)
-        zero = pred_total_t.new_zeros(())
-        return make_confusion_matrix(zero, pred_total_t, zero)
-
-    base = context.length + 1
-    matched = 0
-    if pred_segments and tgt_segments:
-        pred_lengths, pred_pair_ids, pred_pair_stem = stem_pair_data_from_segments(pred_segments, base, device)
-        tgt_lengths, tgt_pair_ids, tgt_pair_stem = stem_pair_data_from_segments(tgt_segments, base, device)
-        pred_adj = stem_edge_adjacency_by_type(pred_edges, len(pred_segments))
-        tgt_adj = stem_edge_adjacency_by_type(tgt_edges, len(tgt_segments))
-        score_mat = stem_score_matrix(
-            pred_lengths,
-            pred_pair_ids,
-            pred_pair_stem,
-            tgt_lengths,
-            tgt_pair_ids,
-            tgt_pair_stem,
-            pred_adj,
-            tgt_adj,
-            device=device,
-        )
-        matched_pred, _ = bipartite_match(score_mat)
-        matched = int(matched_pred.numel())
-
-    tp = torch.tensor(float(matched), device=device)
-    pred_total_t = torch.tensor(float(pred_total), device=device)
-    tgt_total_t = torch.tensor(float(tgt_total), device=device)
-    fp = pred_total_t - tp
-    fn = tgt_total_t - tp
-    return make_confusion_matrix(tp, fp, fn)
 
 
 def subset_stem_data(
@@ -479,7 +370,9 @@ def stem_pairs_confusion(context: RnaSecondaryStructureContext) -> Tensor:
 
 
 def stem_confusion(context: RnaSecondaryStructureContext) -> Tensor:
-    return _stem_topology_confusion(context)
+    pred_total, target_total, _, _, mapping = context._stem_assignment
+    tp = torch.tensor(len(mapping), device=context.device, dtype=torch.get_default_dtype())
+    return make_confusion_matrix(tp, pred_total - tp, target_total - tp)
 
 
 def stem_f1(context: RnaSecondaryStructureContext) -> Tensor:
@@ -513,90 +406,41 @@ def stem_pairs_recall(context: RnaSecondaryStructureContext) -> Tensor:
 
 
 def stem_precision_recall_curve(context: RnaSecondaryStructureContext) -> Tuple[Tensor, Tensor, Tensor]:
-    pred = context.pred
-    device = pred.device
+    return stem_candidate_curve(context)
 
-    (
-        candidate_scores,
-        _,
-        _,
-        cand_lengths,
-        cand_pair_ids,
-        cand_pair_stem,
-    ) = stem_candidate_segments(pred)
-    if candidate_scores.numel() == 0:
-        return binary_precision_recall_curve(
-            torch.tensor([0.0], device=device, dtype=torch.float32),
-            torch.tensor([0], device=device, dtype=torch.int64),
-        )
 
-    gt_lengths = context.target_stem_lengths
+def stem_candidate_curve(
+    context: RnaSecondaryStructureContext, *, crossing: bool = False
+) -> Tuple[Tensor, Tensor, Tensor]:
+    scores, _, _, lengths, pair_ids, pair_stem = stem_candidate_segments(context.pred)
+    if scores.numel() == 0:
+        return binary_precision_recall_curve(scores, lengths.new_empty(0))
     labels = stem_labels_from_gt(
-        cand_lengths,
-        gt_lengths,
-        cand_pair_ids=cand_pair_ids,
-        cand_pair_stem=cand_pair_stem,
+        lengths,
+        context.target_stem_lengths,
+        cand_pair_ids=pair_ids,
+        cand_pair_stem=pair_stem,
         gt_pair_ids=context.target_stem_pair_ids,
         gt_pair_stem=context.target_stem_pair_stem,
+        gt_mask=torch.isin(context.target_stem_ids, context.target_crossing_stem_ids) if crossing else None,
     )
-
-    scores_t = candidate_scores.to(dtype=torch.float32)
-    labels_t = labels.to(dtype=torch.int64)
-    return binary_precision_recall_curve(scores_t, labels_t)
+    return binary_precision_recall_curve(scores, labels)
 
 
 def stem_candidate_segments(scores: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    min_len = _STEM_PR_MIN_LEN
-    score_agg = _STEM_PR_SCORE_AGG
-    pairs = contact_map_to_pairs(scores, unsafe=True, threshold=0.0)
-    if pairs.numel() == 0:
-        empty_scores = scores.new_empty((0,), dtype=torch.float32)
-        empty_idx = scores.new_empty((0,), dtype=torch.long)
-        return empty_scores, empty_idx, empty_idx, empty_idx, empty_idx, empty_idx
-    start_i, start_j, lengths = pairs_to_stem_segment_arrays(pairs)
-    if start_i.numel() == 0:
-        empty_scores = scores.new_empty((0,), dtype=torch.float32)
-        empty_idx = scores.new_empty((0,), dtype=torch.long)
-        return empty_scores, empty_idx, empty_idx, empty_idx, empty_idx, empty_idx
-
-    keep = lengths >= min_len
-    keep_idx = torch.nonzero(keep, as_tuple=False).view(-1)
-    if keep_idx.numel() == 0:
-        empty_scores = scores.new_empty((0,), dtype=torch.float32)
-        empty_idx = scores.new_empty((0,), dtype=torch.long)
-        return empty_scores, empty_idx, empty_idx, empty_idx, empty_idx, empty_idx
-    start_i = start_i[keep_idx]
-    start_j = start_j[keep_idx]
-    lengths = lengths[keep_idx]
-
-    num_stems = int(start_i.numel())
-    total_pairs = lengths.sum()
-    stem_ids = torch.repeat_interleave(torch.arange(num_stems, device=scores.device), lengths)
-    prefix = lengths.cumsum(0)
-    offsets = torch.arange(total_pairs, device=scores.device) - torch.repeat_interleave(prefix - lengths, lengths)
-    pair_i = start_i[stem_ids] + offsets
-    pair_j = start_j[stem_ids] - offsets
-    pair_scores = scores[pair_i, pair_j].to(dtype=torch.float32)
-
-    if score_agg == "mean":
-        sums = torch.zeros(num_stems, device=scores.device, dtype=pair_scores.dtype)
-        sums.scatter_add_(0, stem_ids, pair_scores)
-        cand_scores = sums / lengths.to(dtype=pair_scores.dtype)
+    if scores.is_floating_point():
+        pairs = _torch_contact_map_to_pairs_float(scores, scores > 0, unsafe=True, matching="greedy")
     else:
-        fill_value = pair_scores.max()
-        cand_scores = fill_value.expand(num_stems).clone()
-        cand_scores.scatter_reduce_(0, stem_ids, pair_scores, reduce="amin", include_self=True)
-
+        pairs = contact_map_to_pairs(scores, unsafe=True)
     base = int(scores.shape[0]) + 1
-    pair_ids = pair_i * base + pair_j
-    return (
-        cand_scores,
-        start_i.to(dtype=torch.long),
-        start_j.to(dtype=torch.long),
-        lengths.to(dtype=torch.long),
-        pair_ids.to(dtype=torch.long),
-        stem_ids.to(dtype=torch.long),
-    )
+    start_i, start_j, lengths, pair_ids, stem_ids = stem_segment_data(pairs, base)
+    keep = lengths >= _STEM_PR_MIN_LEN
+    lengths, pair_ids, stem_ids = subset_stem_data(lengths, pair_ids, stem_ids, keep)
+    pair_scores = ranking_scores(scores[pair_ids // base, pair_ids % base])
+    cand_scores = pair_scores.new_zeros(lengths.shape)
+    cand_scores.scatter_reduce_(0, stem_ids, pair_scores, reduce="amin", include_self=False)
+
+    return cand_scores, start_i[keep], start_j[keep], lengths, pair_ids, stem_ids
 
 
 def stem_labels_from_gt(

@@ -26,9 +26,9 @@ import torch
 
 from multimolecule.metrics.rna.secondary_structure import pseudoknot
 from tests.metrics.rna.secondary_structure.utils import (
-    assert_context_confusion_metric_family,
     assert_precision_recall_curve_contract,
     context_from_dot_bracket,
+    context_from_pred_target,
 )
 
 
@@ -62,14 +62,36 @@ def test_crossing_metrics_match_numeric_fixture(crossing_miss_context) -> None:
     assert pseudoknot.crossing_stem_f1(crossing_miss_context) == pytest.approx(0.0)
 
 
-def test_crossing_event_metric_family_uses_context_confusion(perfect_crossing_context) -> None:
-    assert_context_confusion_metric_family(
-        perfect_crossing_context,
-        perfect_crossing_context.crossing_events_confusion,
-        pseudoknot.crossing_events_precision,
-        pseudoknot.crossing_events_recall,
-        pseudoknot.crossing_events_f1,
-    )
+def test_bulged_crossing_scores() -> None:
+    context = context_from_dot_bracket("(.(.[[..)).]]")
+    assert pseudoknot.crossing_events_f1(context) == pytest.approx(1.0)
+    assert pseudoknot.crossing_stem_f1(context) == pytest.approx(1.0)
+    precision, recall, _ = pseudoknot.crossing_events_precision_recall_curve(context)
+    assert precision[0] == recall[0] == 1
+
+
+def test_shared_crossing_stem() -> None:
+    context = context_from_dot_bracket("([)(])")
+    assert context.crossing_events_confusion.tolist() == [[0, 0], [0, 2]]
+    assert context.crossing_stem_confusion.tolist() == [[0, 0], [0, 3]]
+    assert pseudoknot.crossing_events_f1(context) == 1
+
+
+def test_missing_crossing_event() -> None:
+    context = context_from_pred_target("([).].", "([)(])", "A" * 6)
+    assert context.crossing_events_confusion.tolist() == [[0, 0], [1, 1]]
+    assert pseudoknot.crossing_events_precision(context) == 1
+    assert pseudoknot.crossing_events_recall(context) == pytest.approx(1 / 2)
+    assert pseudoknot.crossing_events_f1(context) == pytest.approx(2 / 3)
+
+
+def test_crossing_stem_candidates() -> None:
+    # Two crossing stems and one nested stem have the same confidence.
+    context = context_from_dot_bracket("(([[))]]((..))")
+    precision, recall, thresholds = pseudoknot.crossing_stem_precision_recall_curve(context)
+    assert thresholds.tolist() == [1]
+    assert precision.tolist() == pytest.approx([2 / 3, 1])
+    assert recall.tolist() == [1, 0]
 
 
 @pytest.mark.parametrize(
@@ -86,6 +108,7 @@ def test_crossing_event_metric_family_uses_context_confusion(perfect_crossing_co
     [
         pytest.param("(([[))]]", "ACGAUGUC", id="positive"),
         pytest.param("....", "AAAA", id="empty"),
+        pytest.param(".", "A", id="singleton"),
     ],
 )
 def test_crossing_precision_recall_curve_contract(metric, dot_bracket: str, sequence: str) -> None:

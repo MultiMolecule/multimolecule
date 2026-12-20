@@ -21,20 +21,17 @@
 
 from __future__ import annotations
 
+import pytest
+import torch
+
 from multimolecule.metrics.rna.secondary_structure import paired
-from tests.metrics.rna.secondary_structure.utils import assert_confusion_metric_family
 
 
-def test_paired_nucleotide_metric_family(perfect_nested_context) -> None:
-    assert_confusion_metric_family(
-        perfect_nested_context,
-        paired.paired_nucleotides_confusion,
-        paired.paired_nucleotides_precision,
-        paired.paired_nucleotides_recall,
-        paired.paired_nucleotides_f1,
-    )
-
-
-def test_paired_nucleotide_mcc_is_bounded(perfect_nested_context) -> None:
-    value = paired.paired_nucleotides_mcc(perfect_nested_context)
-    assert -1.0 <= float(value.item()) <= 1.0
+def test_paired_nucleotides(noncanonical_context) -> None:
+    # Predicted paired sites {1, 2, 3, 4}, reference {0, 1, 4, 5}.
+    confusion = paired.paired_nucleotides_confusion(noncanonical_context)
+    torch.testing.assert_close(confusion, torch.tensor([[0, 2], [2, 2]]))
+    assert paired.paired_nucleotides_precision(noncanonical_context) == pytest.approx(0.5)
+    assert paired.paired_nucleotides_recall(noncanonical_context) == pytest.approx(0.5)
+    assert paired.paired_nucleotides_f1(noncanonical_context) == pytest.approx(0.5)
+    assert paired.paired_nucleotides_mcc(noncanonical_context) == pytest.approx(-0.5)

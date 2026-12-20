@@ -140,9 +140,16 @@ def test_loop_taxonomy_and_segment_overlap_components() -> None:
         enforce_end_side=True,
     )
     assert pred_sizes_empty.shape == (0,)
-    assert tgt_sizes_empty.shape == (2,)
+    assert tgt_sizes_empty.tolist() == [3.0, 2.0]
     assert overlap_empty.shape == (0, 2)
     assert valid_empty.shape == (0, 2)
+
+    pred_sizes, tgt_sizes, overlap, valid = common.segment_overlap_components(
+        pred_segments, [], device=torch.device("cpu"), enforce_end_side=True
+    )
+    assert pred_sizes.tolist() == [3.0, 2.0]
+    assert tgt_sizes.shape == (0,)
+    assert overlap.shape == valid.shape == (2, 0)
 
 
 def test_confusion_exact_error_and_bipartite_matching() -> None:

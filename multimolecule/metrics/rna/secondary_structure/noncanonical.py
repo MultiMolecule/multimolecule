@@ -38,34 +38,19 @@ if TYPE_CHECKING:
 
 
 def noncanonical_pairs_confusion(context: RnaSecondaryStructureContext) -> Tensor:
-    device = context.device
-    pred_nc = context.pred_noncanonical_pairs
-    target_nc = context.target_noncanonical_pairs
-    return confusion_from_items(pred_nc, target_nc, device)
+    return confusion_from_items(context.pred_noncanonical_pairs, context.target_noncanonical_pairs, context.device)
 
 
 def noncanonical_pairs_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    device = context.device
-    pred_nc = context.pred_noncanonical_pairs
-    target_nc = context.target_noncanonical_pairs
-    cm = confusion_from_items(pred_nc, target_nc, device)
-    return f1_from_confusion(cm, device)
+    return f1_from_confusion(noncanonical_pairs_confusion(context), context.device)
 
 
 def noncanonical_pairs_precision(context: RnaSecondaryStructureContext) -> Tensor:
-    device = context.device
-    pred_nc = context.pred_noncanonical_pairs
-    target_nc = context.target_noncanonical_pairs
-    cm = confusion_from_items(pred_nc, target_nc, device)
-    return precision_from_confusion(cm, device)
+    return precision_from_confusion(noncanonical_pairs_confusion(context), context.device)
 
 
 def noncanonical_pairs_recall(context: RnaSecondaryStructureContext) -> Tensor:
-    device = context.device
-    pred_nc = context.pred_noncanonical_pairs
-    target_nc = context.target_noncanonical_pairs
-    cm = confusion_from_items(pred_nc, target_nc, device)
-    return recall_from_confusion(cm, device)
+    return recall_from_confusion(noncanonical_pairs_confusion(context), context.device)
 
 
 def noncanonical_pairs_precision_recall_curve(context: RnaSecondaryStructureContext) -> Tuple[Tensor, Tensor, Tensor]:

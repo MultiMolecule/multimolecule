@@ -21,7 +21,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING
 
 from torch import Tensor
 from torchmetrics.functional.classification import binary_confusion_matrix
@@ -32,30 +32,21 @@ if TYPE_CHECKING:
     from .context import RnaSecondaryStructureContext
 
 
-def _paired_nucleotide_labels(context: RnaSecondaryStructureContext) -> Tuple[Tensor, Tensor]:
-    return context.paired_labels
-
-
 def paired_nucleotides_confusion(context: RnaSecondaryStructureContext) -> Tensor:
-    preds, targets = _paired_nucleotide_labels(context)
-    return binary_confusion_matrix(preds, targets)
+    return binary_confusion_matrix(*context.paired_labels)
 
 
 def paired_nucleotides_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    preds, targets = _paired_nucleotide_labels(context)
-    return binary_f1_score(preds, targets)
+    return binary_f1_score(*context.paired_labels)
 
 
 def paired_nucleotides_mcc(context: RnaSecondaryStructureContext) -> Tensor:
-    preds, targets = _paired_nucleotide_labels(context)
-    return binary_mcc(preds, targets)
+    return binary_mcc(*context.paired_labels)
 
 
 def paired_nucleotides_precision(context: RnaSecondaryStructureContext) -> Tensor:
-    preds, targets = _paired_nucleotide_labels(context)
-    return binary_precision(preds, targets)
+    return binary_precision(*context.paired_labels)
 
 
 def paired_nucleotides_recall(context: RnaSecondaryStructureContext) -> Tensor:
-    preds, targets = _paired_nucleotide_labels(context)
-    return binary_recall(preds, targets)
+    return binary_recall(*context.paired_labels)

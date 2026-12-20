@@ -25,6 +25,7 @@ import torch
 from torch import Tensor
 from torchmetrics.functional.classification import binary_auroc as _binary_auroc
 from torchmetrics.functional.classification import binary_average_precision as _binary_auprc
+from torchmetrics.functional.classification import binary_precision_recall_curve as _binary_precision_recall_curve
 
 
 def _binary_stats(preds: Tensor, targets: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
@@ -65,18 +66,18 @@ def binary_f1_score(preds: Tensor, targets: Tensor) -> Tensor:
     return (2 * tp) / ((2 * tp) + fp + fn)
 
 
+def _mcc(tp: Tensor, fp: Tensor, fn: Tensor, total: int) -> Tensor:
+    tn = total - tp - fp - fn
+    denom = (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)
+    sqrt_denom = torch.sqrt(denom)
+    return torch.where(sqrt_denom > 0, (tp * tn - fp * fn) / sqrt_denom, 0.0)
+
+
 def binary_mcc(preds: Tensor, targets: Tensor) -> Tensor:
     tp, fp, fn, pred_pos, target_pos = _binary_stats(preds, targets)
     if pred_pos.item() == 0 and target_pos.item() == 0:
         return tp.new_full((), float("nan"))
-    total = torch.tensor(preds.numel(), device=tp.device, dtype=torch.float32)
-    if total.item() == 0:
-        return tp.new_full((), float("nan"))
-    tn = total - tp - fp - fn
-    denom = (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)
-    sqrt_denom = torch.sqrt(denom)
-    zero = tp.new_zeros(())
-    return torch.where(sqrt_denom > 0, (tp * tn - fp * fn) / sqrt_denom, zero)
+    return _mcc(tp, fp, fn, preds.numel())
 
 
 def binary_prf_mcc(preds: Tensor, targets: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -91,30 +92,24 @@ def binary_prf_mcc(preds: Tensor, targets: Tensor) -> tuple[Tensor, Tensor, Tens
     recall = tp / target_pos if target_pos.item() > 0 else zero
     f1 = (2 * tp) / ((2 * tp) + fp + fn)
 
-    total = torch.tensor(preds.numel(), device=tp.device, dtype=torch.float32)
-    if total.item() == 0:
-        mcc = nan
-    else:
-        tn = total - tp - fp - fn
-        denom = (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)
-        sqrt_denom = torch.sqrt(denom)
-        mcc = torch.where(sqrt_denom > 0, (tp * tn - fp * fn) / sqrt_denom, zero)
-    return precision, recall, f1, mcc
+    return precision, recall, f1, _mcc(tp, fp, fn, preds.numel())
 
 
 def f1_from_pr(precision: Tensor, recall: Tensor) -> Tensor:
     denom = precision + recall
-    if denom.numel() == 1:
-        if torch.isnan(denom):
-            return torch.tensor(float("nan"), device=precision.device, dtype=precision.dtype)
-        if denom.item() == 0:
-            return torch.zeros((), device=precision.device, dtype=precision.dtype)
-        return (2 * precision * recall) / denom
-    out = torch.zeros_like(denom)
-    mask = denom != 0
-    if mask.any():
-        out[mask] = (2 * precision[mask] * recall[mask]) / denom[mask]
-    return out
+    return torch.where(denom == 0, 0.0, (2 * precision * recall) / denom)
+
+
+def ranking_scores(scores: Tensor) -> Tensor:
+    """Use at least float32 for ranking without collapsing distinct float64 scores."""
+    return scores.to(dtype=torch.promote_types(scores.dtype, torch.float32))
+
+
+def binary_precision_recall_curve(scores: Tensor, targets: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    if scores.numel() == 0:
+        # Use the same all-negative curve for every empty set of candidates.
+        scores, targets = scores.new_zeros(1), targets.new_zeros(1)
+    return _binary_precision_recall_curve(ranking_scores(scores), targets)
 
 
 def binary_auroc(scores: Tensor, targets: Tensor) -> Tensor:
@@ -124,7 +119,7 @@ def binary_auroc(scores: Tensor, targets: Tensor) -> Tensor:
     target_pos = targets_bool.sum()
     if target_pos.item() == 0:
         return scores.new_full((), float("nan"), dtype=torch.float32)
-    return _binary_auroc(scores.to(dtype=torch.float32), targets.to(dtype=torch.int64))
+    return _binary_auroc(ranking_scores(scores), targets.to(dtype=torch.int64))
 
 
 def binary_auprc(scores: Tensor, targets: Tensor) -> Tensor:
@@ -134,4 +129,4 @@ def binary_auprc(scores: Tensor, targets: Tensor) -> Tensor:
     target_pos = targets_bool.sum()
     if target_pos.item() == 0:
         return scores.new_full((), float("nan"), dtype=torch.float32)
-    return _binary_auprc(scores.to(dtype=torch.float32), targets.to(dtype=torch.int64))
+    return _binary_auprc(ranking_scores(scores), targets.to(dtype=torch.int64))

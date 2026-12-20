@@ -23,11 +23,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Tuple
 
-import torch
 from torch import Tensor
 
 from .common import pair_error_rate as pair_error_rate_from_pairs
 from .common import pair_exact_match as pair_exact_match_from_pairs
+from .common import pair_scores_and_targets
 from .functional import binary_f1_score
 from .functional import binary_mcc as binary_mcc_from_labels
 from .functional import binary_precision as binary_precision_from_labels
@@ -37,36 +37,29 @@ if TYPE_CHECKING:
     from .context import RnaSecondaryStructureContext
 
 
-def _pair_labels(context: RnaSecondaryStructureContext) -> Tuple[Tensor, Tensor]:
-    tri = torch.triu_indices(context.length, context.length, offset=1, device=context.device)
-    preds = context.pred[tri[0], tri[1]]
-    targets = context.target_pairs.new_zeros((tri.shape[1],), dtype=torch.bool)
-    if context.target_pairs.numel() != 0:
-        pair_ids = context.target_pairs[:, 0] * context.length + context.target_pairs[:, 1]
-        tri_ids = tri[0] * context.length + tri[1]
-        targets = torch.isin(tri_ids, pair_ids)
-    if preds.is_floating_point():
-        preds = preds >= context.threshold
-    return preds.to(dtype=torch.int64), targets.to(dtype=torch.int64)
+def _pair_scores_and_labels(context: RnaSecondaryStructureContext) -> Tuple[Tensor, Tensor, Tensor]:
+    scores, targets = pair_scores_and_targets(context.pred, context.target_pairs)
+    preds = scores >= context.threshold if scores.is_floating_point() else scores
+    return scores, preds, targets
 
 
 def binary_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    preds, targets = _pair_labels(context)
+    _, preds, targets = _pair_scores_and_labels(context)
     return binary_f1_score(preds, targets)
 
 
 def binary_mcc(context: RnaSecondaryStructureContext) -> Tensor:
-    preds, targets = _pair_labels(context)
+    _, preds, targets = _pair_scores_and_labels(context)
     return binary_mcc_from_labels(preds, targets)
 
 
 def binary_precision(context: RnaSecondaryStructureContext) -> Tensor:
-    preds, targets = _pair_labels(context)
+    _, preds, targets = _pair_scores_and_labels(context)
     return binary_precision_from_labels(preds, targets)
 
 
 def binary_recall(context: RnaSecondaryStructureContext) -> Tensor:
-    preds, targets = _pair_labels(context)
+    _, preds, targets = _pair_scores_and_labels(context)
     return binary_recall_from_labels(preds, targets)
 
 

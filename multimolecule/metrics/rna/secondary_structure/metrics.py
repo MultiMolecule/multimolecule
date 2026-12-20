@@ -22,7 +22,6 @@
 from __future__ import annotations
 
 import math
-import warnings
 from collections.abc import Sequence
 from typing import List
 
@@ -40,9 +39,10 @@ from .common import (
     recall_from_confusion,
 )
 from .context import RnaSecondaryStructureContext
-from .functional import binary_auprc, binary_auroc, binary_prf_mcc, f1_from_pr
+from .functional import binary_auprc, binary_auroc, binary_prf_mcc
 from .graph import loop_helix_graph_ged
 from .noncanonical import noncanonical_pairs_confusion
+from .pair import _pair_scores_and_labels
 from .pseudoknot import crossing_pairs_confusion
 from .stems import stem_confusion
 
@@ -73,7 +73,8 @@ class RnaSecondaryStructureMetrics(AverageMeters):
         seq_list = _as_sequence_list(sequences, expected=len(pred_list))
         if threshold is None:
             threshold = self.threshold
-        did_warn_sigmoid = False
+        # Commit only complete batches, even if a later sample fails validation.
+        updates: list[tuple[str, float]] = []
 
         def _update_meter(name: str, value: Tensor | float) -> None:
             if isinstance(value, Tensor):
@@ -82,7 +83,7 @@ class RnaSecondaryStructureMetrics(AverageMeters):
                 scalar = float(value)
             if not math.isfinite(scalar):
                 return
-            self[name].update(scalar, n=1)
+            updates.append((name, scalar))
 
         def _update_confusion_family(prefix: str, confusion: Tensor, *, device: torch.device) -> None:
             _update_meter(f"{prefix}_precision", precision_from_confusion(confusion, device))
@@ -96,43 +97,17 @@ class RnaSecondaryStructureMetrics(AverageMeters):
             _update_meter(f"{prefix}_f1", f1)
             _update_meter(f"{prefix}_mcc", mcc)
 
-        def _update_overlap_family(prefix: str, precision: Tensor, recall: Tensor) -> None:
+        def _update_overlap_family(prefix: str, precision: Tensor, recall: Tensor, f1: Tensor) -> None:
             _update_meter(f"{prefix}_precision", precision)
             _update_meter(f"{prefix}_recall", recall)
-            _update_meter(f"{prefix}_f1", f1_from_pr(precision, recall))
+            _update_meter(f"{prefix}_f1", f1)
 
         for pred_map, target_map, sequence in zip(pred_list, target_list, seq_list):
-            n = target_map.shape[0]
-            tri = torch.triu_indices(n, n, offset=1, device=target_map.device)
-            pred_lin = pred_map[tri[0], tri[1]]
-            target_lin = target_map[tri[0], tri[1]].to(dtype=torch.int64)
-            if pred_lin.is_floating_point():
-                pred_scores = pred_lin.to(dtype=torch.float32)
-                if pred_scores.numel():
-                    min_val = float(pred_scores.min().item())
-                    max_val = float(pred_scores.max().item())
-                    if min_val < 0.0 or max_val > 1.0:
-                        if not did_warn_sigmoid:
-                            warnings.warn(
-                                "Applying sigmoid to predictions outside [0, 1].",
-                                UserWarning,
-                                stacklevel=2,
-                            )
-                            did_warn_sigmoid = True
-                        pred_scores = pred_scores.sigmoid()
-                pred_labels = pred_scores >= threshold
-            else:
-                pred_scores = pred_lin.to(dtype=torch.float32)
-                pred_labels = pred_lin
-            pred_labels = pred_labels.to(dtype=torch.int64)
-            binary_precision, binary_recall, binary_f1, binary_mcc = binary_prf_mcc(pred_labels, target_lin)
-            _update_meter("binary_precision", binary_precision)
-            _update_meter("binary_recall", binary_recall)
-            _update_meter("binary_f1", binary_f1)
-            _update_meter("binary_mcc", binary_mcc)
-            _update_meter("binary_auroc", binary_auroc(pred_scores, target_lin))
-            _update_meter("binary_auprc", binary_auprc(pred_scores, target_lin))
             context = RnaSecondaryStructureContext(pred_map, target_map, sequence, threshold=threshold)
+            pred_scores, pred_labels, target_labels = _pair_scores_and_labels(context)
+            _update_binary_family("binary", pred_labels, target_labels)
+            _update_meter("binary_auroc", binary_auroc(pred_scores, target_labels))
+            _update_meter("binary_auprc", binary_auprc(pred_scores, target_labels))
             pred_pairs = context.pred_pairs
             target_pairs = context.target_pairs
             _update_meter("pair_exact_match", pair_exact_match(pred_pairs, target_pairs, context.device))
@@ -148,15 +123,12 @@ class RnaSecondaryStructureMetrics(AverageMeters):
                 ("external", LoopType.EXTERNAL, LoopSegmentType.EXTERNAL),
             )
             for loop_prefix, loop_type, segment_type in loop_families:
-                loop_precision, loop_recall = context.loop_overlap_ratios(loop_type)
-                _update_overlap_family(f"{loop_prefix}_loops", loop_precision, loop_recall)
+                _update_overlap_family(f"{loop_prefix}_loops", *context.loop_overlap_scores(loop_type))
                 nt_preds, nt_targets = context.loop_nt_labels(loop_type)
                 _update_binary_family(f"{loop_prefix}_nucleotides", nt_preds, nt_targets)
-                segment_precision, segment_recall = context.segment_overlap_ratios(segment_type)
-                _update_overlap_family(f"{loop_prefix}_segments", segment_precision, segment_recall)
+                _update_overlap_family(f"{loop_prefix}_segments", *context.segment_overlap_scores(segment_type))
 
-            end_precision, end_recall = context.segment_overlap_ratios(LoopSegmentType.END)
-            _update_overlap_family("end_segments", end_precision, end_recall)
+            _update_overlap_family("end_segments", *context.segment_overlap_scores(LoopSegmentType.END))
 
             _update_confusion_family("loop_helix_edges", context.loop_helix_edges_confusion, device=context.device)
             _update_meter("loop_helix_graph_ged", loop_helix_graph_ged(context))
@@ -174,27 +146,23 @@ class RnaSecondaryStructureMetrics(AverageMeters):
             _update_binary_family("crossing_nucleotides", crossing_preds, crossing_targets)
             _update_confusion_family("crossing_events", context.crossing_events_confusion, device=context.device)
 
+        for name, scalar in updates:
+            self[name].update(scalar, n=1)
+
 
 def _as_tensor_list(values: Tensor | NestedTensor | Sequence[Tensor], *, name: str) -> List[Tensor]:
-    if isinstance(values, NestedTensor):
-        return list(values)
-    if isinstance(values, Tensor):
+    if isinstance(values, (Tensor, NestedTensor)):
         if values.ndim == 2:
             return [values]
         if values.ndim == 3:
             return list(values)
-        if values.ndim == 4 and values.shape[-1] == 1:
-            return [item.squeeze(-1) for item in values]
-        raise ValueError(f"{name} must be a 2D, 3D, or (B, L, L, 1) tensor")
-    if isinstance(values, Sequence):
-        tensors: list[Tensor] = []
-        for item in values:
-            if isinstance(item, Tensor):
-                tensors.append(item)
-            else:
-                tensors.append(torch.as_tensor(item))
-        return tensors
-    raise TypeError(f"{name} must be a Tensor, NestedTensor, or sequence of tensors")
+        if values.ndim != 4 or values.shape[-1] != 1:
+            raise ValueError(f"{name} must be a 2D, 3D, or (B, L, L, 1) tensor")
+    elif isinstance(values, Sequence):
+        values = [item if isinstance(item, Tensor) else torch.as_tensor(item) for item in values]
+    else:
+        raise TypeError(f"{name} must be a Tensor, NestedTensor, or sequence of tensors")
+    return [item.squeeze(-1) if item.ndim == 3 else item for item in values]
 
 
 def _as_sequence_list(sequences: str | Sequence[str], *, expected: int) -> List[str]:

@@ -41,6 +41,7 @@ def test_noncanonical_pair_metrics_match_numeric_fixture(noncanonical_context) -
     [
         pytest.param("(([[))]]", "ACGAUGUC", id="positive"),
         pytest.param("....", "AAAA", id="empty"),
+        pytest.param(".", "A", id="singleton"),
     ],
 )
 def test_noncanonical_precision_recall_curve_contract(dot_bracket: str, sequence: str) -> None:

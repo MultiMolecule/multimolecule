@@ -32,6 +32,7 @@ from .common import (
     bipartite_match,
     f1_from_confusion,
     loop_overlap_len,
+    neighbor_match_score,
     pack_neighbors,
     precision_from_confusion,
     recall_from_confusion,
@@ -144,27 +145,8 @@ def _adjacency_score_matrix(
         score_mat[pi, tj] = torch.minimum(best, one)
 
     mask_general = (pred_len > 1) & (tgt_len > 1) & (~mask_22)
-    if mask_general.any():
-        pair_idx = torch.nonzero(mask_general, as_tuple=False)
-        for pair in pair_idx:
-            i = int(pair[0].item())
-            j = int(pair[1].item())
-            pred_ids = pred_padded[i]
-            tgt_ids = tgt_padded[j]
-            pred_ids = pred_ids[pred_ids >= 0]
-            tgt_ids = tgt_ids[tgt_ids >= 0]
-            if pred_ids.numel() == 0 or tgt_ids.numel() == 0:
-                continue
-            sub = scores[pred_ids][:, tgt_ids]
-            if not bool((sub >= 0).any().item()):
-                continue
-            matched_pred, matched_tgt = bipartite_match(sub)
-            if matched_pred.numel() == 0:
-                continue
-            sim_sum = sub[matched_pred, matched_tgt].sum()
-            denom = float(max(pred_ids.numel(), tgt_ids.numel()))
-            if denom > 0:
-                score_mat[i, j] = torch.minimum(sim_sum / denom, one)
+    for i, j in torch.nonzero(mask_general).tolist():
+        score_mat[i, j] = neighbor_match_score(scores, pred_padded[i], tgt_padded[j])
     return score_mat
 
 

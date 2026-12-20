@@ -22,27 +22,31 @@
 from __future__ import annotations
 
 import pytest
+import torch
 
-from multimolecule.metrics.rna.secondary_structure import pair
+from multimolecule.metrics.rna.secondary_structure import RnaSecondaryStructureContext, pair
+
+
+@pytest.mark.parametrize("metric", [pair.binary_precision, pair.binary_recall, pair.binary_f1, pair.binary_mcc])
+def test_logit_scores(metric) -> None:
+    target = torch.zeros((6, 6), dtype=torch.bool)
+    target[0, 5] = target[5, 0] = True
+    logits = torch.where(target, 0.2, -2.0)
+    with pytest.warns(UserWarning):
+        context = RnaSecondaryStructureContext(logits, target, "AAAAAA")
+    assert metric(context).item() == pytest.approx(1.0)
 
 
 @pytest.mark.parametrize(
-    ("metric", "lower", "upper"),
-    [
-        pytest.param(pair.binary_precision, 0.0, 1.0, id="precision"),
-        pytest.param(pair.binary_recall, 0.0, 1.0, id="recall"),
-        pytest.param(pair.binary_f1, 0.0, 1.0, id="f1"),
-        pytest.param(pair.binary_mcc, -1.0, 1.0, id="mcc"),
-    ],
+    "metric", [pair.binary_precision, pair.binary_recall, pair.binary_f1, pair.binary_mcc, pair.pair_exact_match]
 )
-def test_binary_pair_metrics_return_bounded_scalars(perfect_nested_context, metric, lower: float, upper: float) -> None:
+def test_perfect_pairs(perfect_nested_context, metric) -> None:
     value = metric(perfect_nested_context)
     assert value.ndim == 0
-    assert lower <= float(value.item()) <= upper
+    assert value.item() == pytest.approx(1.0)
 
 
-def test_pair_exact_match_and_error_rate_are_scalars(perfect_nested_context) -> None:
-    assert pair.pair_exact_match(perfect_nested_context).ndim == 0
-    error_rate = pair.pair_error_rate(perfect_nested_context)
-    assert error_rate.ndim == 0
-    assert float(error_rate.item()) >= 0.0
+def test_perfect_pair_error(perfect_nested_context) -> None:
+    error = pair.pair_error_rate(perfect_nested_context)
+    assert error.ndim == 0
+    assert error.item() == 0.0

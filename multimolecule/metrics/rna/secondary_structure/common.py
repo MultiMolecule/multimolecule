@@ -27,9 +27,9 @@ import numpy as np
 import torch
 from scipy.optimize import linear_sum_assignment
 from torch import Tensor
-from torchmetrics.functional.classification import binary_precision_recall_curve
 
 from ....utils.rna.secondary_structure import EndSide, HelixSegment, LoopSegmentType, LoopType, PseudoknotType
+from .functional import binary_precision_recall_curve
 
 # Tiebreakers for bipartite matching: when Jaccard scores tie, prefer
 # higher overlap count (MATCH_TIEBREAK_OVERLAP), then larger target
@@ -60,15 +60,6 @@ def _segment_side_value(segment) -> int:
 def segment_overlap_components(
     pred_segments: Sequence, target_segments: Sequence, *, device: torch.device, enforce_end_side: bool = False
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    pred_total = len(pred_segments)
-    target_total = len(target_segments)
-    if pred_total == 0 or target_total == 0:
-        pred_sizes = torch.empty((pred_total,), device=device, dtype=torch.float32)
-        target_sizes = torch.empty((target_total,), device=device, dtype=torch.float32)
-        overlap = torch.empty((pred_total, target_total), device=device, dtype=torch.float32)
-        valid = torch.zeros((pred_total, target_total), device=device, dtype=torch.bool)
-        return pred_sizes, target_sizes, overlap, valid
-
     pred_start = torch.tensor([int(seg.start) for seg in pred_segments], device=device, dtype=torch.long)
     pred_stop = torch.tensor([int(seg.stop) for seg in pred_segments], device=device, dtype=torch.long)
     tgt_start = torch.tensor([int(seg.start) for seg in target_segments], device=device, dtype=torch.long)
@@ -456,6 +447,26 @@ def bipartite_match(scores: Tensor) -> Tuple[Tensor, Tensor]:
     return matched_rows, matched_cols
 
 
+def match_overlaps(
+    pred_sizes: Tensor, target_sizes: Tensor, overlap: Tensor, valid: Tensor, *, use_tiebreaker: bool = True
+) -> Tuple[Tensor, Tensor]:
+    union = pred_sizes[:, None] + target_sizes[None, :] - overlap
+    score = overlap / union
+    if use_tiebreaker:
+        score = score + overlap * MATCH_TIEBREAK_OVERLAP + target_sizes[None, :] * MATCH_TIEBREAK_SIZE
+    return bipartite_match(score.masked_fill(~valid, -1.0))
+
+
+def neighbor_match_score(scores: Tensor, pred_ids: Tensor, target_ids: Tensor) -> Tensor:
+    """Normalize a match between two nonempty neighborhoods by the larger degree."""
+    pred_ids = pred_ids[pred_ids >= 0]
+    target_ids = target_ids[target_ids >= 0]
+    sub = scores[pred_ids[:, None], target_ids]
+    matched_pred, matched_target = bipartite_match(sub)
+    total = sub[matched_pred, matched_target].sum()
+    return (total / max(sub.shape)).clamp_max(1.0)
+
+
 def pack_neighbors(neighbors: Sequence[Sequence[int]], device: torch.device) -> Tuple[Tensor, Tensor]:
     """Pack variable-length neighbor lists into (lengths, padded) tensors."""
     count = len(neighbors)
@@ -472,11 +483,12 @@ def pack_neighbors(neighbors: Sequence[Sequence[int]], device: torch.device) -> 
     return lengths, packed
 
 
-def pairs_precision_recall_curve(scores: Tensor, target_pairs: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+def pair_scores_and_targets(scores: Tensor, target_pairs: Tensor) -> Tuple[Tensor, Tensor]:
+    """Align upper-triangle scores with labels from the decoded target pairs."""
     device = scores.device
     n = int(scores.shape[0])
     tri = torch.triu_indices(n, n, offset=1, device=device)
-    scores_t = scores[tri[0], tri[1]].to(dtype=torch.float32)
+    scores_t = scores[tri[0], tri[1]]
     labels = torch.zeros(scores_t.shape[0], device=device, dtype=torch.int64)
     if target_pairs.numel():
         low = torch.minimum(target_pairs[:, 0], target_pairs[:, 1]).to(dtype=torch.long)
@@ -484,7 +496,11 @@ def pairs_precision_recall_curve(scores: Tensor, target_pairs: Tensor) -> Tuple[
         row_offset = low * (2 * n - low - 1) // 2
         idx = row_offset + (high - low - 1)
         labels[idx] = 1
-    return binary_precision_recall_curve(scores_t, labels)
+    return scores_t, labels
+
+
+def pairs_precision_recall_curve(scores: Tensor, target_pairs: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    return binary_precision_recall_curve(*pair_scores_and_targets(scores, target_pairs))
 
 
 def _normalized_diff(a: float | int, b: float | int) -> float:
@@ -605,20 +621,17 @@ def f1_from_confusion(cm: Tensor, device: torch.device) -> Tensor:
     tp = cm[1, 1]
     fp = cm[0, 1]
     fn = cm[1, 0]
-    target_pos = tp + fn
-    if target_pos == 0:
-        return torch.tensor(float("nan"), device=device, dtype=cm.dtype)
     denom = (2 * tp) + fp + fn
-    zero = torch.zeros((), device=device, dtype=cm.dtype)
-    return torch.where(denom > 0, (2 * tp) / denom, zero)
+    if denom == 0:
+        return torch.tensor(float("nan"), device=device, dtype=cm.dtype)
+    return (2 * tp) / denom
 
 
 def precision_from_confusion(cm: Tensor, device: torch.device) -> Tensor:
     tp = cm[1, 1]
     fp = cm[0, 1]
     fn = cm[1, 0]
-    target_pos = tp + fn
-    if target_pos == 0:
+    if tp + fp + fn == 0:
         return torch.tensor(float("nan"), device=device, dtype=cm.dtype)
     denom = tp + fp
     zero = torch.zeros((), device=device, dtype=cm.dtype)
@@ -627,9 +640,9 @@ def precision_from_confusion(cm: Tensor, device: torch.device) -> Tensor:
 
 def recall_from_confusion(cm: Tensor, device: torch.device) -> Tensor:
     tp = cm[1, 1]
+    fp = cm[0, 1]
     fn = cm[1, 0]
-    target_pos = tp + fn
-    if target_pos == 0:
+    if tp + fp + fn == 0:
         return torch.tensor(float("nan"), device=device, dtype=cm.dtype)
     denom = tp + fn
     zero = torch.zeros((), device=device, dtype=cm.dtype)

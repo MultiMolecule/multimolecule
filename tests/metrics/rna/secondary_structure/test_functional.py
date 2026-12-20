@@ -29,26 +29,29 @@ import torch
 from multimolecule.metrics.rna.secondary_structure import functional
 
 
-def test_binary_stats_and_score_shape_checks() -> None:
-    with pytest.raises(ValueError, match="same shape"):
-        functional._binary_stats(torch.ones((2, 2)), torch.ones((2, 3)))
-
-    with pytest.raises(ValueError, match="same shape"):
-        functional.binary_auroc(torch.tensor([0.1, 0.2]), torch.tensor([1]))
-
-    with pytest.raises(ValueError, match="same shape"):
-        functional.binary_auprc(torch.tensor([0.1, 0.2]), torch.tensor([1]))
+@pytest.mark.parametrize("metric", [functional.binary_f1_score, functional.binary_auroc, functional.binary_auprc])
+def test_mismatched_shapes(metric) -> None:
+    with pytest.raises(ValueError):
+        metric(torch.tensor([0.1, 0.2]), torch.tensor([1]))
 
 
-def test_binary_mcc_empty_and_f1_vectorized_mask_branch() -> None:
-    empty = torch.empty((0,), dtype=torch.int64)
-    mcc = functional.binary_mcc(empty, empty)
-    assert math.isnan(float(mcc.item()))
+def test_empty_mcc() -> None:
+    empty = torch.empty(0, dtype=torch.int64)
+    assert torch.isnan(functional.binary_mcc(empty, empty))
 
+
+def test_vector_f1() -> None:
     precision = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32)
     recall = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32)
     f1 = functional.f1_from_pr(precision, recall)
     assert torch.allclose(f1, torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32))
+
+
+@pytest.mark.parametrize("value", [0.0, 0.5, float("nan")])
+@pytest.mark.parametrize("shape", [(), (1,)])
+def test_singleton_f1(value: float, shape: tuple[int, ...]) -> None:
+    score = torch.full(shape, value)
+    torch.testing.assert_close(functional.f1_from_pr(score, score), score, equal_nan=True)
 
 
 def test_binary_recall_semantics_when_no_positive_targets() -> None:

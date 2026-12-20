@@ -24,36 +24,21 @@ from __future__ import annotations
 from collections import Counter
 from typing import TYPE_CHECKING, Tuple
 
-import torch
 from torch import Tensor
 from torchmetrics.functional.classification import binary_confusion_matrix
 
 from ....utils.rna.secondary_structure import LoopSegmentType, LoopType
 from .common import (
-    MATCH_TIEBREAK_OVERLAP,
-    MATCH_TIEBREAK_SIZE,
     anchor_pairs_score,
-    bipartite_match,
     loop_overlap_components,
     make_confusion_matrix,
+    match_overlaps,
     segment_overlap_components,
 )
-from .functional import binary_f1_score, binary_mcc, binary_precision, binary_recall, f1_from_pr
+from .functional import binary_f1_score, binary_mcc, binary_precision, binary_recall
 
 if TYPE_CHECKING:
     from .context import RnaSecondaryStructureContext
-
-
-def _loop_anchor_pairs_score(loop_type: LoopType, pred_loop, tgt_loop) -> float:
-    pred_count = len(pred_loop.anchor_pairs)
-    tgt_count = len(tgt_loop.anchor_pairs)
-    if pred_count == tgt_count and pred_count > 0:
-        pred_ordered = pred_loop.ordered_anchor_pairs()
-        tgt_ordered = tgt_loop.ordered_anchor_pairs()
-        if loop_type == LoopType.MULTILOOP and pred_count > 2:
-            return _cyclic_anchor_pairs_score(pred_ordered, tgt_ordered)
-        return anchor_pairs_score(pred_ordered, tgt_ordered)
-    return anchor_pairs_score(pred_loop.anchor_pairs, tgt_loop.anchor_pairs)
 
 
 def loop_anchor_pairs_score_any(pred_loop, tgt_loop) -> float:
@@ -206,31 +191,6 @@ def loop_anchor_adjacency_score(
     return (inter / union) if union > 0 else 0.0
 
 
-def _loop_anchor_order_score(
-    loop_type: LoopType,
-    pred_loop,
-    tgt_loop,
-    pred_helix_key_map: dict[tuple[int, int, int, int], int],
-    tgt_helix_key_map: dict[tuple[int, int, int, int], int],
-    pred_to_tgt: dict[int, int],
-) -> float:
-    if loop_type != LoopType.MULTILOOP:
-        return 1.0
-    pred_edges = _loop_anchor_order_edges(pred_loop, pred_helix_key_map)
-    tgt_edges = _loop_anchor_order_edges(tgt_loop, tgt_helix_key_map)
-    if not pred_edges and not tgt_edges:
-        return 1.0
-    if not pred_edges or not tgt_edges:
-        return 0.0
-    mapped = {(pred_to_tgt.get(src, -1), pred_to_tgt.get(dst, -1)) for src, dst in pred_edges}
-    mapped = {edge for edge in mapped if edge[0] >= 0 and edge[1] >= 0}
-    if not mapped:
-        return 0.0
-    inter = len(mapped & set(tgt_edges))
-    union = len(mapped | set(tgt_edges))
-    return (inter / union) if union > 0 else 0.0
-
-
 def loop_anchor_order_score_any(
     pred_loop,
     tgt_loop,
@@ -297,19 +257,17 @@ def loop_anchor_coaxial_score(
     return (inter / union) if union > 0 else 0.0
 
 
-def _loop_confusion_matrix(loop_type: LoopType, context: RnaSecondaryStructureContext) -> Tensor:
-    device = context.device
-    pred_loops, target_loops = context.loops_by_type[loop_type]
-    pred_total = len(pred_loops)
-    target_total = len(target_loops)
-    if target_total == 0:
-        nan = torch.tensor(float("nan"), device=device, dtype=torch.float32)
-        return make_confusion_matrix(nan, nan, nan, nan)
-    if pred_total == 0:
-        target_total_t = torch.tensor(target_total, device=device, dtype=torch.float32)
-        zero = target_total_t.new_zeros(())
-        return make_confusion_matrix(zero, zero, target_total_t)
+def _overlap_confusion(pred_sizes: Tensor, target_sizes: Tensor, overlap: Tensor, valid: Tensor) -> Tensor:
+    if target_sizes.numel() == 0:
+        tp = pred_sizes.new_tensor(0)
+    else:
+        matched_pred, _ = match_overlaps(pred_sizes, target_sizes, overlap, valid)
+        tp = pred_sizes.new_tensor(matched_pred.numel())
+    return make_confusion_matrix(tp, pred_sizes.numel() - tp, target_sizes.numel() - tp)
 
+
+def _loop_confusion_matrix(loop_type: LoopType, context: RnaSecondaryStructureContext) -> Tensor:
+    pred_loops, target_loops = context.loops_by_type[loop_type]
     length = getattr(context, "length", None)
     if length is None:
         max_stop = -1
@@ -318,28 +276,7 @@ def _loop_confusion_matrix(loop_type: LoopType, context: RnaSecondaryStructureCo
                 max_stop = max(max_stop, int(span.stop))
         length = max_stop + 1 if max_stop >= 0 else 0
 
-    pred_sizes, target_sizes, overlap, valid = loop_overlap_components(
-        pred_loops,
-        target_loops,
-        length=length,
-        device=device,
-    )
-    score_mat = torch.full((pred_total, target_total), -1.0, device=device)
-    if valid.any():
-        pred_sizes_f = pred_sizes[:, None]
-        target_sizes_f = target_sizes[None, :]
-        union_len = pred_sizes_f + target_sizes_f - overlap
-        jaccard = torch.where(overlap > 0, overlap / union_len, overlap.new_zeros(()))
-        score = jaccard + overlap * MATCH_TIEBREAK_OVERLAP + target_sizes_f * MATCH_TIEBREAK_SIZE
-        score_mat[valid] = score[valid]
-
-    matched_pred, _ = bipartite_match(score_mat)
-    tp = torch.tensor(matched_pred.numel(), device=device, dtype=torch.float32)
-    pred_total_t = torch.tensor(pred_total, device=device, dtype=torch.float32)
-    target_total_t = torch.tensor(target_total, device=device, dtype=torch.float32)
-    fp = pred_total_t - tp
-    fn = target_total_t - tp
-    return make_confusion_matrix(tp, fp, fn)
+    return _overlap_confusion(*loop_overlap_components(pred_loops, target_loops, length=length, device=context.device))
 
 
 def _loop_nucleotide_labels(loop_type: LoopType, context: RnaSecondaryStructureContext) -> Tuple[Tensor, Tensor]:
@@ -347,41 +284,12 @@ def _loop_nucleotide_labels(loop_type: LoopType, context: RnaSecondaryStructureC
 
 
 def _segment_confusion_matrix(segment_type: LoopSegmentType, context: RnaSecondaryStructureContext) -> Tensor:
-    device = context.device
-    pred_segments, target_segments = context.loop_segments_by_kind[segment_type]
-    pred_total = len(pred_segments)
-    target_total = len(target_segments)
-    if target_total == 0:
-        nan = torch.tensor(float("nan"), device=device, dtype=torch.float32)
-        return make_confusion_matrix(nan, nan, nan, nan)
-    if pred_total == 0:
-        target_total_t = torch.tensor(target_total, device=device, dtype=torch.float32)
-        zero = target_total_t.new_zeros(())
-        return make_confusion_matrix(zero, zero, target_total_t)
-
-    pred_len, tgt_len, overlap, valid = segment_overlap_components(
-        pred_segments,
-        target_segments,
-        device=device,
+    components = segment_overlap_components(
+        *context.loop_segments_by_kind[segment_type],
+        device=context.device,
         enforce_end_side=segment_type == LoopSegmentType.END,
     )
-
-    score_mat = torch.full((pred_total, target_total), -1.0, device=device)
-    if valid.any():
-        pred_len_f = pred_len[:, None]
-        tgt_len_f = tgt_len[None, :]
-        union_len = pred_len_f + tgt_len_f - overlap
-        jaccard = torch.where(overlap > 0, overlap / union_len, overlap.new_zeros(()))
-        score = jaccard + overlap * MATCH_TIEBREAK_OVERLAP + tgt_len_f * MATCH_TIEBREAK_SIZE
-        score_mat[valid] = score[valid]
-
-    matched_pred, _ = bipartite_match(score_mat)
-    tp = torch.tensor(matched_pred.numel(), device=device, dtype=torch.float32)
-    pred_total_t = torch.tensor(pred_total, device=device, dtype=torch.float32)
-    target_total_t = torch.tensor(target_total, device=device, dtype=torch.float32)
-    fp = pred_total_t - tp
-    fn = target_total_t - tp
-    return make_confusion_matrix(tp, fp, fn)
+    return _overlap_confusion(*components)
 
 
 # ── Bulge loop overlap metrics ──
@@ -392,8 +300,7 @@ def bulge_loops_confusion(context: RnaSecondaryStructureContext) -> Tensor:
 
 
 def bulge_loops_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    p, r = context.loop_overlap_ratios(LoopType.BULGE)
-    return f1_from_pr(p, r)
+    return context.loop_overlap_scores(LoopType.BULGE)[2]
 
 
 def bulge_loops_precision(context: RnaSecondaryStructureContext) -> Tensor:
@@ -442,8 +349,7 @@ def external_loops_confusion(context: RnaSecondaryStructureContext) -> Tensor:
 
 
 def external_loops_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    p, r = context.loop_overlap_ratios(LoopType.EXTERNAL)
-    return f1_from_pr(p, r)
+    return context.loop_overlap_scores(LoopType.EXTERNAL)[2]
 
 
 def external_loops_precision(context: RnaSecondaryStructureContext) -> Tensor:
@@ -492,8 +398,7 @@ def hairpin_loops_confusion(context: RnaSecondaryStructureContext) -> Tensor:
 
 
 def hairpin_loops_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    p, r = context.loop_overlap_ratios(LoopType.HAIRPIN)
-    return f1_from_pr(p, r)
+    return context.loop_overlap_scores(LoopType.HAIRPIN)[2]
 
 
 def hairpin_loops_precision(context: RnaSecondaryStructureContext) -> Tensor:
@@ -542,8 +447,7 @@ def internal_loops_confusion(context: RnaSecondaryStructureContext) -> Tensor:
 
 
 def internal_loops_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    p, r = context.loop_overlap_ratios(LoopType.INTERNAL)
-    return f1_from_pr(p, r)
+    return context.loop_overlap_scores(LoopType.INTERNAL)[2]
 
 
 def internal_loops_precision(context: RnaSecondaryStructureContext) -> Tensor:
@@ -592,8 +496,7 @@ def multiloop_loops_confusion(context: RnaSecondaryStructureContext) -> Tensor:
 
 
 def multiloop_loops_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    p, r = context.loop_overlap_ratios(LoopType.MULTILOOP)
-    return f1_from_pr(p, r)
+    return context.loop_overlap_scores(LoopType.MULTILOOP)[2]
 
 
 def multiloop_loops_precision(context: RnaSecondaryStructureContext) -> Tensor:
@@ -642,8 +545,7 @@ def hairpin_segments_confusion(context: RnaSecondaryStructureContext) -> Tensor:
 
 
 def hairpin_segments_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    p, r = context.segment_overlap_ratios(LoopSegmentType.HAIRPIN)
-    return f1_from_pr(p, r)
+    return context.segment_overlap_scores(LoopSegmentType.HAIRPIN)[2]
 
 
 def hairpin_segments_precision(context: RnaSecondaryStructureContext) -> Tensor:
@@ -664,8 +566,7 @@ def bulge_segments_confusion(context: RnaSecondaryStructureContext) -> Tensor:
 
 
 def bulge_segments_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    p, r = context.segment_overlap_ratios(LoopSegmentType.BULGE)
-    return f1_from_pr(p, r)
+    return context.segment_overlap_scores(LoopSegmentType.BULGE)[2]
 
 
 def bulge_segments_precision(context: RnaSecondaryStructureContext) -> Tensor:
@@ -686,8 +587,7 @@ def internal_segments_confusion(context: RnaSecondaryStructureContext) -> Tensor
 
 
 def internal_segments_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    p, r = context.segment_overlap_ratios(LoopSegmentType.INTERNAL)
-    return f1_from_pr(p, r)
+    return context.segment_overlap_scores(LoopSegmentType.INTERNAL)[2]
 
 
 def internal_segments_precision(context: RnaSecondaryStructureContext) -> Tensor:
@@ -708,8 +608,7 @@ def multiloop_segments_confusion(context: RnaSecondaryStructureContext) -> Tenso
 
 
 def multiloop_segments_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    p, r = context.segment_overlap_ratios(LoopSegmentType.BRANCH)
-    return f1_from_pr(p, r)
+    return context.segment_overlap_scores(LoopSegmentType.BRANCH)[2]
 
 
 def multiloop_segments_precision(context: RnaSecondaryStructureContext) -> Tensor:
@@ -730,8 +629,7 @@ def external_segments_confusion(context: RnaSecondaryStructureContext) -> Tensor
 
 
 def external_segments_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    p, r = context.segment_overlap_ratios(LoopSegmentType.EXTERNAL)
-    return f1_from_pr(p, r)
+    return context.segment_overlap_scores(LoopSegmentType.EXTERNAL)[2]
 
 
 def external_segments_precision(context: RnaSecondaryStructureContext) -> Tensor:
@@ -752,8 +650,7 @@ def end_segments_confusion(context: RnaSecondaryStructureContext) -> Tensor:
 
 
 def end_segments_f1(context: RnaSecondaryStructureContext) -> Tensor:
-    p, r = context.segment_overlap_ratios(LoopSegmentType.END)
-    return f1_from_pr(p, r)
+    return context.segment_overlap_scores(LoopSegmentType.END)[2]
 
 
 def end_segments_precision(context: RnaSecondaryStructureContext) -> Tensor:

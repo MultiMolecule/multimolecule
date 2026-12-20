@@ -281,7 +281,6 @@ def _decode_contact_map(
     unsafe: bool,
     threshold: float | None,
     matching: Matching = "greedy",
-    logit_dtype: torch.dtype | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Return the scores used for decoding and the selected pairs."""
     if threshold is None:
@@ -304,8 +303,8 @@ def _decode_contact_map(
         return contacts, _torch_contact_map_to_pairs_binary(contacts, unsafe, matching)
     if not (0 <= threshold <= 1):
         raise ValueError(f"threshold must be between 0 and 1, but got {threshold}.")
-    scores = _contact_probabilities(contact_map, unsafe, logit_dtype)
-    return scores, _torch_contact_map_to_pairs_float(scores, unsafe, threshold, matching)
+    scores = _contact_probabilities(contact_map, unsafe)
+    return scores, _torch_contact_map_to_pairs_float(scores, scores >= threshold, unsafe, matching)
 
 
 def _validate_matching(matching: str) -> Matching:
@@ -377,7 +376,7 @@ def _torch_contact_map_to_pairs_binary(contact_map_bool: Tensor, unsafe: bool, m
     return _torch_greedy_match(ii, jj, n)
 
 
-def _contact_probabilities(contact_map_values: Tensor, unsafe: bool, logit_dtype: torch.dtype | None) -> Tensor:
+def _contact_probabilities(contact_map_values: Tensor, unsafe: bool) -> Tensor:
     if bool(torch.isnan(contact_map_values).any().item()):
         raise ValueError("Contact map contains NaN values; unable to decode base pairs.")
 
@@ -403,7 +402,7 @@ def _contact_probabilities(contact_map_values: Tensor, unsafe: bool, logit_dtype
                 "Pass `unsafe=True` to apply a sigmoid automatically."
             )
         warn("Contact map values are outside [0, 1]. Applying sigmoid.", stacklevel=4)
-        contact_map_values = contact_map_values.to(dtype=logit_dtype).sigmoid()
+        contact_map_values = contact_map_values.sigmoid()
 
     if not torch.allclose(contact_map_values, contact_map_values.T, rtol=1e-5, atol=1e-6):
         if not unsafe:
@@ -414,10 +413,9 @@ def _contact_probabilities(contact_map_values: Tensor, unsafe: bool, logit_dtype
 
 
 def _torch_contact_map_to_pairs_float(
-    contact_map_values: Tensor, unsafe: bool, threshold: float, matching: Matching
+    contact_map_values: Tensor, contact_map_bool: Tensor, unsafe: bool, matching: Matching
 ) -> Tensor:
     n = contact_map_values.shape[0]
-    contact_map_bool = contact_map_values >= threshold
 
     if torch.any(torch.diag(contact_map_bool)):
         if not unsafe:

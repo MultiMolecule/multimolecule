@@ -31,32 +31,41 @@ from ....utils.rna.secondary_structure import (
     LoopType,
     RnaSecondaryStructureTopology,
     StructureView,
-    contact_map_to_pairs,
 )
+from ....utils.rna.secondary_structure.notations import _decode_contact_map
 from .common import (
-    MATCH_TIEBREAK_OVERLAP,
-    MATCH_TIEBREAK_SIZE,
     approximate_graph_edit_distance,
     bipartite_match,
     helix_score_matrix,
     loop_overlap_components,
     loop_substitution_cost,
     make_confusion_matrix,
+    match_overlaps,
     segment_length_cost,
     segment_overlap_components,
     segment_type_from_loop,
     segments_from_topology,
 )
+from .functional import f1_from_pr
 from .stems import (
     stem_confusion_from_arrays,
+    stem_edge_adjacency_by_type,
     stem_ids_from_arrays,
     stem_ids_from_events,
     stem_match_indices,
+    stem_pair_data_from_segments,
+    stem_score_matrix,
     stem_segment_data,
 )
 
 
 class RnaSecondaryStructureContext:
+    """Use the same contact scores for pair metrics and structure decoding.
+
+    Floating-point maps with off-diagonal values outside [0, 1] are logits.
+    The decoder converts them to probabilities before applying the threshold.
+    """
+
     sequence: str
     length: int
     threshold: float
@@ -67,7 +76,6 @@ class RnaSecondaryStructureContext:
     target_topology: RnaSecondaryStructureTopology
     pred_noncanonical_pairs: Tensor
     target_noncanonical_pairs: Tensor
-    _loop_nt_cache: dict
     _segment_nt_cache: dict
     _loop_overlap_cache: dict
     _segment_overlap_cache: dict
@@ -92,10 +100,8 @@ class RnaSecondaryStructureContext:
         self.sequence = sequence
         self.length = length
         self.threshold = float(threshold)
-        self.pred = pred
-
-        pred_pairs = contact_map_to_pairs(pred, unsafe=True, threshold=threshold)
-        target_pairs = contact_map_to_pairs(target, unsafe=True, threshold=threshold)
+        self.pred, pred_pairs = _decode_contact_map(pred, unsafe=True, threshold=threshold)
+        _, target_pairs = _decode_contact_map(target, unsafe=True, threshold=None)
         self.pred_pairs = pred_pairs
         self.target_pairs = target_pairs
 
@@ -108,7 +114,6 @@ class RnaSecondaryStructureContext:
         self.target_noncanonical_pairs = target_topology.noncanonical_pairs(unsafe=True)
 
         self.device = pred.device
-        self._loop_nt_cache = {}
         self._segment_nt_cache = {}
         self._loop_overlap_cache = {}
         self._segment_overlap_cache = {}
@@ -163,12 +168,12 @@ class RnaSecondaryStructureContext:
     @cached_property
     def pred_stem_ids(self) -> Tensor:
         base = self._stem_data[2]
-        return stem_ids_from_arrays(self.pred_stem_start_i, self.pred_stem_start_j, self.pred_stem_lengths, base)
+        return stem_ids_from_arrays(self.pred_stem_lengths, self.pred_stem_pair_ids, base)
 
     @cached_property
     def target_stem_ids(self) -> Tensor:
         base = self._stem_data[2]
-        return stem_ids_from_arrays(self.target_stem_start_i, self.target_stem_start_j, self.target_stem_lengths, base)
+        return stem_ids_from_arrays(self.target_stem_lengths, self.target_stem_pair_ids, base)
 
     @cached_property
     def _crossing_data(self) -> tuple:
@@ -247,13 +252,7 @@ class RnaSecondaryStructureContext:
         return pred, target
 
     def loop_nt_labels(self, loop_type: LoopType) -> tuple[Tensor, Tensor]:
-        cached = self._loop_nt_cache.get(loop_type)
-        if cached is not None:
-            return cached
-        segment_type = segment_type_from_loop(loop_type)
-        labels = self.segment_nt_labels(segment_type)
-        self._loop_nt_cache[loop_type] = labels
-        return labels
+        return self.segment_nt_labels(segment_type_from_loop(loop_type))
 
     def segment_nt_labels(self, segment_type: LoopSegmentType) -> tuple[Tensor, Tensor]:
         cached = self._segment_nt_cache.get(segment_type)
@@ -386,7 +385,10 @@ class RnaSecondaryStructureContext:
         )
 
     def loop_overlap_ratios(self, loop_type: LoopType) -> tuple[Tensor, Tensor]:
-        return self._overlap_ratios_impl(
+        return self.loop_overlap_scores(loop_type)[:2]
+
+    def loop_overlap_scores(self, loop_type: LoopType) -> tuple[Tensor, Tensor, Tensor]:
+        return self._overlap_scores(
             self._loop_overlap_cache,
             loop_type,
             self.loops_by_type[loop_type],
@@ -395,7 +397,10 @@ class RnaSecondaryStructureContext:
         )
 
     def segment_overlap_ratios(self, segment_type: LoopSegmentType) -> tuple[Tensor, Tensor]:
-        return self._overlap_ratios_impl(
+        return self.segment_overlap_scores(segment_type)[:2]
+
+    def segment_overlap_scores(self, segment_type: LoopSegmentType) -> tuple[Tensor, Tensor, Tensor]:
+        return self._overlap_scores(
             self._segment_overlap_cache,
             segment_type,
             self.loop_segments_by_kind[segment_type],
@@ -405,7 +410,7 @@ class RnaSecondaryStructureContext:
             use_tiebreaker=False,
         )
 
-    def _overlap_ratios_impl(
+    def _overlap_scores(
         self,
         cache: dict,
         key,
@@ -413,7 +418,7 @@ class RnaSecondaryStructureContext:
         overlap_fn,
         *,
         use_tiebreaker: bool,
-    ) -> tuple[Tensor, Tensor]:
+    ) -> tuple[Tensor, Tensor, Tensor]:
         cached = cache.get(key)
         if cached is not None:
             return cached
@@ -423,53 +428,56 @@ class RnaSecondaryStructureContext:
         pred_total = len(pred_items)
         target_total = len(target_items)
         zero = torch.zeros((), device=device, dtype=torch.float32)
-        if target_total == 0:
+        if target_total == 0 and pred_total == 0:
             nan = torch.tensor(float("nan"), device=device, dtype=torch.float32)
-            res = (nan, nan)
+            res = (nan, nan, nan)
             cache[key] = res
             return res
-        if pred_total == 0:
-            res = (zero, zero)
+        if target_total == 0 or pred_total == 0:
+            res = (zero, zero, zero)
             cache[key] = res
             return res
         pred_sizes, target_sizes, overlap, valid = overlap_fn(pred_items, target_items, device)
-        if not valid.any():
-            res = (zero, zero)
-            cache[key] = res
-            return res
-        score_mat = torch.full((pred_total, target_total), -1.0, device=device)
-        overlap_mat = torch.full((pred_total, target_total), -1.0, device=device, dtype=torch.float32)
-        pred_sizes_f = pred_sizes[:, None]
-        target_sizes_f = target_sizes[None, :]
-        union_len = pred_sizes_f + target_sizes_f - overlap
-        jaccard = torch.where(overlap > 0, overlap / union_len, overlap.new_zeros(()))
-        if use_tiebreaker:
-            score = jaccard + overlap * MATCH_TIEBREAK_OVERLAP + target_sizes_f * MATCH_TIEBREAK_SIZE
-        else:
-            score = jaccard
-        score_mat[valid] = score[valid]
-        overlap_mat[valid] = overlap[valid]
-
-        matched_pred, matched_tgt = bipartite_match(score_mat)
+        matched_pred, matched_tgt = match_overlaps(
+            pred_sizes, target_sizes, overlap, valid, use_tiebreaker=use_tiebreaker
+        )
         if matched_pred.numel() == 0:
-            res = (zero, zero)
+            res = (zero, zero, zero)
             cache[key] = res
             return res
-        overlaps = overlap_mat[matched_pred, matched_tgt]
+        overlaps = overlap[matched_pred, matched_tgt]
         precision_sum = (overlaps / pred_sizes[matched_pred]).sum()
         recall_sum = (overlaps / target_sizes[matched_tgt]).sum()
         pred_total_t = torch.tensor(pred_total, device=device, dtype=torch.float32)
         target_total_t = torch.tensor(target_total, device=device, dtype=torch.float32)
         precision = precision_sum / pred_total_t
         recall = recall_sum / target_total_t
-        res = (precision, recall)
+        res = (precision, recall, f1_from_pr(precision, recall))
         cache[key] = res
         return res
 
     @cached_property
+    def _stem_assignment(self) -> tuple:
+        pred, pred_edges = self.pred_topology.stem_graph_components()
+        target, target_edges = self.target_topology.stem_graph_components()
+        mapping = {}
+        if pred and target:
+            base = self.length + 1
+            scores = stem_score_matrix(
+                *stem_pair_data_from_segments(pred, base, self.device),
+                *stem_pair_data_from_segments(target, base, self.device),
+                stem_edge_adjacency_by_type(pred_edges, len(pred)),
+                stem_edge_adjacency_by_type(target_edges, len(target)),
+                device=self.device,
+            )
+            pred_ids, target_ids = bipartite_match(scores)
+            mapping = dict(zip(pred_ids.tolist(), target_ids.tolist()))
+        return len(pred), len(target), set(pred_edges), set(target_edges), mapping
+
+    @cached_property
     def topology_confusion(self) -> Tensor:
         from .adjacency import _count_consistent_edge_matches
-        from .topology import _stem_assignment_and_edges
+        from .topology import _count_typed_edge_matches
 
         device = self.device
         (
@@ -488,25 +496,16 @@ class RnaSecondaryStructureContext:
         tgt_helix_edge_set = set(tgt_helix_edges)
 
         loop_edge_matches = _count_consistent_edge_matches(pred_loop_edges, tgt_loop_edges, loop_map, helix_map)
-        helix_edge_matches = 0
-        for src, dst, edge_type in pred_helix_edge_set:
-            tgt_src = helix_map.get(src)
-            tgt_dst = helix_map.get(dst)
-            if tgt_src is None or tgt_dst is None:
-                continue
-            if (tgt_src, tgt_dst, edge_type) in tgt_helix_edge_set:
-                helix_edge_matches += 1
-
-        stem_matched, stem_pred_nodes, stem_tgt_nodes, stem_edge_matches, stem_pred_edges, stem_tgt_edges = (
-            _stem_assignment_and_edges(self)
-        )
+        helix_edge_matches = _count_typed_edge_matches(pred_helix_edge_set, tgt_helix_edge_set, helix_map)
+        stem_pred_nodes, stem_tgt_nodes, pred_stem_edges, tgt_stem_edges, stem_map = self._stem_assignment
+        stem_edge_matches = _count_typed_edge_matches(pred_stem_edges, tgt_stem_edges, stem_map)
 
         pred_nodes = len(pred_loops) + len(pred_helices) + stem_pred_nodes
         tgt_nodes = len(tgt_loops) + len(tgt_helices) + stem_tgt_nodes
-        matched_nodes = len(loop_map) + len(helix_map) + stem_matched
+        matched_nodes = len(loop_map) + len(helix_map) + len(stem_map)
 
-        pred_edges = len(pred_loop_edges) + len(pred_helix_edge_set) + stem_pred_edges
-        tgt_edges = len(tgt_loop_edges) + len(tgt_helix_edge_set) + stem_tgt_edges
+        pred_edges = len(pred_loop_edges) + len(pred_helix_edge_set) + len(pred_stem_edges)
+        tgt_edges = len(tgt_loop_edges) + len(tgt_helix_edge_set) + len(tgt_stem_edges)
         matched_edges = loop_edge_matches + helix_edge_matches + stem_edge_matches
 
         pred_total = pred_nodes + pred_edges
@@ -714,14 +713,8 @@ class RnaSecondaryStructureContext:
 
         pred_mask = torch.isin(self.pred_stem_ids, self.pred_crossing_stem_ids)
         tgt_mask = torch.isin(self.target_stem_ids, self.target_crossing_stem_ids)
-        pred_start_i = self.pred_stem_start_i[pred_mask]
-        pred_start_j = self.pred_stem_start_j[pred_mask]
-        pred_lengths = self.pred_stem_lengths[pred_mask]
-        tgt_start_i = self.target_stem_start_i[tgt_mask]
-        tgt_start_j = self.target_stem_start_j[tgt_mask]
-        tgt_lengths = self.target_stem_lengths[tgt_mask]
-        pred_ids = stem_ids_from_arrays(pred_start_i, pred_start_j, pred_lengths, base)
-        tgt_ids = stem_ids_from_arrays(tgt_start_i, tgt_start_j, tgt_lengths, base)
+        pred_ids = self.pred_stem_ids[pred_mask]
+        tgt_ids = self.target_stem_ids[tgt_mask]
         pred_lengths_sub, pred_pair_ids, pred_pair_stem = subset_stem_data(
             self.pred_stem_lengths,
             self.pred_stem_pair_ids,
@@ -838,7 +831,3 @@ class RnaSecondaryStructureContext:
         flat.scatter_add_(0, kind_ids * stride + (stops + 1), -ones)
         masks = (torch.cumsum(diff[:, :-1], dim=1) > 0).to(dtype=torch.int64)
         return {kind: masks[idx] for idx, kind in enumerate(kinds)}
-
-    @staticmethod
-    def _segment_nucleotide_mask(segments, segment_type: LoopSegmentType, length: int, device: torch.device) -> Tensor:
-        return RnaSecondaryStructureContext._segment_nucleotide_masks(segments, length, device)[segment_type]
