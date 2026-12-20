@@ -14,6 +14,14 @@ def _assert_edges(actual, expected):
     assert sorted(actual.T.tolist()) == sorted(expected.T.tolist())
 
 
+def _assert_nearest_distances(pos):
+    source, target = knn_graph(pos, 1)
+    assert sorted(target.tolist()) == list(range(len(pos)))
+    distances = (pos.double()[:, None] - pos.double()[None]).norm(dim=-1)
+    distances.fill_diagonal_(torch.inf)
+    torch.testing.assert_close(distances[target, source], distances.amin(dim=1)[target])
+
+
 def _radius_reference(query, reference, cutoff, limit, exclude_diagonal=False):
     distance = (query.double()[:, None] - reference.double()[None]).norm(dim=-1)
     if exclude_diagonal:
@@ -86,6 +94,43 @@ class TestSpatialGraphs:
 
 
 class TestDistanceNumerics:
+    @pytest.mark.parametrize("limit", [4, 32])
+    def test_shifted_radius_boundary(self, device, limit):
+        x = torch.zeros((32, 4), dtype=torch.float32, device=device)
+        x[1:, 0] = 10_000
+        x[1, 1] = 1
+        y = x.new_tensor([[10_000, 1001, 0, 0]])
+        _assert_edges(radius(x, y, 1001, max_num_neighbors=limit), torch.tensor([[0], [1]], device=device))
+
+    def test_outlier_order_preserves_neighbors(self, device):
+        pos = torch.zeros((26, 4), dtype=torch.float32, device=device)
+        pos[:, 0] = 1e8
+        pos[0, 1] = 1e8
+        pos[1:, 1] = torch.arange(25, device=device)
+
+        for points in (pos, pos.flip(0)):
+            assert radius_graph(points, 0.5).shape == (2, 0)
+            _assert_nearest_distances(points)
+
+    @pytest.mark.parametrize("step,jitter", [(88.5, 0.0), (70.125, 0.015625)])
+    def test_shifted_high_dimensional_neighbors(self, device, step, jitter):
+        pos = torch.zeros((26, 4), dtype=torch.float32, device=device)
+        index = torch.arange(len(pos), device=device)
+        pos[:, 0] = 10_000 + index * step + (index % 2) * jitter
+
+        assert radius_graph(pos, step - jitter - 0.001).shape == (2, 0)
+        _assert_nearest_distances(pos)
+
+    @pytest.mark.parametrize("dimension", [1, 3, 16])
+    def test_outlier_and_distant_cluster(self, device, dimension):
+        pos = torch.zeros((26, dimension), dtype=torch.float32, device=device)
+        pos[1:, 0] = 10_000 + torch.arange(25, device=device)
+
+        assert radius_graph(pos, 0.5).shape == (2, 0)
+        expected = _radius_reference(pos[1:], pos, 0.5, len(pos))
+        _assert_edges(radius(pos, pos[1:], 0.5), expected)
+        _assert_nearest_distances(pos)
+
     @pytest.mark.parametrize(
         "pos,cutoff",
         [
@@ -99,10 +144,7 @@ class TestDistanceNumerics:
         pos = pos.to(device)
         expected = _radius_reference(pos, pos, cutoff, 3, exclude_diagonal=True).flip(0)
         _assert_edges(radius_graph(pos, cutoff, max_num_neighbors=3), expected)
-        source, target = knn_graph(pos, 1)
-        distance = (pos.double()[:, None] - pos.double()[None]).norm(dim=-1)
-        distance.fill_diagonal_(float("inf"))
-        torch.testing.assert_close((pos[source].double() - pos[target].double()).norm(dim=-1), distance.amin(dim=1))
+        _assert_nearest_distances(pos)
 
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
     def test_low_precision_distances(self, device, dtype):

@@ -19,21 +19,13 @@
 # For additional terms and clarifications, please refer to our License FAQ at:
 # <https://multimolecule.danling.org/about/license-faq>.
 
-"""Spatial graph construction from 3D coordinates.
+"""Find Euclidean neighbors within each batch using a radius or neighbor count.
 
-Pure-PyTorch replacements for torch_cluster operations:
-- radius_graph: connect all points within a distance cutoff
-- radius: cross-graph radius search between two point sets
-- knn_graph: k-nearest-neighbor graph construction
-
-Distance blocks stay within a fixed workspace budget. Half precision inputs use
-float32 arithmetic. Sparse CPU radius searches in up to three dimensions use
-neighboring grid cells and direct distances, with the same workspace budget;
-dense, small, high-dimensional and numerically extreme inputs use distance blocks.
-If max(abs(pos)) exceeds sqrt(finfo.max) / (8 * sqrt(max(D, 1))),
-float32 arithmetic is promoted to direct float64 distances; exceeding that bound
-in float64 raises ValueError, even for an otherwise empty result. MM distances
-use a common translated origin only when no point's squared norm would increase.
+Coordinates must be finite. Half precision inputs use ``float32`` distances.
+For ``D`` dimensions, the coordinate magnitude limit for each distance dtype
+is ``sqrt(finfo.max) / (8 * sqrt(max(D, 1)))``. Exceeding the ``float32``
+limit promotes distances to ``float64``. Exceeding the ``float64`` limit raises
+``ValueError`` even for an empty result.
 """
 
 from __future__ import annotations
@@ -78,9 +70,8 @@ def _validate_positions(pos: Tensor, name: str) -> tuple[torch.dtype, bool]:
     if not math.isfinite(maximum):
         raise ValueError(f"{name} must contain finite coordinates")
     dtype = torch.float32 if pos.dtype in (torch.float16, torch.bfloat16) else pos.dtype
-    # Leave room for subtraction, squared norms, and MM intermediates, including
-    # the common-origin translation used below. Finite coordinates alone do not
-    # imply that their squared distances fit in the input dtype.
+    # Leave room for subtraction, squared norms and MM intermediates. Finite
+    # coordinates alone do not imply their squared distances fit in the dtype.
     safe_magnitude = math.sqrt(torch.finfo(dtype).max) / (8 * math.sqrt(max(1, pos.size(1))))
     direct = maximum > safe_magnitude
     if direct:
@@ -124,50 +115,39 @@ def _batch_groups(batch: Tensor | None, size: int, device: torch.device) -> dict
 
 
 def _distance_blocks(query: Tensor, reference: Tensor, direct: bool = False) -> tuple[int, int, str]:
-    # Keep the cdist algorithm selected by the original, full point sets. The
-    # default would otherwise switch at 25 points as chunk sizes change.
+    # Spatial coordinates need direct differences even when the point count
+    # would normally make cdist switch to matrix multiplication.
     mode = (
         "use_mm_for_euclid_dist"
-        if not direct and (query.size(0) > 25 or reference.size(0) > 25)
+        if not direct and query.size(1) > 3 and (query.size(0) > 25 or reference.size(0) > 25)
         else "donot_use_mm_for_euclid_dist"
     )
     elements = max(1, _DISTANCE_BLOCK_BYTES // query.element_size())
+    if mode == "use_mm_for_euclid_dist":
+        # Reserve space for rows recomputed using direct differences.
+        elements = max(1, elements // 2)
     columns = min(reference.size(0), elements)
     rows = min(query.size(0), max(1, elements // columns))
     return rows, columns, mode
 
 
-def _center_positions(query: Tensor, reference: Tensor, mode: str) -> tuple[Tensor, Tensor]:
-    if mode != "use_mm_for_euclid_dist":
-        return query, reference
-    # Translation removes a common large offset before forming squared norms.
-    # In particular, nearby float32 points around 1e6 must not all become zero
-    # distance through cancellation of their uncentered squared norms.
-    origin = reference[0]
-    # A distant first point must not move a well-conditioned cluster near zero
-    # far from zero. Apply the shift only when no point's squared norm grows:
-    # ||point - origin||² <= ||point||² iff point·origin >= ||origin||² / 2.
-    half_norm = origin.square().sum() * 0.5
-    use_center = ((query * origin).sum(dim=1) >= half_norm).all()
-    if query is not reference:
-        use_center = use_center & ((reference * origin).sum(dim=1) >= half_norm).all()
-    centered_query = torch.where(use_center, query - origin, query)
-    centered_reference = (
-        centered_query if query is reference else torch.where(use_center, reference - origin, reference)
-    )
-    return centered_query, centered_reference
-
-
-def _set_diagonal(dist: Tensor, row_start: int, column_start: int, value: float) -> None:
-    if row_start == column_start and dist.size(0) == dist.size(1):
-        dist.fill_diagonal_(value)
-        return
-    start = max(row_start, column_start)
-    stop = min(row_start + dist.size(0), column_start + dist.size(1))
-    if start >= stop:
-        return
-    diagonal = torch.arange(start, stop, device=dist.device)
-    dist[diagonal - row_start, diagonal - column_start] = value
+def _distance_block(
+    query: Tensor, reference: Tensor, mode: str, diagonal: int | None, exclude_diagonal: bool
+) -> Tensor:
+    dist = torch.cdist(query, reference, compute_mode=mode)
+    if mode == "use_mm_for_euclid_dist":
+        if diagonal is not None:
+            dist.diagonal(offset=diagonal).fill_(float("inf"))
+        # For nearby points, squared-distance error can reach
+        # 4 * D * eps * ||query||². Recheck the entire row before topk when
+        # the estimated relative error exceeds sqrt(D * eps).
+        tolerance = 2 * (query.size(1) * torch.finfo(query.dtype).eps) ** 0.25
+        suspect = dist.amin(dim=1) <= query.norm(dim=1) * tolerance
+        if suspect.any():
+            dist[suspect] = torch.cdist(query[suspect], reference, compute_mode="donot_use_mm_for_euclid_dist")
+    if diagonal is not None:
+        dist.diagonal(offset=diagonal).fill_(float("inf") if exclude_diagonal else 0.0)
+    return dist
 
 
 def _nearest_blocks(
@@ -175,14 +155,17 @@ def _nearest_blocks(
 ) -> Iterator[tuple[int, Tensor, Tensor]]:
     self_search = query is reference
     rows, columns, mode = _distance_blocks(query, reference, direct)
-    query, reference = _center_positions(query, reference, mode)
     for row_start in range(0, query.size(0), rows):
         local_query = query[row_start : row_start + rows]
         best_dist = best_index = None
         for column_start in range(0, reference.size(0), columns):
-            dist = torch.cdist(local_query, reference[column_start : column_start + columns], compute_mode=mode)
-            if self_search:
-                _set_diagonal(dist, row_start, column_start, float("inf") if exclude_diagonal else 0.0)
+            dist = _distance_block(
+                local_query,
+                reference[column_start : column_start + columns],
+                mode,
+                row_start - column_start if self_search else None,
+                exclude_diagonal,
+            )
             local_dist, local_index = dist.topk(min(k, dist.size(1)), dim=1, largest=False)
             del dist
             if column_start:
@@ -323,9 +306,10 @@ def _radius_pairs(
     indexed = _grid_radius_pairs(query, reference, r, k, exclude_diagonal, direct)
     if indexed is not None:
         return indexed
+    # Use direct differences so cancellation cannot move points across the strict cutoff.
     pairs = []
     if k < reference.size(0):
-        for row_start, dist, index in _nearest_blocks(query, reference, k, exclude_diagonal, direct):
+        for row_start, dist, index in _nearest_blocks(query, reference, k, exclude_diagonal, direct=True):
             # radius historically emits neighbors in original-index order,
             # whereas knn emits them in distance order.
             index, order = index.sort(dim=1)
@@ -334,18 +318,17 @@ def _radius_pairs(
             pairs.append(torch.stack((row + row_start, index[row, column])))
     else:
         self_search = query is reference
-        rows, columns, mode = _distance_blocks(query, reference, direct)
-        query, reference = _center_positions(query, reference, mode)
+        rows, columns, mode = _distance_blocks(query, reference, direct=True)
         for row_start in range(0, query.size(0), rows):
             row_pairs = []
             for column_start in range(0, reference.size(0), columns):
-                dist = torch.cdist(
+                dist = _distance_block(
                     query[row_start : row_start + rows],
                     reference[column_start : column_start + columns],
-                    compute_mode=mode,
+                    mode,
+                    row_start - column_start if self_search else None,
+                    exclude_diagonal,
                 )
-                if self_search:
-                    _set_diagonal(dist, row_start, column_start, float("inf") if exclude_diagonal else 0.0)
                 row, column = (dist < r).nonzero(as_tuple=True)
                 row_pairs.append(torch.stack((row + row_start, column + column_start)))
                 del dist
@@ -365,28 +348,24 @@ def radius_graph(
     max_num_neighbors: int = 32,
     loop: bool = False,
 ) -> Tensor:
-    """Build a graph connecting all points within radius r.
+    """Connect each node to its nearest neighbors at Euclidean distance strictly below ``r``.
 
     Args:
-        pos: Node positions, shape (N, D).
-        r: Cutoff radius.
-        batch: Batch vector assigning each node to a graph, shape (N,).
-        max_num_neighbors: Maximum number of neighbors per node.
-        loop: Whether to include self-loops.
+        pos: Finite floating-point coordinates of shape ``(N, D)``.
+        r: Nonnegative cutoff radius. Use ``+inf`` for no distance limit.
+        batch: Integer graph IDs of shape ``(N,)``. Edges stay within each
+            graph. By default, all nodes belong to one graph.
+        max_num_neighbors: Nonnegative integer limit on neighbors per node.
+        loop: Whether a node can be its own neighbor.
 
     Returns:
-        Edge index tensor of shape (2, E).
+        A ``torch.long`` tensor of shape ``(2, E)`` on ``pos.device``. Each column
+        is ``(neighbor, node)``. Ties at the neighbor limit can be resolved
+        in any order.
 
-    Ties at the neighbor limit have no guaranteed ordering.
-
-    ``r=+inf`` includes all finite distances, subject to the neighbor limit.
-    NaN radii, non-integer batch IDs, and non-integer neighbor limits are invalid.
-    Half precision coordinates use float32 distances. Coordinates too large for
-    safe float32 squared distances use direct float64 distances; coordinates
-    beyond the safe float64 range raise ``ValueError`` rather than overflowing.
-    Large sparse CPU inputs with one to three features use a grid and direct
-    Euclidean distances. Near the cutoff, these can differ from the rounded
-    matrix-multiplication distances used by the dense fallback.
+    Half precision coordinates use ``float32`` distances. Large coordinates
+    may require ``float64`` or raise ``ValueError`` if they exceed its safe
+    range. Rounding can affect neighbors near the cutoff.
     """
     distance_dtype, direct = _validate_positions(pos, "pos")
     r = _validate_radius(r)
@@ -416,28 +395,23 @@ def radius(
     batch_y: Tensor | None = None,
     max_num_neighbors: int = 10000,
 ) -> Tensor:
-    """Find all pairs (i, j) where ||x[j] - y[i]|| < r across batch boundaries.
-
-    Returns edges from y to x: result[0] indexes into y, result[1] indexes into x.
+    """Find neighbors in ``x`` for each point in ``y`` with the same batch ID.
 
     Args:
-        x: Target positions, shape (N, D).
-        y: Source positions, shape (M, D).
-        r: Cutoff radius.
-        batch_x: Batch vector for x, shape (N,).
-        batch_y: Batch vector for y, shape (M,).
-        max_num_neighbors: Maximum neighbors per source node.
+        x: Finite floating-point coordinates of shape ``(N, D)``.
+        y: Coordinates of shape ``(M, D)`` with the same dtype and device as ``x``.
+        r: Nonnegative cutoff radius. Use ``+inf`` for no distance limit.
+        batch_x: Integer batch IDs of shape ``(N,)``. Defaults to zeros.
+        batch_y: Integer batch IDs of shape ``(M,)``. Defaults to zeros.
+        max_num_neighbors: Nonnegative integer limit on the number of nearest
+            neighbors retained for each point in ``y``.
 
     Returns:
-        Edge index tensor of shape (2, E).
+        A ``torch.long`` tensor of shape ``(2, E)`` on ``x.device``. Each column
+        is a pair ``(i, j)`` with ``||y[i] - x[j]|| < r``. Ties at the neighbor
+        limit can be resolved in any order.
 
-    Ties at the neighbor limit have no guaranteed ordering.
-
-    ``r=+inf`` includes all finite distances, subject to the neighbor limit.
-    Both inputs must use the same floating-point dtype. Distance precision and
-    range validation follow :func:`radius_graph`, including ``ValueError`` for
-    coordinates beyond the safe float64 distance range. Sparse CPU grid searches
-    also use direct distances as described there.
+    Coordinate limits and distance precision follow :func:`radius_graph`.
     """
     dtype_x, direct_x = _validate_positions(x, "x")
     dtype_y, direct_y = _validate_positions(y, "y")
@@ -478,22 +452,20 @@ def knn_graph(
     batch: Tensor | None = None,
     loop: bool = False,
 ) -> Tensor:
-    """Build a k-nearest-neighbor graph.
+    """Find up to ``k`` nearest neighbors per node within each graph.
 
     Args:
-        pos: Node positions, shape (N, D).
-        k: Number of neighbors.
-        batch: Batch vector, shape (N,).
-        loop: Whether to include self-loops.
+        pos: Finite floating-point coordinates of shape ``(N, D)``.
+        k: Nonnegative integer number of neighbors to select.
+        batch: Integer graph IDs of shape ``(N,)``. By default, all nodes
+            belong to one graph.
+        loop: Whether a node can be its own neighbor.
 
     Returns:
-        Edge index tensor of shape (2, E).
+        A ``torch.long`` tensor of shape ``(2, E)`` on ``pos.device``. Each column
+        is ``(neighbor, node)``. Equally distant neighbors can appear in any order.
 
-    Ties between equally distant neighbors have no guaranteed ordering.
-
-    Coordinates and batch IDs follow :func:`radius_graph` validation. Large
-    float32 coordinates use direct float64 distances; coordinates beyond the
-    safe float64 distance range raise ``ValueError``.
+    Coordinate limits and distance precision follow :func:`radius_graph`.
     """
     distance_dtype, direct = _validate_positions(pos, "pos")
     k = _validate_neighbor_count(k, "k")
