@@ -30,6 +30,7 @@ from danling import NestedTensor
 from torch import Tensor
 from transformers.modeling_outputs import ModelOutput
 
+from ..functional import unpad_sequences
 from .config import HeadConfig
 from .generic import PredictionHead
 from .output import HeadOutput
@@ -42,19 +43,15 @@ if TYPE_CHECKING:
 @HEADS.token.register("single", default=True)
 class TokenPredictionHead(PredictionHead):
     r"""
-    Head for tasks in token-level.
+    Predict labels for each token after removing sequence boundary tokens.
 
     Args:
-        config: The configuration object for the model.
-        head_config: The configuration object for the head.
-            If None, will use configuration from the `config`.
+        config: Model configuration.
+        head_config: Head settings. Defaults to `config.head`.
     """
 
     output_name: str = "last_hidden_state"
-    r"""The default output to use for the head."""
-
-    def __init__(self, config: PreTrainedConfig, head_config: HeadConfig | None = None):
-        super().__init__(config, head_config)
+    r"""Default model output field."""
 
     def forward(  # type: ignore[override]  # pylint: disable=arguments-renamed
         self,
@@ -66,15 +63,14 @@ class TokenPredictionHead(PredictionHead):
         **kwargs,
     ) -> HeadOutput:
         r"""
-        Forward pass of the TokenPredictionHead.
+        Predict labels at each token position.
 
         Args:
             outputs: The outputs of the model.
             attention_mask: The attention mask for the inputs.
             input_ids: The input ids for the inputs.
             labels: The labels for the head.
-            output_name: The name of the output to use.
-                Defaults to `self.output_name`.
+            output_name: Model output field to read. Defaults to `self.output_name`.
         """
         if isinstance(outputs, (Mapping, ModelOutput)):
             output = outputs[output_name or self.output_name]
@@ -85,7 +81,9 @@ class TokenPredictionHead(PredictionHead):
 
         if attention_mask is None:
             attention_mask = self.get_attention_mask(input_ids)
-        output, _, _ = self.remove_special_tokens(output, attention_mask, input_ids)
+        output, attention_mask, _ = self.remove_special_tokens(output, attention_mask, input_ids)
+        if isinstance(input_ids, NestedTensor) and not isinstance(output, NestedTensor):
+            output = unpad_sequences(output, attention_mask)
 
         return super().forward(output, labels, **kwargs)
 
@@ -93,16 +91,15 @@ class TokenPredictionHead(PredictionHead):
 @HEADS.token.register("kmer")
 class TokenKMerHead(PredictionHead):
     r"""
-    Head for tasks in token-level with kmer inputs.
+    Predict labels per nucleotide by averaging overlapping k-mer embeddings.
 
     Args:
-        config: The configuration object for the model.
-        head_config: The configuration object for the head.
-            If None, will use configuration from the `config`.
+        config: Model configuration.
+        head_config: Head settings. Defaults to `config.head`.
     """
 
     output_name: str = "last_hidden_state"
-    r"""The default output to use for the head."""
+    r"""Default model output field."""
 
     def __init__(self, config: PreTrainedConfig, head_config: HeadConfig | None = None):
         super().__init__(config, head_config)
@@ -122,15 +119,14 @@ class TokenKMerHead(PredictionHead):
         **kwargs,
     ) -> HeadOutput:
         r"""
-        Forward pass of the TokenKMerHead.
+        Project overlapping k-mer representations onto nucleotide positions.
 
         Args:
             outputs: The outputs of the model.
             attention_mask: The attention mask for the inputs.
             input_ids: The input ids for the inputs.
             labels: The labels for the head.
-            output_name: The name of the output to use.
-                Defaults to `self.output_name`.
+            output_name: Model output field to read. Defaults to `self.output_name`.
         """
         if isinstance(outputs, (Mapping, ModelOutput)):
             output = outputs[output_name or self.output_name]
@@ -144,6 +140,10 @@ class TokenKMerHead(PredictionHead):
         output, attention_mask, _ = self.remove_special_tokens(output, attention_mask, input_ids)
 
         output = self.unfold_kmer_embeddings(output, attention_mask)
+        if isinstance(input_ids, NestedTensor) and not isinstance(output, NestedTensor):
+            lengths = attention_mask.sum(-1) + self.nmers - 1
+            output = NestedTensor([row[:length] for row, length in zip(output, lengths.tolist())])
+
         return super().forward(output, labels, **kwargs)
 
 
@@ -155,31 +155,20 @@ def unfold_kmer_embeddings(
     eos_token_id: int | None = None,
 ) -> Tensor:
     r"""
-    Unfold k-mer embeddings to token embeddings.
+    Average the embeddings of all overlapping k-mers that cover each token.
 
-    For k-mer input, each embedding column represents k tokens.
-    This should be fine for sequence level tasks, but sacrifices the resolution for token level tasks.
-    This function unfolds the k-mer embeddings to token embeddings by sliding averaging the k-mer embeddings.
-
-    For example:
-
-    input tokens = `ACGU`
-
-    2-mer embeddings = `[<CLS>, AC, CG, GU, <SEP>]`.
-
-    token embeddings = `[<CLS>, AC, (AC + CG) / 2, (CG + GU) / 2, GU, <SEP>]`.
+    For `ACGU`, the 2-mer embeddings `[AC, CG, GU]` give token embeddings
+    `[AC, (AC + CG) / 2, (CG + GU) / 2, GU]`.
 
     Args:
-        embeddings: The k-mer embeddings.
-        attention_mask: The attention mask.
-        nmers: The number of tokens in each k-mer.
-        bos_token_id: The id of the beginning of sequence token.
-            If not None, the first valid token will not be included in sliding averaging.
-        eos_token_id: The id of the end of sequence token.
-            If not None, the last valid token will not be included in sliding averaging.
+        embeddings: K-mer embeddings of shape `(batch_size, length, hidden_size)`.
+        attention_mask: Mask of valid positions before right padding.
+        nmers: Number of tokens per k-mer.
+        bos_token_id: If set, keep the first valid embedding outside the average.
+        eos_token_id: If set, keep the last valid embedding outside the average.
 
     Returns:
-        The token embeddings.
+        Token embeddings of shape `(batch_size, length + nmers - 1, hidden_size)`.
 
     Examples:
         >>> from danling import NestedTensor
@@ -215,9 +204,12 @@ def unfold_kmer_embeddings(
         [1.0, 1.5, 1.5, 1.5, 1.5, 1.5, 2.0]
     """
 
+    attention_mask = attention_mask.bool()
+    if nmers == 1:
+        return embeddings.masked_fill(~attention_mask.unsqueeze(-1), 0)
     batch_size, seq_length, hidden_size = embeddings.size()
     last_valid_indices = attention_mask.sum(dim=-1)
-    output = torch.zeros(batch_size, seq_length + nmers - 1, hidden_size, device=embeddings.device)
+    output = embeddings.new_zeros(batch_size, seq_length + nmers - 1, hidden_size)
     for index, (tensor, seq_length) in enumerate(zip(embeddings, last_valid_indices)):
         embedding = tensor[:seq_length]
         if bos_token_id is not None:

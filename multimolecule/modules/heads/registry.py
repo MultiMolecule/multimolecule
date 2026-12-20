@@ -29,7 +29,7 @@ class Registry(Registry_):  # pylint: disable=too-few-public-methods
 
     def build(self, config, head_config) -> nn.Module:  # type: ignore[override]
         key = self.getattr("key")
-        name = head_config.get(key) if isinstance(head_config, dict) else getattr(head_config, self.getattr("key"))
+        name = head_config.get(key) if isinstance(head_config, dict) else getattr(head_config, key)
         return self.init(self.lookup(name), config, head_config)  # type: ignore[arg-type]
 
 

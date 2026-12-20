@@ -77,24 +77,7 @@ class ResNet(nn.Module):
         )
         self.prediction = nn.Linear(num_channels, num_labels)
         self.nonlinearity = activation
-
-        for m in self.modules():
-            if isinstance(m, nn.Conv2d):
-                nonlinearity = (
-                    self.nonlinearity if self.nonlinearity in ("relu", "leaky_relu", "tanh", "selu") else "relu"
-                )
-                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity=nonlinearity)
-            elif isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)):
-                nn.init.constant_(m.weight, 1)
-                nn.init.constant_(m.bias, 0)
-            # Zero-initialize the last BN in each residual branch,
-            # so that the residual branch starts with zeros, and each residual block behaves like an identity.
-            # This improves the model by 0.2~0.3% according to https://arxiv.org/abs/1706.02677
-            if zero_init_residual:
-                if isinstance(m, BottleneckBlock) and m.norm3.weight is not None:
-                    nn.init.constant_(m.norm3.weight, 0)  # type: ignore[arg-type]
-                elif isinstance(m, BasicBlock) and m.norm2.weight is not None:
-                    nn.init.constant_(m.norm2.weight, 0)  # type: ignore[arg-type]
+        _init_weights(self, activation, zero_init_residual)
 
     def forward(self, x: Tensor) -> Tensor:
         x = self.projection(x.transpose(1, -1))
@@ -213,6 +196,18 @@ class BasicBlock(nn.Module):
         out = self.activation(out)
 
         return out
+
+
+def _init_weights(model: nn.Module, activation: str, zero_init_residual: bool) -> None:
+    nonlinearity = activation if activation in ("relu", "leaky_relu", "tanh", "selu") else "relu"
+    for module in model.modules():
+        if isinstance(module, nn.Conv2d):
+            nn.init.kaiming_normal_(module.weight, mode="fan_out", nonlinearity=nonlinearity)
+        elif zero_init_residual and isinstance(module, (BasicBlock, BottleneckBlock)):
+            norm = module.norm3 if isinstance(module, BottleneckBlock) else module.norm2
+            weight = getattr(norm, "weight", None)
+            if weight is not None:
+                nn.init.zeros_(weight)
 
 
 def conv1x1(

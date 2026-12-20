@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Tuple
-from warnings import warn
 
 import torch
 from danling import NestedTensor
@@ -31,6 +30,7 @@ from torch import Tensor, nn
 from transformers.activations import ACT2FN
 
 from ..criterions import CRITERIONS
+from ..functional import compute_loss
 from .config import HeadConfig
 from .output import HeadOutput
 from .transform import HEAD_TRANSFORMS_HF
@@ -41,12 +41,11 @@ if TYPE_CHECKING:
 
 class BasePredictionHead(nn.Module):
     r"""
-    Head for all-level of tasks.
+    Shared configuration and sequence masking for prediction heads.
 
     Args:
-        config: The configuration object for the model.
-        head_config: The configuration object for the head.
-            If None, will use configuration from the `config`.
+        config: Model configuration.
+        head_config: Head settings. Defaults to `config.head`.
     """
 
     config: HeadConfig
@@ -56,7 +55,7 @@ class BasePredictionHead(nn.Module):
     r"""Number of labels for the head."""
 
     output_name: str | None
-    r"""The default output to use for the head."""
+    r"""Default model output field."""
 
     require_attentions: bool = False
     r"""Whether the head requires attentions from the model."""
@@ -71,7 +70,9 @@ class BasePredictionHead(nn.Module):
     r"""The ID of the end-of-sequence token. In rare cases, it is an alias of `sep_token_id`."""
 
     loss_weight: float | None = None
-    r"""The weight to scale the loss. If is `None`, will not scale the loss."""
+    r"""Loss multiplier. `None` leaves the loss unchanged."""
+
+    criterion: nn.Module
 
     def __init__(self, config: PreTrainedConfig, head_config: HeadConfig | None = None):
         super().__init__()
@@ -86,52 +87,24 @@ class BasePredictionHead(nn.Module):
         if not head_config.problem_type:
             head_config.problem_type = config.problem_type
         self.config = head_config
-        if hasattr(config, "bos_token_id"):
-            self.bos_token_id = config.bos_token_id
-        elif hasattr(config, "cls_token_id"):
-            self.bos_token_id = config.cls_token_id
-        else:
-            warn(
-                f"Unable to infer bos_token_id for {self.__class__.__name__}, because neither bos_token_id nor "
-                "cls_token_id is set in the config. This may lead to incorrect special token handling."
-            )
-        if hasattr(config, "eos_token_id"):
-            self.eos_token_id = config.eos_token_id
-        else:
-            warn(
-                f"Unable to infer eos_token_id for {self.__class__.__name__}, because eos_token_id is not set in "
-                "the config. This may lead to incorrect special token handling."
-            )
-        if hasattr(config, "pad_token_id"):
-            self.pad_token_id = config.pad_token_id
-        else:
-            warn(
-                f"Unable to infer pad_token_id for {self.__class__.__name__}, because pad_token_id is not set in "
-                "the config. This may lead to incorrect special token handling."
-            )
+        self.loss_weight = head_config.loss_weight
+        self.bos_token_id = getattr(config, "bos_token_id", getattr(config, "cls_token_id", None))
+        self.eos_token_id = getattr(config, "eos_token_id", None)
+        self.pad_token_id = getattr(config, "pad_token_id", None)
         self.num_labels = self.config.num_labels  # type: ignore[assignment]
         if getattr(self.config, "output_name", None) is not None:
             self.output_name = self.config.output_name
 
+    def _output(self, logits: Tensor, labels: Tensor | None) -> HeadOutput:
+        if isinstance(labels, NestedTensor) and not isinstance(logits, NestedTensor):
+            logits = labels.nested_like(logits, strict=False)
+        return HeadOutput(logits, compute_loss(self.criterion, logits, labels, self.loss_weight))
+
     def get_attention_mask(self, input_ids: NestedTensor | Tensor) -> Tensor:
         r"""
-        Generate attention mask from input IDs or extract from NestedTensor.
+        Return a `(batch_size, seq_length)` mask with 1 for valid tokens and 0 for padding.
 
-        Creates a binary attention mask indicating which tokens should be attended to (1)
-        and which should be ignored (0, typically padding tokens). For NestedTensor inputs,
-        extracts the pre-computed mask. For regular tensors, compares against pad_token_id.
-
-        Args:
-            input_ids: Input token IDs as either a NestedTensor with embedded mask
-                or a regular Tensor of shape `(batch_size, seq_length)`.
-
-        Returns:
-            Binary attention mask of shape `(batch_size, seq_length)` where 1 indicates
-            tokens to attend to and 0 indicates tokens to ignore.
-
-        Raises:
-            ValueError: If input_ids is None or if pad_token_id is None when needed
-                for regular Tensor inputs.
+        A `NestedTensor` supplies its own mask. For dense inputs, all tokens are valid if `pad_token_id` is unset.
 
         Examples:
             >>> import torch
@@ -180,30 +153,16 @@ class BasePredictionHead(nn.Module):
         self, output: Tensor, attention_mask: Tensor | None = None, input_ids: NestedTensor | Tensor | None = None
     ) -> Tuple[Tensor, Tensor, Tensor]:
         r"""
-        Remove special tokens and clean up model outputs using attention masks.
-
-        Processes model outputs by removing special tokens that were added during tokenization
-        and applies attention masking to zero out padding positions. This comprehensive cleanup
-        is essential for sequence-level tasks where predictions should only cover the actual
-        input sequence, excluding special tokens and padding.
-
-        The method performs:
-        - BOS token removal: Strips the first token from all sequences
-        - EOS token removal: Strips tokens after the EOS token and the EOS token itself
-        - Attention mask adjustment: Updates mask to match the trimmed sequences
-        - Output cleanup: Multiplies output by attention mask to zero out padding positions
+        Remove sequence boundary tokens and mask padded output positions.
 
         Args:
-            output: Model output tensor of shape `(batch_size, seq_length, hidden_size)`.
-            attention_mask: Attention mask of shape `(batch_size, seq_length)`.
-            input_ids: Optional input token IDs of shape `(batch_size, seq_length)`.
-                Used for precise EOS token location when available.
+            output: Token representations of shape `(batch_size, seq_length, hidden_size)`.
+            attention_mask: Valid positions of shape `(batch_size, seq_length)`.
+            input_ids: Token IDs used to locate boundary tokens. Without IDs, the last valid position
+                identifies the end token.
 
         Returns:
-            Tuple containing:
-                - output: Cleaned output tensor with special tokens removed and padding zeroed
-                - attention_mask: Updated attention mask matching trimmed sequences
-                - input_ids: Trimmed input IDs (if provided) or unchanged input
+            The trimmed output, attention mask and token IDs. Omitted masks and IDs remain `None`.
 
         Examples:
             >>> import torch
@@ -239,7 +198,9 @@ class BasePredictionHead(nn.Module):
             else:
                 raise ValueError("Unable to remove EOS tokens because input_ids and attention_mask are both None")
             output = (output * eos_mask.unsqueeze(-1))[..., :-1, :]
-            if attention_mask is not None and not isinstance(eos_mask, NestedTensor):
+            if attention_mask is not None:
+                if isinstance(eos_mask, NestedTensor):
+                    eos_mask = eos_mask.tensor
                 attention_mask = (attention_mask * eos_mask)[..., :-1]
         if attention_mask is not None and not isinstance(output, NestedTensor):
             output = output * attention_mask.unsqueeze(-1)
@@ -249,27 +210,15 @@ class BasePredictionHead(nn.Module):
         self, output: Tensor, attention_mask: Tensor | None = None, input_ids: NestedTensor | Tensor | None = None
     ) -> Tuple[Tensor, Tensor, Tensor]:
         r"""
-        Remove special tokens from 2D outputs like contact maps or pairwise interaction matrices.
-
-        Extends `remove_special_tokens` to handle 2D outputs where both sequence dimensions
-        need special token removal. This is crucial for contact prediction and structure
-        analysis tasks where the output represents pairwise relationships between residues.
-
-        The method removes:
-        - BOS tokens: Strips first row and column from the 2D output
-        - EOS tokens: Strips rows/columns after EOS positions and the EOS positions themselves
-        - Updates attention mask: Creates 2D mask from 1D sequence mask
+        Remove sequence boundary tokens from both axes of a pairwise prediction.
 
         Args:
-            output: 2D model output of shape `(batch_size, seq_length, seq_length, channels)`.
-            attention_mask: 1D attention mask of shape `(batch_size, seq_length)`.
-            input_ids: Optional input token IDs of shape `(batch_size, seq_length)`.
+            output: Pairwise scores of shape `(batch_size, seq_length, seq_length, channels)`.
+            attention_mask: Valid positions of shape `(batch_size, seq_length)`.
+            input_ids: Token IDs used to locate boundary tokens.
 
         Returns:
-            Tuple containing:
-                - output: Trimmed 2D output with special tokens removed from both dimensions
-                - attention_mask: 2D attention mask of shape `(batch_size, new_len, new_len)`
-                - input_ids: Trimmed input IDs (if provided) or unchanged input
+            The trimmed scores, pairwise mask and token IDs. A pair is valid when both tokens are valid.
 
         Examples:
             >>> import torch
@@ -343,25 +292,16 @@ class BasePredictionHead(nn.Module):
 
     @staticmethod
     def average_product_correct(x: Tensor) -> Tensor:
-        r"""Perform Average Product Correction (APC) to remove systematic biases from contact maps.
+        r"""
+        Apply average product correction (APC) to each contact map.
 
-        APC removes row and column biases that arise from varying residue frequencies and
-        structural preferences in molecular contact maps. It subtracts the expected contact
-        probability based on marginal frequencies to reveal genuine structural interactions.
-
-        The correction formula: `corrected = original - (row_sums × col_sums) / total_sum`
-
-        This is essential for accurate contact prediction across DNA, RNA, and protein structures.
+        Subtract `row_sum * column_sum / total_sum` independently for each sample and channel.
 
         Args:
-            x: Contact map tensor of shape `(batch_size, seq_length, seq_length, channels)`
+            x: Contact scores of shape `(batch_size, seq_length, seq_length, channels)`.
 
         Returns:
-            Bias-corrected contact map with the same shape as input
-
-        Note:
-            This correction removes spurious correlations caused by sequence composition bias,
-            making genuine molecular contacts stand out more clearly from background noise.
+            Corrected scores with the same shape as `x`.
 
         Examples:
             >>> import torch
@@ -392,12 +332,11 @@ class BasePredictionHead(nn.Module):
 
 class PredictionHead(BasePredictionHead):
     r"""
-    Head for all-level of tasks.
+    Transform hidden states and project them to output labels.
 
     Args:
-        config: The configuration object for the model.
-        head_config: The configuration object for the head.
-            If None, will use configuration from the `config`.
+        config: Model configuration.
+        head_config: Head settings. Defaults to `config.head`.
     """
 
     def __init__(self, config: PreTrainedConfig, head_config: HeadConfig | None = None):
@@ -407,8 +346,6 @@ class PredictionHead(BasePredictionHead):
         self.decoder = nn.Linear(self.config.hidden_size, self.num_labels, bias=self.config.bias)
         self.activation = ACT2FN[self.config.act] if self.config.act is not None else None
         self.criterion = CRITERIONS.build(self.config)
-        if self.config.loss_weight is not None:
-            self.loss_weight = self.config.loss_weight
 
     def forward(self, embeddings: Tensor, labels: Tensor | None, **kwargs) -> HeadOutput:
         r"""
@@ -418,21 +355,9 @@ class PredictionHead(BasePredictionHead):
             embeddings: The embeddings to be passed through the head.
             labels: The labels for the head.
         """
-        if kwargs:
-            warn(
-                f"The following arguments are not applicable to {self.__class__.__name__} "
-                f"and will be ignored: {kwargs.keys()}"
-            )
         output = self.dropout(embeddings)
         output = self.transform(output)
         output = self.decoder(output)
         if self.activation is not None:
             output = self.activation(output)
-        if labels is not None:
-            if isinstance(labels, NestedTensor) and not isinstance(output, NestedTensor):
-                output = labels.nested_like(output, strict=False)
-            loss = self.criterion(output, labels)
-            if self.loss_weight is not None:
-                loss = loss * self.loss_weight
-            return HeadOutput(output, loss)
-        return HeadOutput(output)
+        return self._output(output, labels)

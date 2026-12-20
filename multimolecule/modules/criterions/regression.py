@@ -31,6 +31,7 @@ from torch import Tensor, nn
 if TYPE_CHECKING:
     from ..heads.config import HeadConfig
 
+from .generic import _align_inputs
 from .registry import CRITERIONS
 
 
@@ -39,7 +40,7 @@ class MSELoss(nn.MSELoss):
     ignore_nan: bool = True
 
     def __init__(self, config: HeadConfig) -> None:
-        loss_config = dict(config.get("loss", {}))
+        loss_config = config.loss_options()
         self.ignore_nan = loss_config.pop("ignore_nan", True)
         super().__init__(**loss_config)
         self.config = config
@@ -48,13 +49,14 @@ class MSELoss(nn.MSELoss):
     def forward(self, input: NestedTensor | Tensor, target: NestedTensor | Tensor) -> Tensor:
         if input.ndim == target.ndim + 1:
             input = input.squeeze(-1)
+        input, target = _align_inputs(input, target)
         if self.ignore_nan:
             mask = ~torch.isnan(target)
             if not bool(mask.all()):
-                if isinstance(target, NestedTensor) and not isinstance(input, NestedTensor):
-                    input = target.nested_like(input, strict=False)
                 input = input[mask]
                 target = target[mask]
+                if target.numel() == 0 and self.reduction == "mean":
+                    return input.sum()
         return super().forward(input, target.to(input.dtype))
 
 

@@ -36,15 +36,18 @@ from .registry import CRITERIONS
 @CRITERIONS.register("multiclass")
 class CrossEntropyLoss(nn.CrossEntropyLoss):
     def __init__(self, config: HeadConfig) -> None:
-        super().__init__(**config.get("loss", {}))
+        super().__init__(**config.loss_options())
         self.config = config
 
     def forward(self, input: NestedTensor | Tensor, target: NestedTensor | Tensor) -> Tensor:
         if isinstance(input, NestedTensor) and not isinstance(target, NestedTensor):
             target = target[input.mask.bool()]
             input = input.concat
-        if isinstance(target, NestedTensor) and not isinstance(input, NestedTensor):
+        elif isinstance(target, NestedTensor) and not isinstance(input, NestedTensor):
             input = input[target.mask.bool()]
             target = target.concat
-        input, target = input.view(-1, input.size(-1)), target.view(-1)
-        return super().forward(input.movedim(-1, 1), target.long())
+        logits = input.reshape(-1, input.size(-1)).movedim(-1, 1)
+        target = target.reshape(-1)
+        if self.reduction == "mean" and not bool(target.ne(self.ignore_index).any()):
+            return logits[..., :0].sum()
+        return super().forward(logits, target)

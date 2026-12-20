@@ -22,36 +22,28 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Mapping, Tuple
+from typing import Mapping, Tuple
 
 from torch import Tensor
 from transformers.modeling_outputs import ModelOutput
 
-from .config import HeadConfig
 from .generic import PredictionHead
 from .output import HeadOutput
 from .registry import HEADS
-
-if TYPE_CHECKING:
-    from multimolecule.models import PreTrainedConfig
 
 
 @HEADS.register("sequence")
 class SequencePredictionHead(PredictionHead):
     r"""
-    Head for tasks in sequence-level.
+    Predict one set of labels per sequence from the pooled output.
 
     Args:
-        config: The configuration object for the model.
-        head_config: The configuration object for the head.
-            If None, will use configuration from the `config`.
+        config: Model configuration.
+        head_config: Head settings. Defaults to `config.head`.
     """
 
     output_name: str = "pooler_output"
-    r"""The default output to use for the head."""
-
-    def __init__(self, config: PreTrainedConfig, head_config: HeadConfig | None = None):
-        super().__init__(config, head_config)
+    r"""Default model output field."""
 
     def forward(  # type: ignore[override]  # pylint: disable=arguments-renamed
         self,
@@ -61,13 +53,12 @@ class SequencePredictionHead(PredictionHead):
         **kwargs,
     ) -> HeadOutput:
         r"""
-        Forward pass of the SequencePredictionHead.
+        Predict labels from the pooled sequence representation.
 
         Args:
             outputs: The outputs of the model.
             labels: The labels for the head.
-            output_name: The name of the output to use.
-                Defaults to `self.output_name`.
+            output_name: Model output field to read. Defaults to `self.output_name`.
         """
         if isinstance(outputs, (Mapping, ModelOutput)):
             output = outputs[output_name or self.output_name]

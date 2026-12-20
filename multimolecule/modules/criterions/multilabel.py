@@ -30,6 +30,7 @@ from torch import Tensor, nn
 if TYPE_CHECKING:
     from ..heads.config import HeadConfig
 
+from .generic import _align_inputs
 from .registry import CRITERIONS
 
 
@@ -38,17 +39,18 @@ class MultiLabelSoftMarginLoss(nn.MultiLabelSoftMarginLoss):
     ignore_index: int | float | None = None
 
     def __init__(self, config: HeadConfig) -> None:
-        loss_config = dict(config.get("loss", {}))
+        loss_config = config.loss_options()
         self.ignore_index = loss_config.pop("ignore_index", -100)
         super().__init__(**loss_config)
         self.config = config
 
     def forward(self, input: NestedTensor | Tensor, target: NestedTensor | Tensor) -> Tensor:
+        input, target = _align_inputs(input, target)
         if self.ignore_index is not None:
             mask = (target != self.ignore_index).all(dim=-1)
             if not bool(mask.all()):
-                if isinstance(target, NestedTensor) and not isinstance(input, NestedTensor):
-                    input = target.nested_like(input, strict=False)
                 input = input[mask]
                 target = target[mask]
-        return super().forward(input, target.float())
+                if target.numel() == 0 and self.reduction == "mean":
+                    return input.sum()
+        return super().forward(input, target.to(input.dtype))

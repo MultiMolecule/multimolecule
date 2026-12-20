@@ -21,6 +21,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 
@@ -36,8 +38,19 @@ class TestUNet:
 
         assert output.shape == (2, 6, 6, 1)
 
-    def test_symmetric_forward(self):
-        model = UNet(num_layers=2, hidden_size=8, num_channels=2, symmetric=True)
+    @pytest.mark.parametrize("projection", ["conv", "pool"])
+    def test_rectangular_input(self, projection):
+        model = UNet(num_layers=4, hidden_size=8, num_channels=2, projection=projection)
+        assert model(torch.randn(2, 5, 6, 8)).shape == (2, 5, 6, 1)
+
+    def test_affine_free_normalization(self):
+        normalization = partial(torch.nn.GroupNorm, 1, affine=False)
+        model = UNet(num_layers=2, hidden_size=8, normalization=normalization, block="bottleneck")
+        assert model(torch.randn(2, 5, 5, 8)).shape == (2, 5, 5, 1)
+
+    @pytest.mark.parametrize("projection", ["conv", "pool"])
+    def test_symmetric_forward(self, projection):
+        model = UNet(num_layers=2, hidden_size=8, num_channels=2, projection=projection, symmetric=True)
         x = torch.randn(2, 6, 6, 8)
 
         output = model(x)
@@ -51,6 +64,7 @@ class TestUNet:
             ({"num_layers": 3, "hidden_size": 8}, "even number"),
             ({"num_layers": 2, "hidden_size": 0}, "hidden_size"),
             ({"num_layers": 2, "hidden_size": 8, "num_channels": 0}, "num_channels"),
+            ({"num_layers": 2, "hidden_size": 8, "projection": "unknown"}, "projection"),
         ],
     )
     def test_invalid_configuration_raises(self, kwargs, match):

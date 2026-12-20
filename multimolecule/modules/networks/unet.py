@@ -30,7 +30,7 @@ from transformers.activations import ACT2FN
 
 from ..layers import LayerNorm2d, SymmetricConv2d, SymmetricConvTranspose2d
 from .registry import NETWORKS
-from .resnet import BasicBlock, BottleneckBlock, conv1x1
+from .resnet import BasicBlock, BottleneckBlock, _init_weights, conv1x1
 
 
 @NETWORKS.register("unet")
@@ -50,8 +50,10 @@ class UNet(nn.Module):
     ) -> None:
         if num_layers <= 0:
             raise ValueError(f"num_layers must be positive, got {num_layers}.")
-        if not num_layers % 2 == 0:
+        if num_layers % 2:
             raise ValueError(f"{self.__class__.__name__} requires an even number of layers, but got {num_layers}.")
+        if projection not in ("conv", "pool"):
+            raise ValueError(f"projection must be 'conv' or 'pool', got {projection!r}.")
         super().__init__()
         if isinstance(block, str):
             block = block.lower()
@@ -95,31 +97,13 @@ class UNet(nn.Module):
         )
         self.prediction = nn.Linear(num_channels, num_labels)
         self.nonlinearity = activation
-
-        for m in self.modules():
-            if isinstance(m, nn.Conv2d):
-                nonlinearity = (
-                    self.nonlinearity if self.nonlinearity in ("relu", "leaky_relu", "tanh", "selu") else "relu"
-                )
-                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity=nonlinearity)
-            elif isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)):
-                nn.init.constant_(m.weight, 1)
-                nn.init.constant_(m.bias, 0)
-            # Zero-initialize the last BN in each residual branch,
-            # so that the residual branch starts with zeros, and each residual block behaves like an identity.
-            # This improves the model by 0.2~0.3% according to https://arxiv.org/abs/1706.02677
-            if zero_init_residual:
-                if isinstance(m, BottleneckBlock) and m.norm3.weight is not None:
-                    nn.init.constant_(m.norm3.weight, 0)  # type: ignore[arg-type]
-                elif isinstance(m, BasicBlock) and m.norm2.weight is not None:
-                    nn.init.constant_(m.norm2.weight, 0)  # type: ignore[arg-type]
+        _init_weights(self, activation, zero_init_residual)
 
     def forward(self, x: Tensor) -> Tensor:
         x = self.projection(x.transpose(1, -1))
         x = self.norm(x)
         x = self.activation(x)
-        x = self.encoder(x)
-        x = self.decoder(x)
+        x = self.decoder(self.encoder(x))
         x = self.prediction(x.transpose(1, -1))
         return x
 
@@ -142,7 +126,7 @@ class Encoder(nn.Module):
             num_channels *= 2
         self.layers = nn.ModuleList(layers)
 
-    def forward(self, contact_map: Tensor) -> Tensor:
+    def forward(self, contact_map: Tensor) -> List[Tensor]:
         output = [contact_map]
         for layer in self.layers:
             contact_map = layer(contact_map)
@@ -165,7 +149,10 @@ class EncoderLayer(nn.Module):
             Layer = SymmetricConv2d if symmetric else nn.Conv2d
             self.projection = Layer(num_channels, num_channels * 2, kernel_size=2, stride=2)
         else:
-            self.projection = nn.MaxPool2d(kernel_size=2, stride=2)
+            self.projection = nn.Sequential(
+                nn.MaxPool2d(kernel_size=2, stride=2),
+                conv1x1(num_channels, num_channels * 2, symmetric=symmetric),
+            )
         self.layer = block(
             num_channels * 2, stride=1, normalization=normalization, activation=activation, symmetric=symmetric
         )
@@ -215,7 +202,10 @@ class DecoderLayer(nn.Module):
             Layer = SymmetricConvTranspose2d if symmetric else nn.ConvTranspose2d
             self.projection = Layer(num_channels, num_channels // 2, kernel_size=2, stride=2)
         else:
-            self.projection = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
+            self.projection = nn.Sequential(
+                conv1x1(num_channels, num_channels // 2, symmetric=symmetric),
+                nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True),
+            )
         self.layer = block(
             num_channels // 2, stride=1, normalization=normalization, activation=activation, symmetric=symmetric
         )
@@ -230,9 +220,8 @@ class DecoderLayer(nn.Module):
 
     @staticmethod
     def _residual(contact_map: Tensor, residual: Tensor) -> Tensor:
-        diff = residual.shape[-1] - contact_map.shape[-1]
-        if diff:
-            left = diff // 2
-            right = diff - left
-            contact_map = F.pad(contact_map, [left, right, left, right])
+        height = residual.shape[-2] - contact_map.shape[-2]
+        width = residual.shape[-1] - contact_map.shape[-1]
+        if height or width:
+            contact_map = F.pad(contact_map, (0, width, 0, height))
         return contact_map + residual

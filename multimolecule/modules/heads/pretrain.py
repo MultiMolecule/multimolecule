@@ -23,14 +23,14 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Mapping, Tuple
+from warnings import warn
 
 import torch
-from danling import NestedTensor
 from torch import Tensor, nn
-from torch.nn import functional as F
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
 
+from ..criterions import CrossEntropyLoss
 from .config import MaskedLMHeadConfig
 from .generic import BasePredictionHead
 from .output import HeadOutput
@@ -44,20 +44,21 @@ if TYPE_CHECKING:
 @HEADS.register("masked_lm")
 class MaskedLMHead(BasePredictionHead):
     r"""
-    Head for masked language modeling.
+    Predict vocabulary scores at each input position.
 
     Args:
-        config: The configuration object for the model.
-        head_config: The configuration object for the head.
-            If None, will use configuration from the `config`.
+        config: Model configuration.
+        head_config: Head settings. Defaults to `config.lm_head`.
     """
 
     output_name: str = "last_hidden_state"
-    r"""The default output to use for the head."""
+    r"""Default model output field."""
 
     def __init__(
         self, config: PreTrainedConfig, weight: Tensor | None = None, head_config: MaskedLMHeadConfig | None = None
     ):
+        if getattr(config, "is_decoder", False):
+            warn("Masked language modeling in decoder mode can only use left context.", stacklevel=1)
         if head_config is None:
             head_config = (config.lm_head if hasattr(config, "lm_head") else config.head) or MaskedLMHeadConfig()
         head_config.num_labels = config.vocab_size
@@ -69,8 +70,11 @@ class MaskedLMHead(BasePredictionHead):
             self.decoder.weight = weight
         if self.config.bias:
             self.bias = nn.Parameter(torch.zeros(self.num_labels))
-            self.decoder.bias = self.bias
+            # Keep the source distinct on meta until Transformers initializes and ties the bias.
+            self.decoder.bias = nn.Parameter(self.bias) if self.bias.is_meta else self.bias
+            self._tied_weights_keys = self.all_tied_weights_keys = {"decoder.bias": "bias"}
         self.activation = ACT2FN[self.config.act] if self.config.act is not None else None
+        self.criterion = CrossEntropyLoss(self.config)
 
     def forward(
         self,
@@ -79,13 +83,12 @@ class MaskedLMHead(BasePredictionHead):
         output_name: str | None = None,
     ) -> HeadOutput:
         r"""
-        Forward pass of the MaskedLMHead.
+        Compute token scores and optional masked language modeling loss.
 
         Args:
             outputs: The outputs of the model.
             labels: The labels for the head.
-            output_name: The name of the output to use.
-                Defaults to `self.output_name`.
+            output_name: Model output field to read. Defaults to `self.output_name`.
         """
         if isinstance(outputs, (Mapping, ModelOutput)):
             output = outputs[output_name or self.output_name]
@@ -96,16 +99,12 @@ class MaskedLMHead(BasePredictionHead):
 
         output = self.dropout(output)
         output = self.transform(output)
-        bias = self.bias if self.config.bias else None
-        output = F.linear(output, self.decoder.weight, bias)
+        output = self.decoder(output)
         if self.activation is not None:
             output = self.activation(output)
 
-        if labels is not None:
-            if isinstance(labels, NestedTensor) and not isinstance(output, NestedTensor):
-                output = labels.nested_like(output, strict=False)
-            return HeadOutput(output, F.cross_entropy(output.view(-1, self.num_labels).movedim(-1, 1), labels.view(-1)))
-        return HeadOutput(output)
+        return self._output(output, labels)
 
     def _tie_weights(self):
-        self.decoder.bias = self.bias
+        if self.config.bias:
+            self.decoder.bias = self.bias

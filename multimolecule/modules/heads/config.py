@@ -24,55 +24,45 @@ from __future__ import annotations
 
 from typing import Optional
 
+import torch
 from chanfig import FlatDict
 
 
 class BaseHeadConfig(FlatDict):
-    pass
+    def loss_options(self, dtype: torch.dtype | None = None) -> dict:
+        """Build loss options with serialized weights in the model dtype."""
+        options = dict(self.get("loss") or {})
+        for key in ("weight", "pos_weight"):
+            value = options.get(key)
+            if isinstance(value, (list, int, float)):
+                options[key] = torch.tensor(value, dtype=dtype or torch.get_default_dtype())
+        return options
+
+    def to_dict(self, flatten: bool = False) -> dict:
+        config = super().to_dict(flatten)
+        for name, value in (config.get("loss") or {}).items():
+            if isinstance(value, torch.Tensor):
+                config["loss"][name] = value.tolist()
+        return config
 
 
 class HeadConfig(BaseHeadConfig):
     r"""
-    Configuration class for a prediction head.
+    Prediction head settings.
 
     Args:
-        num_labels:
-            Number of labels to use in the last layer added to the model, typically for a classification task.
-
-            Head should look for [`Config.num_labels`][multimolecule.PreTrainedConfig] if is `None`.
-        problem_type:
-            Problem type for `XxxForYyyPrediction` models. Can be one of `"binary"`, `"regression"`,
-            `"multiclass"` or `"multilabel"`.
-
-            Head should look for [`Config.problem_type`][multimolecule.PreTrainedConfig] if is `None`.
-        hidden_size:
-            Dimensionality of the encoder layers and the pooler layer.
-
-            Head should look for [`Config.hidden_size`][multimolecule.PreTrainedConfig] if is `None`.
-        dropout:
-            The dropout ratio for the hidden states.
-        transform:
-            The transform operation applied to hidden states.
-        transform_act:
-            The activation function of transform applied to hidden states.
-        bias:
-            Whether to apply bias to the final prediction layer.
-        act:
-            The activation function of the final prediction output.
-        layer_norm_eps:
-            The epsilon used by the layer normalization layers.
-        output_name:
-            The name of the tensor required in model outputs.
-
-            If is `None`, will use the default output name of the corresponding head.
-        type:
-            The type of the head in the model.
-
-            This is used by [`PolyModel`][multimolecule.PolyModel] to construct heads.
-        loss_weight:
-            The weight to scale the loss.
-
-            If is `None`, will not scale the loss.
+        num_labels: Number of output channels. Defaults to `config.num_labels`.
+        problem_type: Task (`binary`, `regression`, `multiclass` or `multilabel`). Defaults to `config.problem_type`.
+        hidden_size: Input feature dimension. Defaults to `config.hidden_size`.
+        dropout: Dropout probability for hidden states.
+        transform: Transformation applied before the output layer.
+        transform_act: Activation for the transformation.
+        bias: Whether the output layer includes a bias.
+        act: Activation applied to the predictions.
+        layer_norm_eps: Epsilon for layer normalization.
+        output_name: Model output field to read. Each head defines its default.
+        type: Head type used by [`PolyModel`][multimolecule.PolyModel].
+        loss_weight: Multiplier for the task loss. `None` leaves the loss unchanged.
     """
 
     num_labels: Optional[int] = None
@@ -91,33 +81,18 @@ class HeadConfig(BaseHeadConfig):
 
 class MaskedLMHeadConfig(BaseHeadConfig):
     r"""
-    Configuration class for a Masked Language Modeling head.
+    Masked language modeling head settings.
 
     Args:
-        hidden_size:
-            Dimensionality of the encoder layers and the pooler layer.
-
-            Head should look for [`Config.hidden_size`][multimolecule.PreTrainedConfig] if is `None`.
-        dropout:
-            The dropout ratio for the hidden states.
-        transform:
-            The transform operation applied to hidden states.
-        transform_act:
-            The activation function of transform applied to hidden states.
-        bias:
-            Whether to apply bias to the final prediction layer.
-        act:
-            The activation function of the final prediction output.
-        layer_norm_eps:
-            The epsilon used by the layer normalization layers.
-        output_name:
-            The name of the tensor required in model outputs.
-
-            If is `None`, will use the default output name of the corresponding head.
-        loss_weight:
-            The weight to scale the loss.
-
-            If is `None`, will not scale the loss.
+        hidden_size: Input feature dimension. Defaults to `config.hidden_size`.
+        dropout: Dropout probability for hidden states.
+        transform: Transformation applied before the output layer.
+        transform_act: Activation for the transformation.
+        bias: Whether the output layer includes a bias.
+        act: Activation applied to the predictions.
+        layer_norm_eps: Epsilon for layer normalization.
+        output_name: Model output field to read. Each head defines its default.
+        loss_weight: Multiplier for the task loss. `None` leaves the loss unchanged.
     """
 
     hidden_size: Optional[int] = None

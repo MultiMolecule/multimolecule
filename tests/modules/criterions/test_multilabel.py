@@ -23,8 +23,9 @@
 import pytest
 import torch
 from danling import NestedTensor
+from torch.nn import functional as F
 
-from multimolecule.modules.criterions import Criterion, MultiLabelSoftMarginLoss
+from multimolecule.modules.criterions import MultiLabelSoftMarginLoss
 from multimolecule.modules.heads.config import HeadConfig
 
 
@@ -36,60 +37,25 @@ class TestMultiLabelSoftMarginLoss:
         return HeadConfig(num_labels=5, problem_type="multilabel")
 
     @pytest.fixture
-    def generic_criterion(self, config):
-        return Criterion(config)
-
-    @pytest.fixture
     def criterion(self, config):
         return MultiLabelSoftMarginLoss(config)
 
-    def test_2d_input(self, generic_criterion, criterion):
-        """Test 2D input: (batch_size, num_labels)"""
-        logits = torch.randn(4, 5)
-        labels = torch.randint(0, 2, (4, 5)).float()
+    @pytest.mark.parametrize("shape", [(4,), (2, 10)])
+    def test_input_shapes(self, criterion, shape):
+        logits = torch.randn((*shape, 5))
+        labels = torch.randint(2, (*shape, 5)).float()
+        expected = F.multilabel_soft_margin_loss(logits.reshape(-1, 5), labels.reshape(-1, 5))
 
-        loss_generic = generic_criterion(logits, labels)
-        loss_specialized = criterion(logits, labels)
-
-        assert loss_generic is not None
-        assert loss_specialized is not None
-        torch.testing.assert_close(loss_generic, loss_specialized, rtol=1e-4, atol=1e-4)
-
-    def test_3d_input(self, generic_criterion, criterion):
-        """Test 3D input: (batch_size, seq_length, num_labels)"""
-        logits = torch.randn(2, 10, 5)
-        labels = torch.randint(0, 2, (2, 10, 5)).float()
-
-        loss_generic = generic_criterion(logits, labels)
-        loss_specialized = criterion(logits, labels)
-
-        assert loss_generic is not None
-        assert loss_specialized is not None
-        torch.testing.assert_close(loss_generic, loss_specialized, rtol=1e-4, atol=1e-4)
-
-    def test_no_flattening_for_2d(self, criterion):
-        """Test that 2D inputs are not flattened"""
-        logits = torch.randn(4, 5)
-        labels = torch.randint(0, 2, (4, 5)).float()
-
-        loss = criterion(logits, labels)
-        assert loss is not None
-
-    def test_flattening_for_3d(self, criterion):
-        """Test that 3D inputs are flattened correctly"""
-        logits = torch.randn(2, 10, 5)
-        labels = torch.randint(0, 2, (2, 10, 5)).float()
-
-        loss = criterion(logits, labels)
-        assert loss is not None
+        torch.testing.assert_close(criterion(logits, labels), expected)
 
     def test_nested_tensor(self, criterion):
         """Test with NestedTensor input"""
-        logits = NestedTensor([torch.randn(5, 5), torch.randn(3, 5)])
-        labels = NestedTensor([torch.randint(0, 2, (5, 5)).float(), torch.randint(0, 2, (3, 5)).float()])
+        logits = [torch.randn(5, 5), torch.randn(3, 5)]
+        labels = [torch.randint(0, 2, (5, 5)).float(), torch.randint(0, 2, (3, 5)).float()]
 
-        loss = criterion(logits, labels)
-        assert loss is not None
+        loss = criterion(NestedTensor(logits), NestedTensor(labels))
+        expected = F.multilabel_soft_margin_loss(torch.cat(logits), torch.cat(labels))
+        torch.testing.assert_close(loss, expected)
 
     def test_custom_loss_params(self):
         """Test with custom loss parameters"""
@@ -100,7 +66,7 @@ class TestMultiLabelSoftMarginLoss:
         labels = torch.randint(0, 2, (4, 5)).float()
 
         loss = criterion(logits, labels)
-        assert loss is not None
+        torch.testing.assert_close(loss, F.multilabel_soft_margin_loss(logits, labels, reduction="sum"))
 
     def test_ignore_index(self):
         config = HeadConfig(num_labels=2, problem_type="multilabel", loss={"ignore_index": -100})

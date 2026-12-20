@@ -20,15 +20,6 @@
 # <https://multimolecule.danling.org/about/license-faq>.
 
 
-from __future__ import annotations
-
-from chanfig import Registry as Registry_
-from torch import nn
-
-
-class Registry(Registry_):  # pylint: disable=too-few-public-methods
-    def build(self, *args, **kwargs) -> nn.Module:
-        return super().build(*args, **kwargs)
-
+from chanfig import Registry
 
 NETWORKS = Registry()

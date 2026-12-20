@@ -46,12 +46,11 @@ if TYPE_CHECKING:
 @HEADS.contact.logits.register("linear", default=True)
 class ContactPredictionHead(BasePredictionHead):
     r"""
-    Head for tasks in contact-level.
+    Predict pairwise contacts from products of token embeddings.
 
     Args:
-        config: The configuration object for the model.
-        head_config: The configuration object for the head.
-            If None, will use configuration from the `config`.
+        config: Model configuration.
+        head_config: Head settings. Defaults to `config.head`.
 
     Examples:
         >>> import torch
@@ -64,7 +63,7 @@ class ContactPredictionHead(BasePredictionHead):
     """
 
     output_name: str = "last_hidden_state"
-    r"""The default output to use for the head."""
+    r"""Default model output field."""
 
     require_attentions: bool = False
     r"""Whether the head requires attentions."""
@@ -107,22 +106,17 @@ class ContactPredictionHead(BasePredictionHead):
         if self.activation is not None:
             contact_map = self.activation(contact_map)
 
-        if labels is not None:
-            if isinstance(labels, NestedTensor) and not isinstance(contact_map, NestedTensor):
-                contact_map = labels.nested_like(contact_map, strict=False)
-            return HeadOutput(contact_map, self.criterion(contact_map, labels))
-        return HeadOutput(contact_map)
+        return self._output(contact_map, labels)
 
 
 @HEADS.contact.logits.register("resnet")
 class ContactPredictionResNetHead(ContactPredictionHead):
     r"""
-    Head for tasks in contact-level.
+    Predict pairwise contacts from token embeddings with a ResNet decoder.
 
     Args:
-        config: The configuration object for the model.
-        head_config: The configuration object for the head.
-            If None, will use configuration from the `config`.
+        config: Model configuration.
+        head_config: Head settings. Defaults to `config.head`.
 
     Examples:
         >>> import torch
@@ -149,12 +143,11 @@ class ContactPredictionResNetHead(ContactPredictionHead):
 @HEADS.contact.logits.register("unet")
 class ContactPredictionUNetHead(ContactPredictionHead):
     r"""
-    Head for tasks in contact-level.
+    Predict pairwise contacts from token embeddings with a U-Net decoder.
 
     Args:
-        config: The configuration object for the model.
-        head_config: The configuration object for the head.
-            If None, will use configuration from the `config`.
+        config: Model configuration.
+        head_config: Head settings. Defaults to `config.head`.
 
     Examples:
         >>> import torch
@@ -181,12 +174,11 @@ class ContactPredictionUNetHead(ContactPredictionHead):
 @HEADS.contact.attention.register("linear")
 class ContactAttentionHead(BasePredictionHead):
     r"""
-    Head for tasks in contact-level.
+    Predict pairwise contacts from attention maps across layers and heads.
 
     Args:
-        config: The configuration object for the model.
-        head_config: The configuration object for the head.
-            If None, will use configuration from the `config`.
+        config: Model configuration.
+        head_config: Head settings. Defaults to `config.head`.
 
     Examples:
         >>> import torch
@@ -199,16 +191,15 @@ class ContactAttentionHead(BasePredictionHead):
     """
 
     output_name: str = "attentions"
-    r"""The default output to use for the head."""
+    r"""Default model output field."""
 
     require_attentions: bool = True
     r"""Whether the head requires attentions."""
 
     def __init__(self, config: PreTrainedConfig, head_config: HeadConfig | None = None):
         if head_config is None:
-            head_config = HeadConfig(hidden_size=config.num_hidden_layers * config.num_attention_heads)
-        else:
-            head_config.hidden_size = config.num_hidden_layers * config.num_attention_heads
+            head_config = config.head
+        head_config = HeadConfig(head_config or {}, hidden_size=config.num_hidden_layers * config.num_attention_heads)
         super().__init__(config, head_config)
         self.dropout = nn.Dropout(self.config.dropout)
         self.transform = HEAD_TRANSFORMS_HF.build(self.config)
@@ -249,22 +240,17 @@ class ContactAttentionHead(BasePredictionHead):
         if self.activation is not None:
             contact_map = self.activation(contact_map)
 
-        if labels is not None:
-            if isinstance(labels, NestedTensor) and not isinstance(contact_map, NestedTensor):
-                contact_map = labels.nested_like(contact_map, strict=False)
-            return HeadOutput(contact_map, self.criterion(contact_map, labels))
-        return HeadOutput(contact_map)
+        return self._output(contact_map, labels)
 
 
 @HEADS.contact.attention.register("resnet")
 class ContactAttentionResNetHead(ContactAttentionHead):
     r"""
-    Head for tasks in contact-level.
+    Predict pairwise contacts from attention maps with a ResNet decoder.
 
     Args:
-        config: The configuration object for the model.
-        head_config: The configuration object for the head.
-            If None, will use configuration from the `config`.
+        config: Model configuration.
+        head_config: Head settings. Defaults to `config.head`.
 
     Examples:
         >>> import torch
@@ -291,12 +277,11 @@ class ContactAttentionResNetHead(ContactAttentionHead):
 @HEADS.contact.attention.register("unet")
 class ContactAttentionUNetHead(ContactAttentionHead):
     r"""
-    Head for tasks in contact-level.
+    Predict pairwise contacts from attention maps with a U-Net decoder.
 
     Args:
-        config: The configuration object for the model.
-        head_config: The configuration object for the head.
-            If None, will use configuration from the `config`.
+        config: Model configuration.
+        head_config: Head settings. Defaults to `config.head`.
 
     Examples:
         >>> import torch
@@ -307,12 +292,6 @@ class ContactAttentionUNetHead(ContactAttentionHead):
         >>> input = tuple(torch.randn(1, config.num_attention_heads, 28, 28) for _ in range(config.num_hidden_layers))
         >>> output = head({"attentions": input}, attention_mask=torch.ones(1, 28))
     """
-
-    output_name: str = "attentions"
-    r"""The default output to use for the head."""
-
-    require_attentions: bool = True
-    r"""Whether the head requires attentions."""
 
     def __init__(self, config: PreTrainedConfig, head_config: HeadConfig | None = None):
         super().__init__(config, head_config)

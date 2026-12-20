@@ -21,8 +21,11 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
+from danling import NestedTensor
 
 from multimolecule.modules.networks import ResNet
 
@@ -43,6 +46,21 @@ class TestResNet:
         output = model(x)
 
         assert torch.allclose(output, output.transpose(1, 2))
+
+    @pytest.mark.parametrize("normalization", [partial(torch.nn.BatchNorm2d, affine=False), torch.nn.Identity])
+    def test_parameterless_normalization(self, normalization):
+        model = ResNet(num_layers=2, hidden_size=8, normalization=normalization)
+        assert model(torch.randn(2, 5, 5, 8)).shape == (2, 5, 5, 1)
+
+    def test_variable_sizes(self):
+        model = ResNet(num_layers=2, hidden_size=8, num_channels=2, symmetric=True)
+        inputs = NestedTensor([torch.randn(n, n, 8) for n in (5, 3)])
+        output = model(inputs)
+
+        assert isinstance(output, NestedTensor)
+        assert [tuple(item.shape) for item in output] == [(5, 5, 1), (3, 3, 1)]
+        for item in output:
+            torch.testing.assert_close(item, item.transpose(0, 1))
 
     @pytest.mark.parametrize(
         "kwargs,match",

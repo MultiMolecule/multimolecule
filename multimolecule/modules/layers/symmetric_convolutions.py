@@ -25,33 +25,19 @@ from __future__ import annotations
 from torch import Tensor, nn
 
 
+def _symmetrize(output: Tensor) -> Tensor:
+    return (output + output.transpose(-1, -2)) / 2
+
+
 class SymmetricConv2d(nn.Conv2d):
+    """Apply a 2D convolution and symmetrize its spatial output."""
 
     def forward(self, input: Tensor) -> Tensor:
-        """
-        Forward pass for a convolution layer whose output is symmetrized over the last two dimensions.
-
-        Args:
-            input: Input tensor of shape (batch_size, channels, height, width).
-
-        Returns:
-            nn.Tensor: Symmetric output tensor after convolution.
-        """
-        output = super().forward(input)
-        return (output + output.transpose(-1, -2)) / 2
+        return _symmetrize(super().forward(input))
 
 
 class SymmetricConvTranspose2d(nn.ConvTranspose2d):
+    """Apply a transposed 2D convolution and symmetrize its spatial output."""
 
-    def forward(self, input: Tensor) -> Tensor:
-        """
-        Forward pass for a transposed convolution layer whose output is symmetrized over the last two dimensions.
-
-        Args:
-            input: Input tensor of shape (batch_size, channels, height, width).
-
-        Returns:
-            nn.Tensor: Symmetric output tensor after transposed convolution.
-        """
-        output = super().forward(input)
-        return (output + output.transpose(-1, -2)) / 2
+    def forward(self, input: Tensor, output_size: list[int] | None = None) -> Tensor:
+        return _symmetrize(super().forward(input, output_size=output_size))

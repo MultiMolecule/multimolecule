@@ -75,7 +75,7 @@ class PreTrainedConfig(PretrainedConfig):
 
     def __init__(
         self,
-        pad_token_id: int = 0,
+        pad_token_id: int | None = 0,
         bos_token_id: int = 1,
         eos_token_id: int = 2,
         unk_token_id: int = 3,
@@ -101,8 +101,8 @@ class PreTrainedConfig(PretrainedConfig):
     def to_dict(self):
         output = super().to_dict()
         for k, v in output.items():
-            if hasattr(v, "to_dict"):
-                output[k] = v.to_dict()
             if is_dataclass(v):
                 output[k] = asdict(v)
+            elif hasattr(v, "to_dict"):
+                output[k] = v.to_dict()
         return output

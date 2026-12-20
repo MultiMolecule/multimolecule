@@ -21,63 +21,45 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 from danling import NestedTensor
 
 from multimolecule.modules.layers import SymmetricConv2d, SymmetricConvTranspose2d
-from multimolecule.modules.networks import ResNet
 
 
-class TestSymmetricConv2d:
-    def test_forward(self):
-        layer = SymmetricConv2d(4, 2, kernel_size=3, padding=1)
-        x = torch.randn(2, 4, 5, 5)
-
-        output = layer(x)
-
-        assert output.shape == (2, 2, 5, 5)
-        assert torch.allclose(output, output.transpose(-1, -2))
-
-    def test_forward_with_nested_tensor(self):
-        layer = SymmetricConv2d(4, 2, kernel_size=3, padding=1)
-        x = NestedTensor([torch.randn(4, 5, 5), torch.randn(4, 3, 3)])
-
-        output = layer(x)
-
-        assert isinstance(output, NestedTensor)
-        assert output.tensor.shape == (2, 2, 5, 5)
-        for item in output:
-            assert torch.allclose(item, item.transpose(-1, -2))
+@pytest.mark.parametrize("conv", [SymmetricConv2d, SymmetricConvTranspose2d])
+def test_symmetry(conv):
+    layer = conv(4, 2, kernel_size=3, padding=1)
+    output = layer(torch.randn(2, 4, 5, 5))
+    assert output.shape == (2, 2, 5, 5)
+    torch.testing.assert_close(output, output.transpose(-1, -2))
 
 
-class TestSymmetricConvTranspose2d:
-    def test_forward(self):
-        layer = SymmetricConvTranspose2d(4, 2, kernel_size=3, padding=1)
-        x = torch.randn(2, 4, 5, 5)
-
-        output = layer(x)
-
-        assert output.shape == (2, 2, 5, 5)
-        assert torch.allclose(output, output.transpose(-1, -2))
-
-    def test_forward_with_nested_tensor(self):
-        layer = SymmetricConvTranspose2d(4, 2, kernel_size=3, padding=1)
-        x = NestedTensor([torch.randn(4, 5, 5), torch.randn(4, 3, 3)])
-
-        output = layer(x)
-
-        assert isinstance(output, NestedTensor)
-        assert output.tensor.shape == (2, 2, 5, 5)
-        for item in output:
-            assert torch.allclose(item, item.transpose(-1, -2))
+def test_transpose_output_size():
+    layer = SymmetricConvTranspose2d(4, 2, kernel_size=2, stride=2)
+    output = layer(torch.randn(2, 4, 3, 3), output_size=[7, 7])
+    assert output.shape == (2, 2, 7, 7)
+    torch.testing.assert_close(output, output.transpose(-1, -2))
 
 
-def test_symmetric_resnet_forward_with_nested_tensor():
-    model = ResNet(num_layers=2, hidden_size=8, num_channels=2, symmetric=True)
-    x = NestedTensor([torch.randn(5, 5, 8), torch.randn(3, 3, 8)])
+@pytest.mark.parametrize("conv", [SymmetricConv2d, SymmetricConvTranspose2d])
+def test_singleton_output(conv):
+    layer = conv(1, 1, kernel_size=1, bias=False)
+    with torch.no_grad():
+        layer.weight.fill_(1)
+    output = layer(torch.tensor([[[1.0, 3.0, 5.0]]]))
+    expected = torch.tensor([[[1.0, 2.0, 3.0], [2.0, 3.0, 4.0], [3.0, 4.0, 5.0]]])
+    torch.testing.assert_close(output, expected)
 
-    output = model(x)
+
+@pytest.mark.parametrize("conv", [SymmetricConv2d, SymmetricConvTranspose2d])
+def test_variable_sizes(conv):
+    layer = conv(4, 2, kernel_size=3, padding=1)
+    inputs = NestedTensor([torch.randn(4, n, n) for n in (5, 3)])
+    output = layer(inputs)
 
     assert isinstance(output, NestedTensor)
+    assert [tuple(item.shape) for item in output] == [(2, 5, 5), (2, 3, 3)]
     for item in output:
-        assert torch.allclose(item, item.transpose(-2, -3))
+        torch.testing.assert_close(item, item.transpose(-1, -2))
