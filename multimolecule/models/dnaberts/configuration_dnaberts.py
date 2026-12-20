@@ -27,63 +27,50 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig, validate_attenti
 
 class DnaBertSConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`DnaBertSModel`][multimolecule.models.DnaBertSModel]. It is used to instantiate a DNABERT-S model according
-    to the specified arguments, defining the model architecture. Instantiating a configuration with the defaults will
-    yield a similar configuration to that of the DNABERT-S
-    [zhihan1996/DNABERT-S](https://huggingface.co/zhihan1996/DNABERT-S) architecture.
+    Configuration for [`DnaBertSModel`][multimolecule.models.DnaBertSModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the DNABERT-S [zhihan1996/DNABERT-S](https://huggingface.co/zhihan1996/DNABERT-S) architecture.
 
     Args:
         vocab_size:
-            Vocabulary size of the DnaBertS model. Defines the number of different tokens that can be represented by
-            the `input_ids` passed when calling [`DnaBertSModel`].
+            Number of tokens in the vocabulary.
         hidden_size:
-            Dimensionality of the encoder layers and the pooler layer.
+            Hidden dimension of the encoder and pooler.
         num_hidden_layers:
-            Number of hidden layers in the Transformer encoder.
+            Number of Transformer layers.
         num_attention_heads:
-            Number of attention heads for each attention layer in the Transformer encoder.
+            Number of attention heads per layer.
         intermediate_size:
-            Dimensionality of the "intermediate" (often named feed-forward) layer in the Transformer encoder.
+            Hidden dimension of the feed-forward network.
         hidden_act:
-            The non-linear activation function (function or string) in the encoder and pooler. If string, `"gelu"`,
-            `"relu"`, `"silu"` and `"gelu_new"` are supported.
+            Activation function or name, such as `"gelu"`, `"relu"`, `"silu"` or `"gelu_new"`.
         hidden_dropout:
-            The dropout probability for all fully connected layers in the embeddings, encoder, and pooler.
+            Dropout probability for hidden states.
         attention_dropout:
-            The dropout ratio for the attention probabilities.
+            Dropout probability for attention weights.
         max_position_embeddings:
-            The maximum sequence length that this model might ever be used with. Typically set this to something large
-            just in case (e.g., 512 or 1024 or 2048).
+            Maximum sequence length in tokens.
         initializer_range:
-            The standard deviation of the truncated_normal_initializer for initializing all weight matrices.
+            Standard deviation for weight initialization.
         layer_norm_eps:
-            The epsilon used by the layer normalization layers.
+            Epsilon for layer normalization.
         position_embedding_type:
             Type of position embedding. DNABERT-S uses `"alibi"` (Attention with Linear Biases).
         alibi_starting_size:
             The starting size for the ALiBi position bias tensor.
         is_decoder:
-            Whether the model is used as a decoder or not. If `False`, the model is used as an encoder.
+            Whether to use causal self-attention for decoding.
         use_cache:
-            Whether or not the model should return the last key/values attentions (not used by all models). Only
-            relevant if `config.is_decoder=True`.
+            Whether to return the key/value cache in decoder mode.
         head:
-            The configuration of the head.
+            Prediction head configuration.
         add_cross_attention:
-            Whether to add cross-attention layers when the model is used as a decoder.
+            Whether to add cross-attention in decoder mode.
 
     Examples:
         >>> from multimolecule import DnaBertSConfig, DnaBertSModel
-        >>> # Initializing a DNABERT-S multimolecule/dnaberts style configuration
         >>> configuration = DnaBertSConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/dnaberts style configuration
         >>> model = DnaBertSModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

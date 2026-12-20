@@ -27,70 +27,56 @@ from ..configuration_utils import HeadConfig, MaskedLMHeadConfig, PreTrainedConf
 
 class RnaBertConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a [`RnaBertModel`][multimolecule.models.RnaBertModel].
-    It is used to instantiate a RNABERT model according to the specified arguments, defining the model architecture.
-    Instantiating a configuration with the defaults will yield a similar configuration to that of the RNABERT
-    [mana438/RNABERT](https://github.com/mana438/RNABERT) architecture.
+    Configuration for [`RnaBertModel`][multimolecule.models.RnaBertModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the RNABERT [mana438/RNABERT](https://github.com/mana438/RNABERT) architecture.
 
     Args:
         vocab_size:
-            Vocabulary size of the RNABERT model. Defines the number of different tokens that can be represented by the
-            `input_ids` passed when calling [`RnaBertModel`].
+            Number of tokens in the vocabulary.
         ss_vocab_size:
             Vocabulary size for secondary-structure tokens.
         hidden_size:
-            Dimensionality of the encoder layers and the pooler layer.
+            Hidden dimension of the encoder and pooler.
         multiple:
             Optional multiplier used to derive `hidden_size` from `num_attention_heads` when `hidden_size` is not set.
         num_hidden_layers:
-            Number of hidden layers in the Transformer encoder.
+            Number of Transformer layers.
         num_attention_heads:
-            Number of attention heads for each attention layer in the Transformer encoder.
+            Number of attention heads per layer.
         intermediate_size:
-            Dimensionality of the "intermediate" (often named feed-forward) layer in the Transformer encoder.
+            Hidden dimension of the feed-forward network.
         hidden_act:
-            The non-linear activation function (function or string) in the encoder and pooler. If string, `"gelu"`,
-            `"relu"`, `"silu"` and `"gelu_new"` are supported.
+            Activation function or name, such as `"gelu"`, `"relu"`, `"silu"` or `"gelu_new"`.
         hidden_dropout:
-            The dropout probability for all fully connected layers in the embeddings, encoder, and pooler.
+            Dropout probability for hidden states.
         attention_dropout:
-            The dropout ratio for the attention probabilities.
+            Dropout probability for attention weights.
         max_position_embeddings:
-            The maximum sequence length that this model might ever be used with. Typically set this to something large
-            just in case (e.g., 512 or 1024 or 2048).
+            Maximum sequence length in tokens.
         initializer_range:
-            The standard deviation of the truncated_normal_initializer for initializing all weight matrices.
+            Standard deviation for weight initialization.
         layer_norm_eps:
-            The epsilon used by the layer normalization layers.
+            Epsilon for layer normalization.
         position_embedding_type:
-            Type of position embedding. Choose one of `"absolute"`, `"relative_key"`, `"relative_key_query"`. For
-            positional embeddings use `"absolute"`. For more information on `"relative_key"`, please refer to
-            [Self-Attention with Relative Position Representations (Shaw et al.)](https://arxiv.org/abs/1803.02155).
-            For more information on `"relative_key_query"`, please refer to *Method 4* in [Improve Transformer Models
-            with Better Relative Position Embeddings (Huang et al.)](https://arxiv.org/abs/2009.13658).
+            Position embedding type. Options are `"absolute"`, `"relative_key"`, `"relative_key_query"`.
+            `"relative_key"` uses [Shaw et al.](https://arxiv.org/abs/1803.02155).
+            `"relative_key_query"` uses [Huang et al., Method 4](https://arxiv.org/abs/2009.13658).
         is_decoder:
-            Whether the model is used as a decoder or not. If `False`, the model is used as an encoder.
+            Whether to use causal self-attention for decoding.
         use_cache:
-            Whether or not the model should return the last key/values attentions (not used by all models). Only
-            relevant if `config.is_decoder=True`.
+            Whether to return the key/value cache in decoder mode.
         head:
-            The configuration of the head.
+            Prediction head configuration.
         lm_head:
-            The configuration of the masked language model head.
+            Masked language modeling head configuration.
         add_cross_attention:
-            Whether to add cross-attention layers when the model is used as a decoder.
+            Whether to add cross-attention in decoder mode.
 
     Examples:
         >>> from multimolecule import RnaBertConfig, RnaBertModel
-        >>> # Initializing a RNABERT multimolecule/rnabert style configuration
         >>> configuration = RnaBertConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/rnabert style configuration
         >>> model = RnaBertModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

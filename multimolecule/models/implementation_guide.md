@@ -15,6 +15,12 @@ Most models are converted from external repositories, but upstream implementatio
 - Do not require upstream repository files, scripts, or binaries at runtime.
 - Prefer small, explicit PyTorch modules over opaque wrappers around upstream concepts.
 
+## Verification
+
+- Use doctests for runnable usage examples. A model example can end at construction.
+- Check numerical parity with the reference implementation and checkpoint round trips during conversion or model review.
+- Keep model-specific verification out of the unit test suite. Test shared modules through their public APIs.
+
 ## Provenance And Licensing
 
 - Record the upstream paper, repository, checkpoint source, and any non-code asset provenance needed for conversion or reproducibility.

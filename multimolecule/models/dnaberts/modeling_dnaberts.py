@@ -23,20 +23,18 @@
 from __future__ import annotations
 
 from typing import Any
-from warnings import warn
 
 import torch
 from danling import NestedTensor
 from torch import Tensor, nn
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache, EncoderDecoderCache
-from transformers.masking_utils import create_bidirectional_mask, create_causal_mask
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
     BaseModelOutputWithPoolingAndCrossAttentions,
 )
-from transformers.modeling_utils import OutputRecorder, PreTrainedModel
+from transformers.modeling_utils import OutputRecorder
 from transformers.processing_utils import Unpack
 from transformers.pytorch_utils import apply_chunking_to_forward
 from transformers.utils import TransformersKwargs
@@ -50,17 +48,14 @@ from multimolecule.modules import (
     TokenPredictionHead,
     attention_forward,
 )
+from multimolecule.modules.attention import prepare_attention_inputs
 
 from ..modeling_outputs import ContactPredictorOutput, SequencePredictorOutput, TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_dnaberts import DnaBertSConfig
 
 
 class DnaBertSPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = DnaBertSConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -71,10 +66,6 @@ class DnaBertSPreTrainedModel(PreTrainedModel):
     _can_record_outputs: dict[str, Any] | None = None
     _no_split_modules = ["DnaBertSLayer", "DnaBertSEmbeddings"]
 
-    @torch.no_grad()
-    def _init_weights(self, module: nn.Module):
-        super()._init_weights(module)
-
 
 class DnaBertSModel(DnaBertSPreTrainedModel):
     """
@@ -83,7 +74,7 @@ class DnaBertSModel(DnaBertSPreTrainedModel):
         >>> from multimolecule import DnaBertSConfig, DnaBertSModel
         >>> config = DnaBertSConfig()
         >>> model = DnaBertSModel(config)
-        >>> input_ids = torch.randint(0, config.vocab_size, (1, 16))
+        >>> input_ids = torch.arange(6, 22).unsqueeze(0)
         >>> output = model(input_ids)
         >>> output["last_hidden_state"].shape
         torch.Size([1, 16, 768])
@@ -125,31 +116,14 @@ class DnaBertSModel(DnaBertSPreTrainedModel):
         r"""
         Args:
             encoder_hidden_states:
-                Shape: `(batch_size, sequence_length, hidden_size)`
-
-                Sequence of hidden-states at the output of the last layer of the encoder. Used in the cross-attention if
-                the model is configured as a decoder.
+                Encoder outputs of shape `(batch_size, encoder_length, hidden_size)` for decoder cross-attention.
             encoder_attention_mask:
-                Shape: `(batch_size, sequence_length)`
-
-                Mask to avoid performing attention on the padding token indices of the encoder input. This mask is used
-                in the cross-attention if the model is configured as a decoder. Mask values selected in `[0, 1]`:
-
-                - 1 for tokens that are **not masked**,
-                - 0 for tokens that are **masked**.
+                Mask of shape `(batch_size, encoder_length)` with 1 for valid tokens and 0 for padding.
             past_key_values:
-                Tuple of length `config.n_layers` with each tuple having 4 tensors of shape
-                `(batch_size, num_heads, sequence_length - 1, embed_size_per_head)
-
-                Contains precomputed key and value hidden states of the attention blocks. Can be used to speed up
-                decoding.
-
-                If `past_key_values` are used, the user can optionally input only the last `decoder_input_ids` (those
-                that don't have their past key value states given to this model) of shape `(batch_size, 1)` instead of
-                all `decoder_input_ids` of shape `(batch_size, sequence_length)`.
+                A Transformers `Cache` with keys and values from earlier decoding steps. The inputs contain
+                only new tokens. An explicit `attention_mask` covers both cached and new tokens.
             use_cache:
-                If set to `True`, `past_key_values` key value states are returned and can be used to speed up decoding
-                (see `past_key_values`).
+                Whether to return the updated `past_key_values` in decoder mode. Defaults to `config.use_cache`.
         """
         if self.config.is_decoder:
             use_cache = use_cache if use_cache is not None else self.config.use_cache
@@ -164,17 +138,7 @@ class DnaBertSModel(DnaBertSPreTrainedModel):
 
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-        if input_ids is not None:
-            device = input_ids.device
-            seq_length = input_ids.shape[1]
-        else:
-            device = inputs_embeds.device  # type: ignore[union-attr]
-            seq_length = inputs_embeds.shape[1]  # type: ignore[union-attr]
-
-        # past_key_values_length
         past_key_values_length = past_key_values.get_seq_length() if past_key_values is not None else 0
-        if cache_position is None:
-            cache_position = torch.arange(past_key_values_length, past_key_values_length + seq_length, device=device)
 
         if (
             attention_mask is None
@@ -192,14 +156,16 @@ class DnaBertSModel(DnaBertSPreTrainedModel):
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
         )
-        attention_mask, encoder_attention_mask = self._create_attention_masks(
+        attention_mask, encoder_attention_mask, cache_position = prepare_attention_inputs(
+            self.config,
             attention_mask=attention_mask,
             encoder_attention_mask=encoder_attention_mask,
             embedding_output=embedding_output,
             encoder_hidden_states=encoder_hidden_states,
-            cache_position=cache_position,
             past_key_values=past_key_values,
+            cache_position=cache_position,
         )
+        kwargs.setdefault("output_attentions", self.config.output_attentions)
         encoder_outputs = self.encoder(
             embedding_output,
             attention_mask,
@@ -219,40 +185,6 @@ class DnaBertSModel(DnaBertSPreTrainedModel):
             past_key_values=encoder_outputs.past_key_values,
         )
 
-    def _create_attention_masks(
-        self,
-        attention_mask,
-        encoder_attention_mask,
-        embedding_output,
-        encoder_hidden_states,
-        cache_position,
-        past_key_values,
-    ):
-        if self.config.is_decoder:
-            attention_mask = create_causal_mask(
-                config=self.config,
-                inputs_embeds=embedding_output,
-                attention_mask=attention_mask,
-                past_key_values=past_key_values,
-            )
-        else:
-            if isinstance(embedding_output, NestedTensor) and attention_mask is None:
-                attention_mask = None
-            else:
-                attention_mask = create_bidirectional_mask(
-                    config=self.config, inputs_embeds=embedding_output, attention_mask=attention_mask
-                )
-
-        if encoder_attention_mask is not None:
-            encoder_attention_mask = create_bidirectional_mask(
-                config=self.config,
-                inputs_embeds=embedding_output,
-                attention_mask=encoder_attention_mask,
-                encoder_hidden_states=encoder_hidden_states,
-            )
-
-        return attention_mask, encoder_attention_mask
-
 
 class DnaBertSForSequencePrediction(DnaBertSPreTrainedModel):
     """
@@ -261,12 +193,12 @@ class DnaBertSForSequencePrediction(DnaBertSPreTrainedModel):
         >>> from multimolecule import DnaBertSConfig, DnaBertSForSequencePrediction
         >>> config = DnaBertSConfig()
         >>> model = DnaBertSForSequencePrediction(config)
-        >>> input_ids = torch.randint(0, config.vocab_size, (1, 16))
+        >>> input_ids = torch.arange(6, 22).unsqueeze(0)
         >>> output = model(input_ids, labels=torch.tensor([[1]]))
         >>> output["logits"].shape
         torch.Size([1, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: DnaBertSConfig):
@@ -313,12 +245,12 @@ class DnaBertSForTokenPrediction(DnaBertSPreTrainedModel):
         >>> from multimolecule import DnaBertSConfig, DnaBertSForTokenPrediction
         >>> config = DnaBertSConfig()
         >>> model = DnaBertSForTokenPrediction(config)
-        >>> input_ids = torch.randint(0, config.vocab_size, (1, 16))
+        >>> input_ids = torch.arange(6, 22).unsqueeze(0)
         >>> output = model(input_ids, labels=torch.randint(2, (1, 16)))
         >>> output["logits"].shape
         torch.Size([1, 16, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: DnaBertSConfig):
@@ -365,12 +297,12 @@ class DnaBertSForContactPrediction(DnaBertSPreTrainedModel):
         >>> from multimolecule import DnaBertSConfig, DnaBertSForContactPrediction
         >>> config = DnaBertSConfig()
         >>> model = DnaBertSForContactPrediction(config)
-        >>> input_ids = torch.randint(0, config.vocab_size, (1, 16))
+        >>> input_ids = torch.arange(6, 22).unsqueeze(0)
         >>> output = model(input_ids, labels=torch.randint(2, (1, 16, 16)))
         >>> output["logits"].shape
         torch.Size([1, 16, 16, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: DnaBertSConfig):
@@ -393,9 +325,6 @@ class DnaBertSForContactPrediction(DnaBertSPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | ContactPredictorOutput:
         if self.require_attentions:
-            output_attentions = kwargs.get("output_attentions", self.config.output_attentions)
-            if output_attentions is False:
-                warn("output_attentions must be True since prediction head requires attentions.")
             kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
@@ -534,6 +463,7 @@ class DnaBertSLayer(GradientCheckpointingLayer):
                 encoder_hidden_states,
                 encoder_attention_mask,
                 past_key_values=past_key_values,
+                cache_position=cache_position,
                 **kwargs,
             )
             attention_output = cross_attention_output
@@ -582,6 +512,7 @@ class DnaBertSAttention(nn.Module):
                 encoder_hidden_states,
                 attention_mask=attention_mask,
                 past_key_values=past_key_values,
+                cache_position=cache_position,
                 **kwargs,
             )
         else:
@@ -692,6 +623,7 @@ class DnaBertSSelfAttention(nn.Module):
             dropout=0.0 if not self.training else self.dropout.p,
             scaling=self.scaling,
             is_causal=self.is_causal,
+            cache_position=cache_position,
             alibi_slopes=self.alibi.slopes,
             **kwargs,
         )
