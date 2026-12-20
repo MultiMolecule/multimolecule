@@ -27,19 +27,13 @@ from ..configuration_utils import HeadConfig, MaskedLMHeadConfig, PreTrainedConf
 
 class ProteinBertConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`ProteinBertModel`][multimolecule.models.ProteinBertModel]. It is used to instantiate a ProteinBERT model
-    according to the specified arguments, defining the model architecture. Instantiating a configuration with the
-    defaults will yield a similar configuration to that of the official ProteinBERT checkpoint.
+    Configuration for [`ProteinBertModel`][multimolecule.models.ProteinBertModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the official ProteinBERT checkpoint.
 
     Args:
         vocab_size:
-            Vocabulary size of the ProteinBERT model. Defines the number of different tokens that can be represented by
-            the `input_ids` passed when calling [`ProteinBertModel`].
+            Number of tokens in the vocabulary.
         hidden_size:
             Dimensionality of the local residue representations.
         global_hidden_size:
@@ -65,7 +59,7 @@ class ProteinBertConfig(PreTrainedConfig):
         head:
             The configuration of the downstream prediction head.
         lm_head:
-            The configuration of the masked language model head.
+            Masked language modeling head configuration.
 
     Examples:
         >>> from multimolecule import ProteinBertConfig, ProteinBertModel

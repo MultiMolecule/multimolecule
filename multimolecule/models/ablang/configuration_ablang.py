@@ -27,25 +27,19 @@ from ..configuration_utils import HeadConfig, MaskedLMHeadConfig, PreTrainedConf
 
 class AbLangConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of an
-    [`AbLangModel`][multimolecule.models.AbLangModel]. It is used to instantiate an AbLang v1 model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    configuration similar to the official AbLang v1 heavy/light checkpoints.
+    Configuration for [`AbLangModel`][multimolecule.models.AbLangModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the official AbLang v1 heavy/light checkpoints.
 
     Args:
         vocab_size:
-            Vocabulary size of the AbLang model. Defines the number of different tokens that can be represented by the
-            `input_ids` passed when calling [`AbLangModel`].
+            Number of tokens in the vocabulary.
         hidden_size:
             Dimensionality of the encoder layers and the pooler output.
         num_hidden_layers:
-            Number of hidden layers in the Transformer encoder.
+            Number of Transformer layers.
         num_attention_heads:
-            Number of attention heads for each attention layer in the Transformer encoder.
+            Number of attention heads per layer.
         intermediate_size:
             Dimensionality of the feed-forward layer in the Transformer encoder.
         hidden_act:
@@ -55,7 +49,8 @@ class AbLangConfig(PreTrainedConfig):
         attention_dropout:
             Dropout probability applied to attention probabilities.
         max_position_embeddings:
-            Size of the learned absolute position embedding table. Position id `0` is reserved for padding.
+            Size of the absolute position table, including padding at index `0`, or the maximum sequence length
+            for relative positions.
         initializer_range:
             Standard deviation of the normal initializer for embedding and linear layers.
         layer_norm_eps:
@@ -66,7 +61,9 @@ class AbLangConfig(PreTrainedConfig):
         head:
             The configuration of the downstream prediction head.
         lm_head:
-            The configuration of the masked language model head.
+            Masked language modeling head configuration.
+        position_embedding_type:
+            Position embedding type. Options are `"absolute"`, `"relative_key"`, `"relative_key_query"`.
 
     Examples:
         >>> from multimolecule.models.ablang import AbLangConfig, AbLangModel
@@ -76,7 +73,6 @@ class AbLangConfig(PreTrainedConfig):
     """
 
     model_type = "ablang"
-    position_embedding_type = "absolute"
 
     def __init__(
         self,
@@ -100,6 +96,7 @@ class AbLangConfig(PreTrainedConfig):
         null_token_id: int = 5,
         head: HeadConfig | None = None,
         lm_head: MaskedLMHeadConfig | None = None,
+        position_embedding_type: str = "absolute",
         **kwargs,
     ):
         kwargs.setdefault("tie_word_embeddings", False)
@@ -114,7 +111,7 @@ class AbLangConfig(PreTrainedConfig):
         )
         validate_attention_dimensions(hidden_size, num_attention_heads)
         hidden_act = hidden_act.lower()
-        if max_position_embeddings <= 1:
+        if position_embedding_type == "absolute" and max_position_embeddings <= 1:
             raise ValueError("max_position_embeddings must be greater than 1 because position id 0 is padding.")
 
         self.vocab_size = vocab_size
@@ -128,8 +125,8 @@ class AbLangConfig(PreTrainedConfig):
         self.max_position_embeddings = max_position_embeddings
         self.initializer_range = initializer_range
         self.layer_norm_eps = layer_norm_eps
+        self.position_embedding_type = position_embedding_type
         self.chain = chain
-        self.position_embedding_type = "absolute"
         self.head = HeadConfig(**head) if head is not None else None
         self.lm_head = (
             MaskedLMHeadConfig(**lm_head)

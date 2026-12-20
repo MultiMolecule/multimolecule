@@ -33,7 +33,6 @@ from torch.nn import init
 from transformers.activations import ACT2FN
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import MaskedLMOutput, ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
@@ -41,15 +40,11 @@ from transformers.utils.generic import can_return_tuple, merge_with_config_defau
 from multimolecule.modules import HeadConfig, MaskedLMHead, SequencePredictionHead, TokenPredictionHead
 
 from ..modeling_outputs import SequencePredictorOutput, TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_proteinbert import ProteinBertConfig
 
 
 class ProteinBertPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = ProteinBertConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -284,15 +279,7 @@ class ProteinBertForMaskedLM(ProteinBertPreTrainedModel):
         torch.Size([1, 10, 37])
     """
 
-    _tied_weights_keys = {
-        "lm_head.decoder.bias": "lm_head.bias",
-    }
-
-    def get_expanded_tied_weights_keys(self, all_submodels: bool = False) -> dict:
-        tied_weights = super().get_expanded_tied_weights_keys(all_submodels=all_submodels)
-        if all_submodels:
-            return tied_weights
-        return tied_weights | self._tied_weights_keys
+    _tied_weights_keys = {"lm_head.decoder.weight": "model.embeddings.word_embeddings.weight"}
 
     def __init__(self, config: ProteinBertConfig):
         super().__init__(config)
@@ -355,15 +342,7 @@ class ProteinBertForPreTraining(ProteinBertPreTrainedModel):
         torch.Size([1, 8943])
     """
 
-    _tied_weights_keys = {
-        "lm_head.decoder.bias": "lm_head.bias",
-    }
-
-    def get_expanded_tied_weights_keys(self, all_submodels: bool = False) -> dict:
-        tied_weights = super().get_expanded_tied_weights_keys(all_submodels=all_submodels)
-        if all_submodels:
-            return tied_weights
-        return tied_weights | self._tied_weights_keys
+    _tied_weights_keys = {"lm_head.decoder.weight": "model.embeddings.word_embeddings.weight"}
 
     def __init__(self, config: ProteinBertConfig):
         super().__init__(config)
@@ -586,11 +565,11 @@ class ProteinBertGlobalAttention(nn.Module):
 
         attention_scores = torch.einsum("bhk,bhlk->bhl", query_states, key_states) * self.scaling
         if attention_mask is not None:
-            attention_scores = attention_scores.masked_fill(
-                ~attention_mask[:, None, :].to(device=attention_scores.device, dtype=torch.bool),
-                torch.finfo(attention_scores.dtype).min,
-            )
+            masked = ~attention_mask[:, None, :].to(device=attention_scores.device, dtype=torch.bool)
+            attention_scores = attention_scores.masked_fill(masked, torch.finfo(attention_scores.dtype).min)
         attention_probs = torch.softmax(attention_scores, dim=-1)
+        if attention_mask is not None:
+            attention_probs = attention_probs.masked_fill(masked, 0)
         context = torch.einsum("bhl,bhlv->bhv", attention_probs, value_states)
         if isinstance(context, NestedTensor):
             # Global attention contracted the ragged length dim `l`, so every element is now a

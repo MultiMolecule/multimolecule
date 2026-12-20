@@ -27,19 +27,13 @@ from ..configuration_utils import HeadConfig, MaskedLMHeadConfig, PreTrainedConf
 
 class CarpConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a [`CarpModel`][multimolecule.models.CarpModel].
-    It is used to instantiate a CARP model according to the specified arguments, defining the model architecture.
-    Instantiating a configuration with the defaults will yield a similar configuration to the official `carp_600k`
-    checkpoint from Microsoft Research.
+    Configuration for [`CarpModel`][multimolecule.models.CarpModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the official `carp_600k` checkpoint from Microsoft Research.
 
     Args:
         vocab_size:
-            Vocabulary size of the CARP model. Defines the number of different tokens that can be represented by the
-            `input_ids` passed when calling [`CarpModel`].
+            Number of tokens in the vocabulary.
         embedding_size:
             Dimensionality of the token embeddings before the ByteNet projection.
         hidden_size:
@@ -66,15 +60,12 @@ class CarpConfig(PreTrainedConfig):
         head:
             The configuration of the downstream prediction head.
         lm_head:
-            The configuration of the masked language model head.
+            Masked language modeling head configuration.
 
     Examples:
         >>> from multimolecule import CarpConfig, CarpModel
-        >>> # Initializing a CARP multimolecule/carp style configuration
         >>> configuration = CarpConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/carp style configuration
         >>> model = CarpModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

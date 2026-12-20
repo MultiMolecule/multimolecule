@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 from typing import Any
-from warnings import warn
 
 import torch
 from danling import NestedTensor
@@ -37,7 +36,7 @@ from transformers.modeling_outputs import (
     BaseModelOutputWithPoolingAndCrossAttentions,
     MaskedLMOutput,
 )
-from transformers.modeling_utils import OutputRecorder, PreTrainedModel
+from transformers.modeling_utils import OutputRecorder
 from transformers.processing_utils import Unpack
 from transformers.pytorch_utils import apply_chunking_to_forward
 from transformers.utils import TransformersKwargs
@@ -54,15 +53,11 @@ from multimolecule.modules import (
 )
 
 from ..modeling_outputs import ContactPredictorOutput, SequencePredictorOutput, TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_amplify import AmplifyConfig
 
 
 class AmplifyPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = AmplifyConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -86,7 +81,7 @@ class AmplifyPreTrainedModel(PreTrainedModel):
             init.uniform_(module.weight, -std, std)
             if module.padding_idx is not None and not getattr(module.weight, "_is_hf_initialized", False):
                 init.zeros_(module.weight[module.padding_idx])
-        elif "RMSNorm" in module.__class__.__name__ or "LayerNorm" in module.__class__.__name__:
+        elif isinstance(module, (nn.RMSNorm, nn.LayerNorm)):
             if getattr(module, "weight", None) is not None:
                 init.ones_(module.weight)
             if getattr(module, "bias", None) is not None:
@@ -177,8 +172,8 @@ class AmplifyForSequencePrediction(AmplifyPreTrainedModel):
         >>> output = model(**input, labels=torch.tensor([[1]]))
         >>> output["logits"].shape
         torch.Size([1, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: AmplifyConfig):
@@ -230,8 +225,8 @@ class AmplifyForTokenPrediction(AmplifyPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 9)))
         >>> output["logits"].shape
         torch.Size([1, 9, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: AmplifyConfig):
@@ -283,8 +278,8 @@ class AmplifyForContactPrediction(AmplifyPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 9, 9)))
         >>> output["logits"].shape
         torch.Size([1, 9, 9, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: AmplifyConfig):
@@ -307,9 +302,6 @@ class AmplifyForContactPrediction(AmplifyPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | ContactPredictorOutput:
         if self.require_attentions:
-            output_attentions = kwargs.get("output_attentions", self.config.output_attentions)
-            if output_attentions is False:
-                warn("output_attentions must be True since prediction head requires attentions.")
             kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
@@ -342,21 +334,13 @@ class AmplifyForMaskedLM(AmplifyPreTrainedModel):
         >>> output = model(**input, labels=input["input_ids"])
         >>> output["logits"].shape
         torch.Size([1, 11, 37])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<NllLossBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     # AMPLIFY does NOT tie the input/output embeddings: ``encoder.weight`` and
     # ``decoder.weight`` are independently learned in the upstream checkpoint.
-    _tied_weights_keys = {
-        "lm_head.decoder.bias": "lm_head.bias",
-    }
-
-    def get_expanded_tied_weights_keys(self, all_submodels: bool = False) -> dict:
-        tied_weights = super().get_expanded_tied_weights_keys(all_submodels=all_submodels)
-        if all_submodels:
-            return tied_weights
-        return tied_weights | self._tied_weights_keys
+    _tied_weights_keys = {"lm_head.decoder.weight": "model.embeddings.word_embeddings.weight"}
 
     def __init__(self, config: AmplifyConfig):
         super().__init__(config)
@@ -566,16 +550,12 @@ class AmplifySelfAttention(nn.Module):
         value_states = self.value(hidden_states).view(hidden_shape).transpose(1, 2)
         query_states, key_states = self.rotary_embeddings(query_states, key_states)
 
-        attention_bias = attention_mask
-        if isinstance(hidden_states, NestedTensor):
-            attention_bias = None
-
         attn_output, attn_weights = attention_forward(
             self,
             query_states,
             key_states,
             value_states,
-            attention_bias,
+            attention_mask,
             attn_implementation=self.config._attn_implementation,
             dropout=0.0 if not self.training else self.dropout.p,
             scaling=self.scaling,

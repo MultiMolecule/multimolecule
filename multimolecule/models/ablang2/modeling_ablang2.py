@@ -23,50 +23,47 @@
 from __future__ import annotations
 
 from typing import Any
-from warnings import warn
 
 import torch
 from danling import NestedTensor
 from torch import Tensor, nn
 from torch.nn import functional as F
-from torch.nn import init
+from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.masking_utils import create_bidirectional_mask
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import (
-    BaseModelOutputWithPastAndCrossAttentions,
     BaseModelOutputWithPoolingAndCrossAttentions,
     MaskedLMOutput,
 )
-from transformers.modeling_utils import OutputRecorder, PreTrainedModel
+from transformers.modeling_utils import OutputRecorder
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import (
+    BasePredictionHead,
     ContactPredictionHead,
+    HeadConfig,
     HeadOutput,
     RotaryEmbedding,
     SequencePredictionHead,
     TokenPredictionHead,
     attention_forward,
 )
+from multimolecule.modules.criterions import CrossEntropyLoss
 
 from ..modeling_outputs import (
     ContactPredictorOutput,
     SequencePredictorOutput,
     TokenPredictorOutput,
 )
+from ..modeling_utils import PreTrainedModel
 from .configuration_ablang2 import AbLang2Config
 
 
 class AbLang2PreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = AbLang2Config
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -90,6 +87,8 @@ class AbLang2PreTrainedModel(PreTrainedModel):
                 module.weight.data[module.padding_idx].zero_()
         elif isinstance(module, nn.LayerNorm):
             init.ones_(module.weight)
+            init.zeros_(module.bias)
+        elif isinstance(module, AbLang2LMHead) and module.config.bias:
             init.zeros_(module.bias)
 
 
@@ -156,15 +155,12 @@ class AbLang2Model(AbLang2PreTrainedModel):
                 attention_mask=attention_mask,
             )
 
-        encoder_outputs = self.encoder(embedding_output, attention_mask=attn_mask, **kwargs)
-        sequence_output = encoder_outputs.last_hidden_state
+        sequence_output = self.encoder(embedding_output, attention_mask=attn_mask, **kwargs)
         pooled_output = self.pooler(sequence_output) if self.pooler is not None else None
 
         return BaseModelOutputWithPoolingAndCrossAttentions(
             last_hidden_state=sequence_output,
             pooler_output=pooled_output,
-            hidden_states=encoder_outputs.hidden_states,
-            attentions=encoder_outputs.attentions,
         )
 
 
@@ -304,9 +300,6 @@ class AbLang2ForContactPrediction(AbLang2PreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | ContactPredictorOutput:
         if self.require_attentions:
-            output_attentions = kwargs.get("output_attentions", self.config.output_attentions)
-            if output_attentions is False:
-                warn("output_attentions must be True since prediction head requires attentions.")
             kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
@@ -341,21 +334,12 @@ class AbLang2ForMaskedLM(AbLang2PreTrainedModel):
         torch.Size([1, 27, 37])
     """
 
-    _tied_weights_keys = {
-        "lm_head.decoder.bias": "lm_head.bias",
-        "lm_head.decoder.weight": "model.embeddings.word_embeddings.weight",
-    }
-
-    def get_expanded_tied_weights_keys(self, all_submodels: bool = False) -> dict:
-        tied_weights = super().get_expanded_tied_weights_keys(all_submodels=all_submodels)
-        if all_submodels:
-            return tied_weights
-        return tied_weights | self._tied_weights_keys
+    _tied_weights_keys = {"lm_head.decoder.weight": "model.embeddings.word_embeddings.weight"}
 
     def __init__(self, config: AbLang2Config):
         super().__init__(config)
         self.model = AbLang2Model(config, add_pooling_layer=False)
-        self.lm_head = AbLang2LMHead(config, weight=self.model.embeddings.word_embeddings.weight)
+        self.lm_head = AbLang2LMHead(config)
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -365,7 +349,8 @@ class AbLang2ForMaskedLM(AbLang2PreTrainedModel):
 
     def set_input_embeddings(self, value):
         self.model.embeddings.word_embeddings = value
-        self.lm_head.decoder.weight = value.weight
+        if self.config.tie_word_embeddings:
+            self.lm_head.decoder.weight = value.weight
 
     def get_output_embeddings(self):
         return self.lm_head.decoder
@@ -425,7 +410,6 @@ class AbLang2Embeddings(nn.Module):
 class AbLang2Encoder(nn.Module):
     def __init__(self, config: AbLang2Config):
         super().__init__()
-        self.config = config
         self.layer = nn.ModuleList([AbLang2Layer(config, layer_idx=i) for i in range(config.num_hidden_layers)])
         self.layer_norm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
 
@@ -434,34 +418,14 @@ class AbLang2Encoder(nn.Module):
         hidden_states: Tensor,
         attention_mask: Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPastAndCrossAttentions:
-        output_hidden_states = kwargs.get("output_hidden_states", self.config.output_hidden_states)
-        output_attentions = kwargs.get("output_attentions", self.config.output_attentions)
-        all_hidden_states: list[Tensor] | None = [] if output_hidden_states else None
-        all_attentions: list[Tensor] | None = [] if output_attentions else None
-
-        if all_hidden_states is not None:
-            all_hidden_states.append(hidden_states)
-
+    ) -> Tensor:
         for layer_module in self.layer:
-            hidden_states, attention_probs = layer_module(
+            hidden_states = layer_module(
                 hidden_states,
                 attention_mask=attention_mask,
                 **kwargs,
             )
-            if all_hidden_states is not None:
-                all_hidden_states.append(hidden_states)
-            if all_attentions is not None and attention_probs is not None:
-                all_attentions.append(attention_probs)
-
-        hidden_states = self.layer_norm(hidden_states)
-
-        return BaseModelOutputWithPastAndCrossAttentions(
-            last_hidden_state=hidden_states,
-            hidden_states=tuple(all_hidden_states) if all_hidden_states is not None else None,
-            attentions=tuple(all_attentions) if all_attentions is not None else None,
-            past_key_values=None,
-        )
+        return self.layer_norm(hidden_states)
 
 
 class AbLang2Layer(GradientCheckpointingLayer):
@@ -477,8 +441,8 @@ class AbLang2Layer(GradientCheckpointingLayer):
         hidden_states: Tensor,
         attention_mask: Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[Tensor, Tensor | None]:
-        attention_output, attention_probs = self.attention(
+    ) -> Tensor:
+        attention_output, _ = self.attention(
             hidden_states,
             attention_mask=attention_mask,
             **kwargs,
@@ -486,8 +450,7 @@ class AbLang2Layer(GradientCheckpointingLayer):
         residual = attention_output
         hidden_states = self.layer_norm(attention_output)
         hidden_states = self.intermediate(hidden_states)
-        hidden_states = self.output(hidden_states, residual)
-        return hidden_states, attention_probs
+        return self.output(hidden_states, residual)
 
 
 class AbLang2Attention(nn.Module):
@@ -624,30 +587,24 @@ class AbLang2Pooler(nn.Module):
         return self.activation(pooled_output)
 
 
-class AbLang2LMHead(nn.Module):
-    def __init__(self, config: AbLang2Config, weight: nn.Parameter | None = None):
-        super().__init__()
-        self.dense = nn.Linear(config.hidden_size, _lm_head_projection_size(config), bias=True)
+class AbLang2LMHead(BasePredictionHead):
+    """Keep the original checkpoint's gated projection before the vocabulary decoder."""
+
+    def __init__(self, config: AbLang2Config):
+        super().__init__(config, HeadConfig(config.lm_head, num_labels=config.vocab_size))
+        width = config.hidden_size
+        self.dense = nn.Linear(width, 2 * width if config.hidden_act == "swiglu" else width)
         self.activation = AbLang2SwiGLU() if config.hidden_act == "swiglu" else ACT2FN[config.hidden_act]
-        self.layer_norm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
-        self.decoder = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        if weight is not None:
-            self.decoder.weight = weight
-        self.bias = nn.Parameter(torch.zeros(config.vocab_size))
-        self.decoder.bias = self.bias
+        self.layer_norm = nn.LayerNorm(width, eps=config.layer_norm_eps)
+        self.decoder = nn.Linear(width, self.num_labels, bias=self.config.bias)
+        if self.config.bias:
+            self.bias = nn.Parameter(self.decoder.bias) if self.decoder.bias.is_meta else self.decoder.bias
+            self._tied_weights_keys = self.all_tied_weights_keys = {"decoder.bias": "bias"}
+        self.criterion = CrossEntropyLoss(self.config)
 
     def forward(self, hidden_states: Tensor, labels: Tensor | None = None) -> HeadOutput:
-        hidden_states = self.dense(hidden_states)
-        hidden_states = self.activation(hidden_states)
-        hidden_states = self.layer_norm(hidden_states)
-        logits = F.linear(hidden_states, self.decoder.weight, self.bias)
-        if labels is not None:
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)).movedim(-1, 1), labels.view(-1))
-            return HeadOutput(logits, loss)
-        return HeadOutput(logits)
-
-    def _tie_weights(self):
-        self.decoder.bias = self.bias
+        hidden_states = self.layer_norm(self.activation(self.dense(hidden_states)))
+        return self._output(self.decoder(hidden_states), labels)
 
 
 class AbLang2SwiGLU(nn.Module):
@@ -658,10 +615,6 @@ class AbLang2SwiGLU(nn.Module):
 
 def _activation_projection_size(config: AbLang2Config) -> int:
     return config.intermediate_size * 2 if config.hidden_act == "swiglu" else config.intermediate_size
-
-
-def _lm_head_projection_size(config: AbLang2Config) -> int:
-    return config.hidden_size * 2 if config.hidden_act == "swiglu" else config.hidden_size
 
 
 AbLang2PreTrainedModel._can_record_outputs = {

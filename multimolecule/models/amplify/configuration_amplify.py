@@ -27,27 +27,22 @@ from ..configuration_utils import HeadConfig, MaskedLMHeadConfig, PreTrainedConf
 
 class AmplifyConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a [`AmplifyModel`][multimolecule.models.AmplifyModel].
-    It is used to instantiate an AMPLIFY model according to the specified arguments, defining the model architecture.
-    Instantiating a configuration with the defaults will yield a similar configuration to that of the AMPLIFY
-    [chandar-lab/AMPLIFY_120M](https://huggingface.co/chandar-lab/AMPLIFY_120M) architecture.
+    Configuration for [`AmplifyModel`][multimolecule.models.AmplifyModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the AMPLIFY [chandar-lab/AMPLIFY_120M](https://huggingface.co/chandar-lab/AMPLIFY_120M)
+    architecture.
 
     Args:
         vocab_size:
-            Vocabulary size of the AMPLIFY model. Defines the number of different tokens that can be represented by the
-            `input_ids` passed when calling [`AmplifyModel`].
+            Number of tokens in the vocabulary.
         hidden_size:
-            Dimensionality of the encoder layers and the pooler layer.
+            Hidden dimension of the encoder and pooler.
         num_hidden_layers:
-            Number of hidden layers in the Transformer encoder.
+            Number of Transformer layers.
         num_attention_heads:
-            Number of attention heads for each attention layer in the Transformer encoder.
+            Number of attention heads per layer.
         intermediate_size:
-            Dimensionality of the "intermediate" (often named feed-forward) layer in the Transformer encoder.
+            Hidden dimension of the feed-forward network.
         hidden_act:
             The non-linear activation function used in the feed-forward layer. AMPLIFY uses `"swiglu"`.
         hidden_dropout:
@@ -55,7 +50,7 @@ class AmplifyConfig(PreTrainedConfig):
         attention_dropout:
             The dropout ratio applied to attention probabilities.
         max_position_embeddings:
-            The maximum sequence length that this model might ever be used with. Used to precompute rotary
+            Maximum sequence length in tokens. Used to precompute rotary
             frequencies.
         initializer_range:
             The standard deviation (or half-range, for uniform init) of the initializer for initializing all
@@ -73,17 +68,14 @@ class AmplifyConfig(PreTrainedConfig):
         feedforward_bias:
             Whether to use bias terms in the feed-forward projections.
         head:
-            The configuration of the head.
+            Prediction head configuration.
         lm_head:
-            The configuration of the masked language model head.
+            Masked language modeling head configuration.
 
     Examples:
         >>> from multimolecule import AmplifyConfig, AmplifyModel
-        >>> # Initializing an AMPLIFY 120M style configuration
         >>> configuration = AmplifyConfig()
-        >>> # Initializing a model (with random weights) from the configuration
         >>> model = AmplifyModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

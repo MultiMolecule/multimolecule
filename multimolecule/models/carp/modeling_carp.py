@@ -27,27 +27,30 @@ from dataclasses import dataclass
 import torch
 from danling import NestedTensor
 from torch import Tensor, nn
-from torch.nn import functional as F
 from transformers.activations import ACT2FN
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import MaskedLMOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import ModelOutput, TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 
-from multimolecule.modules import ContactPredictionHead, HeadOutput, SequencePredictionHead, TokenPredictionHead
+from multimolecule.modules import (
+    BasePredictionHead,
+    ContactPredictionHead,
+    HeadConfig,
+    HeadOutput,
+    SequencePredictionHead,
+    TokenPredictionHead,
+)
+from multimolecule.modules.criterions import CrossEntropyLoss
+from multimolecule.modules.functional import compute_loss
 
 from ..modeling_outputs import ContactPredictorOutput, SequencePredictorOutput, TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_carp import CarpConfig
 
 
 class CarpPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = CarpConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -55,10 +58,9 @@ class CarpPreTrainedModel(PreTrainedModel):
 
     @torch.no_grad()
     def _init_weights(self, module: nn.Module):
-        # CARP's reference implementation uses PyTorch module defaults. Keep
-        # those constructor initializers instead of applying a Transformers
-        # normal initialization pass.
-        return
+        # New task heads use the same PyTorch defaults as CARP.
+        if isinstance(module, (nn.Linear, nn.LayerNorm)):
+            module.reset_parameters()
 
 
 class CarpModel(CarpPreTrainedModel):
@@ -479,7 +481,7 @@ class CarpPooler(nn.Module):
         return pooled_output / denominator
 
 
-class CarpLMHead(nn.Module):
+class CarpLMHead(BasePredictionHead):
     r"""
     Masked language modeling head for CARP.
 
@@ -489,17 +491,15 @@ class CarpLMHead(nn.Module):
     """
 
     def __init__(self, config: CarpConfig):
-        super().__init__()
+        super().__init__(config, HeadConfig(config.lm_head, num_labels=config.vocab_size))
         self.layer_norm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
-        self.decoder = nn.Linear(config.hidden_size, config.vocab_size)
+        self.decoder = nn.Linear(config.hidden_size, self.num_labels)
+        self.criterion = CrossEntropyLoss(self.config)
 
     def forward(self, hidden_states: Tensor, labels: Tensor | None = None) -> HeadOutput:
         hidden_states = self.layer_norm(hidden_states)
         logits = self.decoder(hidden_states)
-        if labels is not None:
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)).movedim(-1, 1), labels.view(-1))
-            return HeadOutput(logits, loss)
-        return HeadOutput(logits)
+        return HeadOutput(logits, compute_loss(self.criterion, logits, labels, self.loss_weight))
 
 
 @dataclass
@@ -515,8 +515,7 @@ class CarpEncoderOutput(ModelOutput):
             Tuple of `torch.FloatTensor` (one for the embedding output plus one after each encoder layer) of shape
             `(batch_size, sequence_length, hidden_size)`.
         attentions:
-            Always `None`; CARP is a convolutional model and has no attention layers. Provided for compatibility with
-            the Transformers output convention.
+            Always `None`.
     """
 
     last_hidden_state: torch.FloatTensor | None = None
@@ -539,8 +538,7 @@ class CarpModelOutput(ModelOutput):
             Tuple of `torch.FloatTensor` (one for the embedding output plus one after each encoder layer) of shape
             `(batch_size, sequence_length, hidden_size)`.
         attentions:
-            Always `None`; CARP is a convolutional model and has no attention layers. Provided for compatibility with
-            the Transformers output convention.
+            Always `None`.
     """
 
     last_hidden_state: torch.FloatTensor | None = None

@@ -36,23 +36,19 @@ from transformers.modeling_outputs import (
     BaseModelOutputWithPoolingAndCrossAttentions,
     MaskedLMOutput,
 )
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 
 from multimolecule.modules import MaskedLMHead, SequencePredictionHead, TokenPredictionHead, attention_forward
+from multimolecule.modules.functional import relative_position_bias
 
 from ..modeling_outputs import SequencePredictorOutput, TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_ablang import AbLangConfig
 
 
 class AbLangPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = AbLangConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -278,15 +274,7 @@ class AbLangForMaskedLM(AbLangPreTrainedModel):
         torch.Size([1, 6, 37])
     """
 
-    _tied_weights_keys = {
-        "lm_head.decoder.bias": "lm_head.bias",
-    }
-
-    def get_expanded_tied_weights_keys(self, all_submodels: bool = False) -> dict:
-        tied_weights = super().get_expanded_tied_weights_keys(all_submodels=all_submodels)
-        if all_submodels:
-            return tied_weights
-        return tied_weights | self._tied_weights_keys
+    _tied_weights_keys = {"lm_head.decoder.weight": "model.embeddings.word_embeddings.weight"}
 
     def __init__(self, config: AbLangConfig):
         super().__init__(config)
@@ -337,17 +325,16 @@ class AbLangForPreTraining(AbLangForMaskedLM):
 
 
 class AbLangEmbeddings(nn.Module):
-    """Token and absolute position embeddings."""
+    """Token embeddings with optional absolute position embeddings."""
 
     def __init__(self, config: AbLangConfig):
         super().__init__()
         self.padding_idx = config.pad_token_id
-        self.max_position_embeddings = config.max_position_embeddings
         self.word_embeddings = nn.Embedding(config.vocab_size, config.hidden_size, padding_idx=config.pad_token_id)
-        self.position_embeddings = nn.Embedding(
-            config.max_position_embeddings,
-            config.hidden_size,
-            padding_idx=0,
+        self.position_embeddings = (
+            nn.Embedding(config.max_position_embeddings, config.hidden_size, padding_idx=0)
+            if config.position_embedding_type == "absolute"
+            else None
         )
         self.layer_norm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.dropout = nn.Dropout(config.hidden_dropout)
@@ -360,10 +347,10 @@ class AbLangEmbeddings(nn.Module):
     ) -> Tensor | NestedTensor:
         if inputs_embeds is None:
             inputs_embeds = self.word_embeddings(input_ids)
-        position_ids = self.create_position_ids(input_ids, attention_mask, inputs_embeds)
-        position_embeddings = self.position_embeddings(position_ids)
-        embeddings = inputs_embeds + position_embeddings
-        embeddings = self.layer_norm(embeddings)
+        if self.position_embeddings is not None:
+            position_ids = self.create_position_ids(input_ids, attention_mask, inputs_embeds)
+            inputs_embeds = inputs_embeds + self.position_embeddings(position_ids)
+        embeddings = self.layer_norm(inputs_embeds)
         return self.dropout(embeddings)
 
     def create_position_ids(
@@ -380,12 +367,7 @@ class AbLangEmbeddings(nn.Module):
             mask = inputs_embeds.mask
         else:
             mask = torch.ones(inputs_embeds.shape[:2], dtype=torch.bool, device=inputs_embeds.device)
-        position_ids = torch.cumsum(mask.to(torch.long), dim=1) * mask.to(torch.long)
-        if torch.any(position_ids >= self.max_position_embeddings):
-            raise ValueError(
-                f"AbLang position ids must be less than max_position_embeddings={self.max_position_embeddings}."
-            )
-        return position_ids
+        return torch.cumsum(mask, dim=1, dtype=torch.long) * mask
 
 
 class AbLangEncoder(nn.Module):
@@ -483,11 +465,9 @@ class AbLangSelfAttention(nn.Module):
         self.key = nn.Linear(config.hidden_size, self.all_head_size)
         self.value = nn.Linear(config.hidden_size, self.all_head_size)
         self.dropout = nn.Dropout(config.attention_dropout)
-
-    def transpose_for_scores(self, hidden_states: Tensor) -> Tensor:
-        new_shape = hidden_states.size()[:-1] + (self.num_attention_heads, self.attention_head_size)
-        hidden_states = hidden_states.view(new_shape)
-        return hidden_states.permute(0, 2, 1, 3)
+        self.position_embedding_type = config.position_embedding_type
+        if self.position_embedding_type in ("relative_key", "relative_key_query"):
+            self.distance_embedding = nn.Embedding(2 * config.max_position_embeddings - 1, self.attention_head_size)
 
     def forward(
         self,
@@ -502,6 +482,13 @@ class AbLangSelfAttention(nn.Module):
         key_layer = self.key(hidden_states).view(hidden_shape).transpose(1, 2)
         value_layer = self.value(hidden_states).view(hidden_shape).transpose(1, 2)
 
+        relative_position_scores = None
+        if self.position_embedding_type in ("relative_key", "relative_key_query"):
+            relative_position_scores = (
+                relative_position_bias(query_layer, key_layer, self.distance_embedding, self.position_embedding_type)
+                * self.scaling
+            )
+
         context_layer, attention_probs = attention_forward(
             self,
             query_layer,
@@ -512,6 +499,7 @@ class AbLangSelfAttention(nn.Module):
             dropout=0.0 if not self.training else self.dropout.p,
             scaling=self.scaling,
             is_causal=False,
+            attention_bias=relative_position_scores,
             output_attentions=output_attentions,
         )
 
@@ -573,6 +561,8 @@ class AbLangPooler(nn.Module):
             mask = input_ids.ne(self.pad_token_id)
             mask = mask & input_ids.ne(self.bos_token_id)
             mask = mask & input_ids.ne(self.eos_token_id)
+            if attention_mask is not None and attention_mask.ndim == 2:
+                mask = mask & attention_mask.to(mask.device)
         elif attention_mask is None:
             mask = hidden_states.new_ones(hidden_states.shape[:2], dtype=torch.bool)
         else:

@@ -32,25 +32,19 @@ from ..configuration_utils import (
 
 class AbLang2Config(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of an
-    [`AbLang2Model`][multimolecule.models.AbLang2Model]. It is used to instantiate an AbLang2 model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to the official AbLang2 paired-antibody checkpoint.
+    Configuration for [`AbLang2Model`][multimolecule.models.AbLang2Model].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the official AbLang2 paired-antibody checkpoint.
 
     Args:
         vocab_size:
-            Vocabulary size of the AbLang2 model. Defines the number of different tokens that can be represented by the
-            `input_ids` passed when calling [`AbLang2Model`].
+            Number of tokens in the vocabulary.
         hidden_size:
-            Dimensionality of the encoder layers and the pooler layer.
+            Hidden dimension of the encoder and pooler.
         num_hidden_layers:
-            Number of hidden layers in the Transformer encoder.
+            Number of Transformer layers.
         num_attention_heads:
-            Number of attention heads for each attention layer in the Transformer encoder.
+            Number of attention heads per layer.
         intermediate_size:
             Dimensionality of the feed-forward hidden layer after the activation. For SwiGLU, the first feed-forward
             projection has twice this size.
@@ -63,25 +57,25 @@ class AbLang2Config(PreTrainedConfig):
         initializer_range:
             Standard deviation used by default initialization for embeddings and linear layers.
         layer_norm_eps:
-            The epsilon used by the layer normalization layers.
+            Epsilon for layer normalization.
         rotary_base:
             Base used for rotary position embeddings.
         attention_bias:
             Whether to use bias terms in the attention projections.
         feedforward_bias:
             Whether to use bias terms in the feed-forward projections.
+        tie_word_embeddings:
+            Share the input embedding weights with the masked language model decoder.
         head:
             The configuration of the downstream prediction head.
         lm_head:
-            The configuration of the masked language model head.
+            `bias` controls the vocabulary decoder bias and `loss_weight` scales the masked language modeling loss.
+            The gated projection uses the model's `hidden_size` and `hidden_act`.
 
     Examples:
         >>> from multimolecule import AbLang2Config, AbLang2Model
-        >>> # Initializing an AbLang2 multimolecule/ablang2 style configuration
         >>> configuration = AbLang2Config()
-        >>> # Initializing a model (with random weights) from the multimolecule/ablang2 style configuration
         >>> model = AbLang2Model(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -111,10 +105,11 @@ class AbLang2Config(PreTrainedConfig):
         sep_token_id: int = 32,
         head: HeadConfig | None = None,
         lm_head: MaskedLMHeadConfig | None = None,
+        tie_word_embeddings: bool = True,
         **kwargs,
     ):
-        kwargs.setdefault("tie_word_embeddings", True)
         super().__init__(
+            tie_word_embeddings=tie_word_embeddings,
             pad_token_id=pad_token_id,
             bos_token_id=bos_token_id,
             eos_token_id=eos_token_id,
