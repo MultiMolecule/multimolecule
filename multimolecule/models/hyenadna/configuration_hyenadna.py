@@ -27,21 +27,15 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class HyenaDnaConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`HyenaDnaModel`][multimolecule.models.HyenaDnaModel]. It is used to instantiate a HyenaDNA model according
-    to the specified arguments, defining the model architecture. Instantiating a configuration with the defaults will
-    yield a similar configuration to that of the HyenaDNA
+    Configuration for [`HyenaDnaModel`][multimolecule.models.HyenaDnaModel].
+
+    Defaults follow the HyenaDNA
     [LongSafari/hyenadna-medium-160k-seqlen-hf](https://huggingface.co/LongSafari/hyenadna-medium-160k-seqlen-hf)
     architecture.
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
-
     Args:
         vocab_size:
-            Vocabulary size of the HyenaDNA model. Defines the number of different tokens that can be represented by
-            the `input_ids` passed when calling [`HyenaDnaModel`].
+            Number of tokens in the vocabulary.
         hidden_size:
             Dimensionality of the model layers.
         num_hidden_layers:
@@ -49,15 +43,15 @@ class HyenaDnaConfig(PreTrainedConfig):
         intermediate_size:
             Dimensionality of the feed-forward layer. If `None`, defaults to `4 * hidden_size`.
         embedding_dropout:
-            The dropout probability for the embedding layer.
+            Embedding dropout probability.
         hidden_dropout:
             The dropout probability within the Hyena operator.
         max_position_embeddings:
-            The maximum sequence length that this model might ever be used with.
+            Maximum sequence length in tokens.
         initializer_range:
-            The standard deviation of the truncated_normal_initializer for initializing all weight matrices.
+            Standard deviation for weight initialization.
         layer_norm_eps:
-            The epsilon used by the layer normalization layers.
+            Epsilon for layer normalization.
         hyena_order:
             Order of the Hyena recurrence. Controls the number of element-wise gating steps.
         filter_order:
@@ -80,15 +74,12 @@ class HyenaDnaConfig(PreTrainedConfig):
         pad_vocab_size_multiple:
             Pad the vocabulary size to be a multiple of this value (for GPU performance).
         head:
-            The configuration of the head.
+            Prediction head configuration.
 
     Examples:
         >>> from multimolecule import HyenaDnaConfig, HyenaDnaModel
-        >>> # Initializing a HyenaDNA multimolecule/hyenadna style configuration
         >>> configuration = HyenaDnaConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/hyenadna style configuration
         >>> model = HyenaDnaModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

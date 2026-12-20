@@ -34,14 +34,15 @@ from transformers import GenerationMixin
 from transformers import initialization as init
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import CausalLMOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import ModelOutput, TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 
 from multimolecule.modules import SequencePredictionHead, TokenPredictionHead
+from multimolecule.modules.functional import last_token
 
 from ..modeling_outputs import SequencePredictorOutput, TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_hyenadna import HyenaDnaConfig
 
 
@@ -107,20 +108,19 @@ class HyenaDnaModel(HyenaDnaPreTrainedModel):
         output_hidden_states: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | HyenaDnaModelOutput:
-        # Hyena's FFT-based long convolutions require a fixed sequence length; materialise
-        # NestedTensor to dense + mask before entering the block stack.
-        if isinstance(input_ids, NestedTensor):
-            attention_mask = input_ids.mask
-            input_ids = input_ids.tensor
-        if isinstance(inputs_embeds, NestedTensor):
-            attention_mask = inputs_embeds.mask
-            inputs_embeds = inputs_embeds.tensor
-
-        if (input_ids is None) ^ (inputs_embeds is not None):
+        if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-
         if inputs_embeds is None:
             inputs_embeds = self.embeddings(input_ids)
+
+        # FFT convolutions need a common length. Keep both padding and caller exclusions.
+        if isinstance(attention_mask, NestedTensor):
+            attention_mask = attention_mask.tensor
+        if isinstance(inputs_embeds, NestedTensor):
+            valid = inputs_embeds.mask
+            attention_mask = valid if attention_mask is None else valid & attention_mask.to(valid)
+            inputs_embeds = inputs_embeds.tensor
+
         if attention_mask is not None:
             attention_mask = attention_mask.to(device=inputs_embeds.device, dtype=torch.bool)
             hidden_mask = attention_mask.unsqueeze(-1)
@@ -151,7 +151,11 @@ class HyenaDnaModel(HyenaDnaPreTrainedModel):
         if output_hidden_states:
             all_hidden_states = all_hidden_states + (hidden_states,)
 
-        pooled_output = self.pooler(hidden_states) if self.pooler is not None else None
+        pooled_output = None
+        if self.pooler is not None:
+            if attention_mask is None and input_ids is not None and self.config.pad_token_id is not None:
+                attention_mask = input_ids.ne(self.config.pad_token_id)
+            pooled_output = self.pooler(hidden_states, attention_mask)
 
         return HyenaDnaModelOutput(
             last_hidden_state=hidden_states,
@@ -213,10 +217,12 @@ class HyenaDnaForCausalLM(HyenaDnaPreTrainedModel, GenerationMixin):
         )
 
         hidden_states = outputs.last_hidden_state
-        logits = self.lm_head(hidden_states).float()
+        logits = self.lm_head(hidden_states)[..., : self.config.vocab_size].float()
 
         loss = None
         if labels is not None:
+            if isinstance(labels, NestedTensor):
+                labels = labels.tensor.masked_fill(~labels.mask, kwargs.get("ignore_index", -100))
             loss = self.loss_function(
                 logits=logits,
                 labels=labels,
@@ -372,7 +378,6 @@ class HyenaDnaOperator(nn.Module):
     def __init__(self, config: HyenaDnaConfig):
         super().__init__()
         self.d_model = config.hidden_size
-        self.l_max = config.max_position_embeddings
         self.order = config.hyena_order
         inner_width = config.hidden_size * (self.order + 1)
         self.dropout = nn.Dropout(config.hidden_dropout)
@@ -390,19 +395,18 @@ class HyenaDnaOperator(nn.Module):
 
     def forward(self, u: Tensor) -> Tensor:
         seq_len = u.size(-2)
-        l_filter = min(seq_len, self.l_max)
         u = self.in_proj(u).transpose(1, 2)
 
-        uc = self.short_filter(u)[..., :l_filter]
+        uc = self.short_filter(u)[..., :seq_len]
         *x, v = uc.split(self.d_model, dim=1)
 
-        k = self.filter_fn.filter(l_filter)[0]
-        k = k.transpose(0, 1).reshape(self.order - 1, self.d_model, l_filter)
+        k = self.filter_fn.filter(seq_len)[0]
+        k = k.transpose(0, 1).reshape(self.order - 1, self.d_model, seq_len)
         bias = self.filter_fn.bias.reshape(self.order - 1, self.d_model)
 
         for o, x_i in enumerate(reversed(x[1:])):
             v = self.dropout(v * x_i)
-            v = self.filter_fn(v, l_filter, k=k[o], bias=bias[o])
+            v = self.filter_fn(v, seq_len, k=k[o], bias=bias[o])
 
         y = (v * x[0]).transpose(1, 2)
         y = self.out_proj(y)
@@ -439,9 +443,9 @@ class HyenaDnaFilter(nn.Module):
             self.implicit_filter.append(nn.Linear(config.filter_order, config.filter_order))
             self.implicit_filter.append(HyenaDnaSinActivation(config))
 
-        self.implicit_filter.append(nn.Linear(config.filter_order, config.hidden_size, bias=False))
+        self.implicit_filter.append(nn.Linear(config.filter_order, self.d_model, bias=False))
 
-        self.modulation = HyenaDnaExponentialModulation(config.hidden_size)
+        self.modulation = HyenaDnaExponentialModulation(self.d_model)
 
     def filter(self, L: int) -> Tensor:
         device = self.implicit_filter[0].weight.device
@@ -576,11 +580,8 @@ class HyenaDnaPooler(nn.Module):
         self.dense = nn.Linear(config.hidden_size, config.hidden_size)
         self.activation = nn.Tanh()
 
-    def forward(self, hidden_states: Tensor) -> Tensor:
-        first_token_tensor = hidden_states[:, 0]
-        pooled_output = self.dense(first_token_tensor)
-        pooled_output = self.activation(pooled_output)
-        return pooled_output
+    def forward(self, hidden_states: Tensor, attention_mask: Tensor | None = None) -> Tensor:
+        return self.activation(self.dense(last_token(hidden_states, attention_mask)))
 
 
 def fftconv(u: Tensor, k: Tensor, D: Tensor) -> Tensor:
@@ -619,13 +620,12 @@ class HyenaDnaModelOutput(ModelOutput):
         last_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`):
             Sequence of hidden states at the output of the last Hyena block.
         pooler_output (`torch.FloatTensor` of shape `(batch_size, hidden_size)`, *optional*):
-            First-token pooled representation.
+            Pooled representation of the last valid token.
         hidden_states (`tuple(torch.FloatTensor)`, *optional*, returned when `output_hidden_states=True` is passed or
             when `config.output_hidden_states=True`):
             Tuple of hidden states from the embedding output, each Hyena block, and the final layer norm.
         attentions:
-            Always `None`; HyenaDNA uses implicit long convolutions rather than attention layers, so
-            ``output_attentions`` has no effect. Provided for compatibility with the Transformers output convention.
+            Always `None`, regardless of `output_attentions`.
     """
 
     last_hidden_state: torch.FloatTensor | None = None

@@ -32,22 +32,24 @@ from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation import GenerationMixin
-from transformers.masking_utils import create_causal_mask
+from transformers.masking_utils import create_causal_mask, packed_sequence_mask_function
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPoolingAndCrossAttentions,
     CausalLMOutputWithPast,
 )
-from transformers.modeling_utils import OutputRecorder, PreTrainedModel
+from transformers.modeling_utils import OutputRecorder
 from transformers.processing_utils import Unpack
-from transformers.utils import TransformersKwargs
+from transformers.utils import TransformersKwargs, is_tracing
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import RotaryEmbedding, SequencePredictionHead, TokenPredictionHead, attention_forward
+from multimolecule.modules.functional import last_token
 
 from ..modeling_outputs import SequencePredictorOutput, TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_progen2 import ProGen2Config
 
 _CREATE_CAUSAL_MASK_PARAMETERS = set(signature(create_causal_mask).parameters)
@@ -83,11 +85,6 @@ class ProGen2PreTrainedModel(PreTrainedModel):
 
 class ProGen2Model(ProGen2PreTrainedModel):
     """
-    Note:
-        When gradient checkpointing is enabled (``model.gradient_checkpointing_enable()``), ``use_cache`` is
-        incompatible with recomputation and should be set to ``False``; past key-value caching will not function
-        correctly under gradient checkpointing.
-
     Examples:
         >>> import torch
         >>> from multimolecule import ProGen2Config, ProGen2Model
@@ -144,31 +141,71 @@ class ProGen2Model(ProGen2PreTrainedModel):
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache(config=self.config)
 
+        batch_size, length = inputs_embeds.shape[:2]
+        past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
         if cache_position is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
-            cache_position = torch.arange(
-                past_seen_tokens,
-                past_seen_tokens + inputs_embeds.shape[1],
-                device=inputs_embeds.device,
-            )
+            cache_position = torch.arange(past_seen_tokens, past_seen_tokens + length, device=inputs_embeds.device)
 
-        if position_ids is None:
-            if is_nested:
-                reference = input_ids if input_ids is not None else inputs_embeds[..., 0]
-                position_ids = torch.cumsum(torch.ones_like(reference, dtype=torch.long), dim=1) - 1
-            else:
-                position_ids = cache_position.unsqueeze(0)
+        if isinstance(attention_mask, NestedTensor):
+            attention_mask = attention_mask.tensor
+        pooling_mask = None
+        if attention_mask is not None and attention_mask.ndim == 2:
+            width = past_seen_tokens + length if attention_mask.size(1) == 1 else -1
+            attention_mask = attention_mask.to(device=inputs_embeds.device, dtype=torch.bool).expand(batch_size, width)
+            pooling_mask = attention_mask
+        elif input_ids is not None and self.pad_token_id is not None:
+            if attention_mask is None and not is_nested:
+                attention_mask = pooling_mask = input_ids.ne(self.pad_token_id)
+                if past_seen_tokens:
+                    attention_mask = nn.functional.pad(attention_mask, (past_seen_tokens, 0), value=True)
+            elif self.pooler is not None and attention_mask is not None and attention_mask.ndim == 4:
+                pooling_mask = input_ids.ne(self.pad_token_id)
+
+        # Transformers skips packed detection with a padding mask or an empty cache.
+        packed = None
+        if position_ids is not None and not past_seen_tokens and (attention_mask is None or attention_mask.ndim == 2):
+            positions = position_ids.tensor if isinstance(position_ids, NestedTensor) else position_ids
+            starts = positions.expand(batch_size, length).diff() != 1
+            if is_tracing(starts) or starts.any():
+                # Only adjacent valid tokens can mark a sequence boundary.
+                if attention_mask is not None:
+                    valid = attention_mask[:, :length]
+                    starts &= valid[:, :-1] & valid[:, 1:]
+                packed = nn.functional.pad(starts.cumsum(-1), (1, 0))
 
         if is_nested:
-            causal_mask = None
+            reference = input_ids if input_ids is not None else inputs_embeds[..., 0]
+            positions = torch.cumsum(torch.ones_like(reference, dtype=torch.long), dim=1) - 1
+            if past_key_values is not None and past_seen_tokens:
+                # In a ragged cache each suffix starts after its own prefix.
+                keys = past_key_values.layers[0].keys
+                offset = (
+                    keys.element_sizes(device=reference.device)[:, -2, None]
+                    if isinstance(keys, NestedTensor)
+                    else past_seen_tokens
+                )
+                positions = positions + offset
+            if self.pooler is not None and attention_mask is not None and attention_mask.ndim == 2:
+                pooling_mask = attention_mask.gather(1, positions)
+            if position_ids is None:
+                position_ids = positions
+        elif position_ids is None:
+            position_ids = cache_position.unsqueeze(0)
+
+        if is_nested and packed is None:
+            causal_mask = attention_mask
         else:
             causal_mask_kwargs = {
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": attention_mask,
                 "past_key_values": past_key_values,
-                "position_ids": position_ids,
             }
+            if packed is not None:
+                if past_key_values is not None:
+                    key_length, _ = past_key_values.get_mask_sizes(packed.size(1), 0)
+                    packed = nn.functional.pad(packed, (0, key_length - packed.size(1)), value=-1)
+                causal_mask_kwargs["and_mask_function"] = packed_sequence_mask_function(packed)
             if "cache_position" in _CREATE_CAUSAL_MASK_PARAMETERS:
                 causal_mask_kwargs["cache_position"] = cache_position
             causal_mask = create_causal_mask(**causal_mask_kwargs)
@@ -187,7 +224,9 @@ class ProGen2Model(ProGen2PreTrainedModel):
         )
 
         hidden_states = self.layer_norm(decoder_outputs.last_hidden_state)
-        pooled_output = self.pooler(hidden_states) if self.pooler is not None else None
+        if isinstance(pooling_mask, NestedTensor):
+            pooling_mask = pooling_mask.tensor
+        pooled_output = self.pooler(hidden_states, pooling_mask) if self.pooler is not None else None
 
         return BaseModelOutputWithPoolingAndCrossAttentions(
             last_hidden_state=hidden_states,
@@ -257,8 +296,11 @@ class ProGen2ForCausalLM(ProGen2PreTrainedModel, GenerationMixin):
 
         loss = None
         if labels is not None:
+            if isinstance(labels, NestedTensor):
+                labels = labels.tensor.masked_fill(~labels.mask, kwargs.get("ignore_index", -100))
+            logits = lm_logits.tensor if isinstance(lm_logits, NestedTensor) else lm_logits
             loss = self.loss_function(
-                logits=lm_logits.to(torch.float32),
+                logits=logits.float(),
                 labels=labels,
                 vocab_size=self.config.vocab_size,
                 **kwargs,
@@ -471,12 +513,6 @@ class ProGen2Attention(nn.Module):
 
         self.num_attention_heads = config.num_attention_heads
         self.head_dim = config.hidden_size // self.num_attention_heads
-        if self.head_dim * self.num_attention_heads != config.hidden_size:
-            raise ValueError(
-                f"hidden_size must be divisible by num_attention_heads "
-                f"(got hidden_size={config.hidden_size}, "
-                f"num_attention_heads={self.num_attention_heads})"
-            )
         self.scaling = self.head_dim**-0.5 if config.scale_attn_weights else 1.0
         self.attention_dropout = config.attention_dropout
         self.is_causal = True
@@ -538,6 +574,7 @@ class ProGen2Attention(nn.Module):
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
             is_causal=self.is_causal,
+            cache_position=None if isinstance(query_states, NestedTensor) else cache_position,
             **kwargs,
         )
 
@@ -570,11 +607,8 @@ class ProGen2Pooler(nn.Module):
         self.dense = nn.Linear(config.hidden_size, config.hidden_size)
         self.activation = nn.Tanh()
 
-    def forward(self, hidden_states: Tensor) -> Tensor:
-        first_token_tensor = hidden_states[:, 0]
-        pooled_output = self.dense(first_token_tensor)
-        pooled_output = self.activation(pooled_output)
-        return pooled_output
+    def forward(self, hidden_states: Tensor, attention_mask: Tensor | None = None) -> Tensor:
+        return self.activation(self.dense(last_token(hidden_states, attention_mask)))
 
 
 def apply_rotary_pos_emb(q: Tensor, k: Tensor, cos: Tensor, sin: Tensor) -> tuple[Tensor, Tensor]:

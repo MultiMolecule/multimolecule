@@ -27,61 +27,51 @@ from ..configuration_utils import PreTrainedConfig, validate_attention_dimension
 
 class ProGen2Config(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a [`ProGen2Model`][multimolecule.models.ProGen2Model].
-    It is used to instantiate a ProGen2 model according to the specified arguments, defining the model architecture.
-    Instantiating a configuration with the defaults will yield a similar configuration to that of the ProGen2
-    [salesforce/progen2](https://github.com/salesforce/progen) architecture, which follows the GPT-J style transformer.
+    Configuration for [`ProGen2Model`][multimolecule.models.ProGen2Model].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the ProGen2 [salesforce/progen2](https://github.com/salesforce/progen) architecture, which follows
+    the GPT-J style transformer.
 
     Args:
         vocab_size:
-            Vocabulary size of the ProGen2 model. Defines the number of different tokens that can be represented by the
-            `inputs_ids` passed when calling [`ProGen2Model`].
+            Number of tokens in the vocabulary.
         hidden_size:
-            Dimensionality of the encoder layers and the pooler layer.
+            Hidden dimension of the decoder.
         num_hidden_layers:
-            Number of hidden layers in the Transformer encoder.
+            Number of Transformer layers.
         num_attention_heads:
-            Number of attention heads for each attention layer in the Transformer encoder.
+            Number of attention heads per layer.
         intermediate_size:
-            Dimensionality of the "intermediate" (often named feed-forward) layer in the Transformer encoder.
+            Hidden dimension of the feed-forward network.
         hidden_act:
-            The non-linear activation function (function or string) in the encoder and pooler. If string, `"gelu"`,
+            Activation in the decoder feed-forward network. If string, `"gelu"`,
             `"relu"`, `"silu"` and `"gelu_new"` are supported.
         embedding_dropout:
-            The dropout probability for the embedding layer.
+            Embedding dropout probability.
         hidden_dropout:
             The dropout probability for residual connections and fully connected layers in the decoder.
         attention_dropout:
-            The dropout ratio for the attention probabilities.
+            Dropout probability for attention weights.
         max_position_embeddings:
-            The maximum sequence length that this model might ever be used with. Typically set this to something large
-            just in case (e.g., 512 or 1024 or 2048).
+            Maximum sequence length in tokens.
         initializer_range:
-            The standard deviation of the truncated_normal_initializer for initializing all weight matrices.
+            Standard deviation for weight initialization.
         layer_norm_eps:
-            The epsilon used by the layer normalization layers.
+            Epsilon for layer normalization.
         rotary_dim:
             Dimensionality of rotary position embeddings. If `None`, rotary embeddings are applied across the full
             head dimension.
         scale_attn_weights:
-            Whether to scale attention weights by sqrt(head_dim).
+            Whether to divide attention scores by the square root of the head dimension.
         use_cache:
-            Whether or not the model should return the last key/values attentions (not used by all models). Only
-            relevant if `config.is_decoder=True`.
+            Whether to return the key/value cache in decoder mode.
         is_decoder:
-            Whether the model is used as a decoder or not. If `False`, the model is used as an encoder.
+            Marks ProGen2 as a decoder in Transformers.
 
     Examples:
         >>> from multimolecule import ProGen2Config, ProGen2Model
-        >>> # Initializing a ProGen2 multimolecule/progen2 style configuration
         >>> configuration = ProGen2Config()
-        >>> # Initializing a model (with random weights) from the multimolecule/progen2 style configuration
         >>> model = ProGen2Model(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
