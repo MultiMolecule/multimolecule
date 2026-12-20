@@ -59,7 +59,7 @@ from multimolecule.modules import (
     TokenPredictionHead,
     attention_forward,
 )
-from multimolecule.modules.functional import relative_position_bias
+from multimolecule.modules.functional import compute_loss, relative_position_bias
 from multimolecule.tokenisers.rna.utils import get_alphabet
 
 from ..modeling_utils import PreTrainedModel
@@ -1148,6 +1148,8 @@ class ErnieRnaSecondaryStructurePredictionHead(BasePredictionHead):
         )
         self.convnet = ErnieRnaConvNet(self.config)
         self.soft_sign = ErnieRnaScaledSigmoid()
+        if self.config.problem_type is None:
+            self.config.problem_type = "binary"
         self.criterion = Criterion(self.config)
 
     def forward(  # type: ignore[override]  # pylint: disable=arguments-renamed
@@ -1183,10 +1185,11 @@ class ErnieRnaSecondaryStructurePredictionHead(BasePredictionHead):
         output = torch.cat((output, attention), dim=1)
         output = self.convnet(output)
 
-        output = (output + output.transpose(2, 3)).squeeze(1)
+        logits = (output + output.transpose(2, 3)).squeeze(1)
+        loss = compute_loss(self.criterion, logits.unsqueeze(-1), labels, self.loss_weight)
 
         constraint = self._get_canonical_pair_constraint_matrix(input_ids)
-        output = self.soft_sign(output - threshold) * output
+        output = self.soft_sign(logits - threshold) * logits
         adjacency = output.sigmoid() * self.soft_sign(output - threshold).detach()
 
         matrix_adj = self._get_squared_adjacency_matrix(adjacency, constraint)
@@ -1208,9 +1211,10 @@ class ErnieRnaSecondaryStructurePredictionHead(BasePredictionHead):
             lambda_values = lambda_values + lr_max * lambda_gradient
             lr_max = lr_max * 0.99
 
-        output = matrix_adj.clamp(0, 1).unsqueeze(-1)
-
-        return self._output(output, labels)
+        contact_map = matrix_adj.clamp(0, 1).unsqueeze(-1)
+        if isinstance(labels, NestedTensor):
+            contact_map = labels.nested_like(contact_map, strict=False)
+        return HeadOutput(contact_map, loss)
 
     @staticmethod
     def _get_canonical_pair_constraint_matrix(input_ids: Tensor) -> Tensor:
@@ -1422,6 +1426,7 @@ class ErnieRnaForMaskedLMOutput(ModelOutput):
 class ErnieRnaForSecondaryStructurePredictorOutput(ModelOutput):
     """
     Secondary structure predictions with pairing probabilities in `contact_map` clipped to [0, 1].
+    `loss_ss` uses the symmetric logits before applying pairing constraints.
     """
 
     loss: torch.FloatTensor | None = None
