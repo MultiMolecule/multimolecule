@@ -33,7 +33,6 @@ from torch import Tensor, nn
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache, EncoderDecoderCache
-from transformers.masking_utils import create_bidirectional_mask, create_causal_mask
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
@@ -41,7 +40,7 @@ from transformers.modeling_outputs import (
     MaskedLMOutput,
     ModelOutput,
 )
-from transformers.modeling_utils import OutputRecorder, PreTrainedModel
+from transformers.modeling_utils import OutputRecorder
 from transformers.processing_utils import Unpack
 from transformers.pytorch_utils import apply_chunking_to_forward
 from transformers.utils import TransformersKwargs
@@ -60,17 +59,15 @@ from multimolecule.modules import (
     TokenPredictionHead,
     attention_forward,
 )
+from multimolecule.modules.attention import apply_rotary_embeddings, nested_cache_positions, prepare_attention_inputs
+from multimolecule.modules.functional import create_position_ids, relative_position_bias, token_dropout
 
 from ..modeling_outputs import ContactPredictorOutput, SequencePredictorOutput, TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_rnafm import RnaFmConfig, RnaFmSecondaryStructureHeadConfig
 
 
 class RnaFmPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = RnaFmConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -140,31 +137,14 @@ class RnaFmModel(RnaFmPreTrainedModel):
         r"""
         Args:
             encoder_hidden_states:
-                Shape: `(batch_size, sequence_length, hidden_size)`
-
-                Sequence of hidden-states at the output of the last layer of the encoder. Used in the cross-attention if
-                the model is configured as a decoder.
+                Encoder outputs of shape `(batch_size, encoder_length, hidden_size)` for decoder cross-attention.
             encoder_attention_mask:
-                Shape: `(batch_size, sequence_length)`
-
-                Mask to avoid performing attention on the padding token indices of the encoder input. This mask is used
-                in the cross-attention if the model is configured as a decoder. Mask values selected in `[0, 1]`:
-
-                - 1 for tokens that are **not masked**,
-                - 0 for tokens that are **masked**.
+                Mask of shape `(batch_size, encoder_length)` with 1 for valid tokens and 0 for padding.
             past_key_values:
-                tuple of length `config.num_hidden_layers` with each tuple having 4 tensors of shape
-                `(batch_size, num_heads, sequence_length - 1, embed_size_per_head)
-
-                Contains precomputed key and value hidden states of the attention blocks. Can be used to speed up
-                decoding.
-
-                If `past_key_values` are used, the user can optionally input only the last `decoder_input_ids` (those
-                that don't have their past key value states given to this model) of shape `(batch_size, 1)` instead of
-                all `decoder_input_ids` of shape `(batch_size, sequence_length)`.
+                A Transformers `Cache` with keys and values from earlier decoding steps. The inputs contain
+                only new tokens. An explicit `attention_mask` covers both cached and new tokens.
             use_cache:
-                If set to `True`, `past_key_values` key value states are returned and can be used to speed up decoding
-                (see `past_key_values`).
+                Whether to return the updated `past_key_values` in decoder mode. Defaults to `config.use_cache`.
         """
         if self.config.is_decoder:
             use_cache = use_cache if use_cache is not None else self.config.use_cache
@@ -182,17 +162,7 @@ class RnaFmModel(RnaFmPreTrainedModel):
             embedding_attention_mask = input_ids.mask
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-        if input_ids is not None:
-            device = input_ids.device
-            seq_length = input_ids.shape[1]
-        else:
-            device = inputs_embeds.device  # type: ignore[union-attr]
-            seq_length = inputs_embeds.shape[1]  # type: ignore[union-attr]
-
-        # past_key_values_length
         past_key_values_length = past_key_values.get_seq_length() if past_key_values is not None else 0
-        if cache_position is None and (self.config.is_decoder or past_key_values is not None):
-            cache_position = torch.arange(past_key_values_length, past_key_values_length + seq_length, device=device)
 
         if (
             attention_mask is None
@@ -208,20 +178,24 @@ class RnaFmModel(RnaFmPreTrainedModel):
             # Token dropout in the embeddings needs the padding mask to count sequence lengths.
             embedding_attention_mask = attention_mask
 
+        if isinstance(input_ids, NestedTensor) and past_key_values_length and cache_position is None:
+            cache_position = nested_cache_positions(input_ids, past_key_values, past_key_values_length)
         embedding_output = self.embeddings(
             input_ids=input_ids,
             position_ids=position_ids,
             attention_mask=embedding_attention_mask,
             inputs_embeds=inputs_embeds,
             past_key_values_length=past_key_values_length,
+            cache_position=cache_position if attention_mask is not None else None,
         )
-        attention_mask, encoder_attention_mask = self._create_attention_masks(
+        attention_mask, encoder_attention_mask, cache_position = prepare_attention_inputs(
+            self.config,
             attention_mask=attention_mask,
             encoder_attention_mask=encoder_attention_mask,
             embedding_output=embedding_output,
             encoder_hidden_states=encoder_hidden_states,
-            cache_position=cache_position,
             past_key_values=past_key_values,
+            cache_position=cache_position,
         )
         encoder_outputs = self.encoder(
             embedding_output,
@@ -243,40 +217,6 @@ class RnaFmModel(RnaFmPreTrainedModel):
             past_key_values=encoder_outputs.past_key_values,
         )
 
-    def _create_attention_masks(
-        self,
-        attention_mask,
-        encoder_attention_mask,
-        embedding_output,
-        encoder_hidden_states,
-        cache_position,
-        past_key_values,
-    ):
-        if isinstance(embedding_output, NestedTensor) and attention_mask is None:
-            # Ragged inputs need no padding mask; attention_forward applies causality from is_causal.
-            attention_mask = None
-        elif self.config.is_decoder:
-            attention_mask = create_causal_mask(
-                config=self.config,
-                inputs_embeds=embedding_output,
-                attention_mask=attention_mask,
-                past_key_values=past_key_values,
-            )
-        else:
-            attention_mask = create_bidirectional_mask(
-                config=self.config, inputs_embeds=embedding_output, attention_mask=attention_mask
-            )
-
-        if encoder_attention_mask is not None:
-            encoder_attention_mask = create_bidirectional_mask(
-                config=self.config,
-                inputs_embeds=embedding_output,
-                attention_mask=encoder_attention_mask,
-                encoder_hidden_states=encoder_hidden_states,
-            )
-
-        return attention_mask, encoder_attention_mask
-
 
 class RnaFmForSequencePrediction(RnaFmPreTrainedModel):
     """
@@ -290,15 +230,15 @@ class RnaFmForSequencePrediction(RnaFmPreTrainedModel):
         >>> output = model(**input, labels=torch.tensor([[1]]))
         >>> output["logits"].shape
         torch.Size([1, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RnaFmConfig):
         super().__init__(config)
         self.model = RnaFmModel(config)
         self.sequence_head = SequencePredictionHead(config)
-        self.head_config = self.sequence_head.config
+        self.head_config = config.head = self.sequence_head.config
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -345,15 +285,15 @@ class RnaFmForTokenPrediction(RnaFmPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 5)))
         >>> output["logits"].shape
         torch.Size([1, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RnaFmConfig):
         super().__init__(config)
         self.model = RnaFmModel(config, add_pooling_layer=False)
         self.token_head = TokenPredictionHead(config)
-        self.head_config = self.token_head.config
+        self.head_config = config.head = self.token_head.config
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -400,15 +340,15 @@ class RnaFmForContactPrediction(RnaFmPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 5, 5)))
         >>> output["logits"].shape
         torch.Size([1, 5, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RnaFmConfig):
         super().__init__(config)
         self.model = RnaFmModel(config, add_pooling_layer=False)
         self.contact_head = ContactPredictionHead(config)
-        self.head_config = self.contact_head.config
+        self.head_config = config.head = self.contact_head.config
         self.require_attentions = self.contact_head.require_attentions
 
         # Initialize weights and apply final processing
@@ -425,9 +365,6 @@ class RnaFmForContactPrediction(RnaFmPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | ContactPredictorOutput:
         if self.require_attentions:
-            output_attentions = kwargs.get("output_attentions", self.config.output_attentions)
-            if output_attentions is False:
-                warn("output_attentions must be True since prediction head requires attentions.")
             kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
@@ -461,22 +398,14 @@ class RnaFmForMaskedLM(RnaFmPreTrainedModel):
         >>> output = model(**input, labels=input["input_ids"])
         >>> output["logits"].shape
         torch.Size([1, 7, 28])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<NllLossBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
-    _tied_weights_keys = {
-        "lm_head.decoder.weight": "model.embeddings.word_embeddings.weight",
-        "lm_head.decoder.bias": "lm_head.bias",
-    }
+    _tied_weights_keys = {"lm_head.decoder.weight": "model.embeddings.word_embeddings.weight"}
 
     def __init__(self, config: RnaFmConfig):
         super().__init__(config)
-        if config.is_decoder:
-            warn(
-                "If you want to use `RnaFmForMaskedLM` make sure `config.is_decoder=False` for "
-                "bi-directional self-attention."
-            )
         self.model = RnaFmModel(config, add_pooling_layer=False)
         self.lm_head = MaskedLMHead(config)
 
@@ -535,8 +464,8 @@ class RnaFmForPreTraining(RnaFmForMaskedLM):
         >>> tokenizer = RnaTokenizer.from_pretrained("multimolecule/rna")
         >>> input = tokenizer("ACGUN", return_tensors="pt")
         >>> output = model(**input, labels_lm=input["input_ids"])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<MeanBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
         >>> output["logits_lm"].shape
         torch.Size([1, 7, 28])
         >>> output["logits_ss"].shape
@@ -565,9 +494,8 @@ class RnaFmForPreTraining(RnaFmForMaskedLM):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | RnaFmForPreTrainingOutput:
         if self.require_attentions:
-            output_attentions = kwargs.get("output_attentions", self.config.output_attentions)
-            if output_attentions is False:
-                warn("output_attentions must be True since prediction head requires attentions.")
+            if kwargs.get("output_attentions") is False:
+                warn("The contact head requires attentions, overriding output_attentions=False.", stacklevel=1)
             kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
@@ -600,7 +528,7 @@ class RnaFmForPreTraining(RnaFmForMaskedLM):
         )
 
 
-class RnaFmForSecondaryStructurePrediction(RnaFmForPreTraining):
+class RnaFmForSecondaryStructurePrediction(RnaFmForMaskedLM):
     """
     Examples:
         >>> import torch
@@ -614,13 +542,9 @@ class RnaFmForSecondaryStructurePrediction(RnaFmForPreTraining):
         torch.Size([1, 5, 5, 1])
     """
 
-    # Note: inherits from RnaFmForPreTraining (rather than RnaFmPreTrainedModel directly) to retain
-    # `lm_head` in the state dict. The published rnafm-ss checkpoint was saved with lm_head weights
-    # present; changing the inheritance would break checkpoint loading.
-
     def __init__(self, config: RnaFmConfig):
+        # The published rnafm-ss checkpoint includes the masked language modeling head.
         super().__init__(config)
-        self.model = RnaFmModel(config, add_pooling_layer=False)
         self.ss_head = RnaFmSecondaryStructurePredictionHead(config)
 
         # Initialize weights and apply final processing
@@ -638,11 +562,6 @@ class RnaFmForSecondaryStructurePrediction(RnaFmForPreTraining):
         labels: Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | ContactPredictorOutput:
-        if self.require_attentions:
-            output_attentions = kwargs.get("output_attentions", self.config.output_attentions)
-            if output_attentions is False:
-                warn("output_attentions must be True since prediction head requires attentions.")
-            kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
             attention_mask=attention_mask,
@@ -689,7 +608,6 @@ class RnaFmEmbeddings(nn.Module):
             self.position_embeddings = None
         self.token_dropout = config.token_dropout
         self.mask_token_id = config.mask_token_id
-        self.pad_token_id = config.pad_token_id
 
     def forward(
         self,
@@ -698,6 +616,7 @@ class RnaFmEmbeddings(nn.Module):
         position_ids: Tensor | None = None,
         inputs_embeds: Tensor | NestedTensor | None = None,
         past_key_values_length: int = 0,
+        cache_position: Tensor | None = None,
     ):
         if inputs_embeds is None:
             inputs_embeds = self.word_embeddings(input_ids)
@@ -705,24 +624,13 @@ class RnaFmEmbeddings(nn.Module):
         embeddings = inputs_embeds
 
         if self.token_dropout:
-            if input_ids is None:
-                raise ValueError("Token dropout is only supported when input_ids are provided")
-            mask = input_ids == self.mask_token_id
-            embeddings = embeddings.masked_fill(mask.unsqueeze(-1), 0.0)
-            mask_ratio_train = 0.15 * 0.8  # Hardcoded as the ratio used in all RNA-FM model training runs
-            src_lengths = attention_mask.sum(-1)  # type: ignore[union-attr]
-            dtype = embeddings.dtype
-            mask_ratio_observed = mask.sum(-1).to(dtype=dtype) / src_lengths
-            embeddings = embeddings * (1 - mask_ratio_train) / (1 - mask_ratio_observed)[:, None, None]
+            embeddings = token_dropout(embeddings, input_ids, attention_mask, self.mask_token_id, cache_position)
 
         if self.position_embedding_type == "absolute":
             if position_ids is None:
-                if input_ids is not None:
-                    position_ids = create_position_ids_from_input_ids(
-                        input_ids, self.padding_idx, past_key_values_length
-                    )
-                else:
-                    position_ids = create_position_ids_from_inputs_embeds(inputs_embeds, self.padding_idx)
+                position_ids = create_position_ids(
+                    input_ids, inputs_embeds, attention_mask, self.padding_idx, past_key_values_length
+                )
                 # Reproduces an upstream off-by-one position shift; required for checkpoint compatibility.
                 position_ids = position_ids + 1
             position_embeddings = self.position_embeddings(position_ids)
@@ -827,6 +735,7 @@ class RnaFmLayer(GradientCheckpointingLayer):
                 encoder_hidden_states,
                 encoder_attention_mask,
                 past_key_values=past_key_values,
+                cache_position=cache_position,
                 **kwargs,
             )
             attention_output = cross_attention_output
@@ -882,6 +791,7 @@ class RnaFmAttention(nn.Module):
                 encoder_hidden_states,
                 attention_mask=attention_mask,
                 past_key_values=past_key_values,
+                cache_position=cache_position,
                 **kwargs,
             )
         else:
@@ -905,15 +815,10 @@ class RnaFmSelfAttention(nn.Module):
         is_causal: bool | None = None,
     ):
         super().__init__()
-        if config.hidden_size % config.num_attention_heads != 0 and not hasattr(config, "embedding_size"):
-            raise ValueError(
-                f"The hidden size ({config.hidden_size}) is not a multiple of the number of attention "
-                f"heads ({config.num_attention_heads})"
-            )
         self.config = config
 
         self.num_attention_heads = config.num_attention_heads
-        self.attention_head_size = int(config.hidden_size / config.num_attention_heads)
+        self.attention_head_size = config.hidden_size // config.num_attention_heads
         self.all_head_size = self.num_attention_heads * self.attention_head_size
         self.scaling = self.attention_head_size**-0.5
 
@@ -949,8 +854,13 @@ class RnaFmSelfAttention(nn.Module):
         if past_key_values is not None and self.layer_idx is None:
             raise ValueError("layer_idx must be set when using past_key_values.")
 
+        query_layer = self.transpose_for_scores(self.query(hidden_states))
         key_layer = self.transpose_for_scores(self.key(hidden_states))
         value_layer = self.transpose_for_scores(self.value(hidden_states))
+        if self.rotary_embeddings is not None:
+            query_layer, key_layer = apply_rotary_embeddings(
+                self.rotary_embeddings, query_layer, key_layer, cache_position
+            )
         if past_key_values is not None:
             current_past_key_values = (
                 past_key_values.self_attention_cache
@@ -961,32 +871,14 @@ class RnaFmSelfAttention(nn.Module):
                 key_layer, value_layer, self.layer_idx, {"cache_position": cache_position}
             )
 
-        query_layer = self.transpose_for_scores(self.query(hidden_states))
-
-        if self.position_embedding_type == "rotary":
-            query_layer, key_layer = self.rotary_embeddings(query_layer, key_layer)  # type: ignore[misc]
-
         relative_position_scores = None
-        if self.position_embedding_type == "relative_key" or self.position_embedding_type == "relative_key_query":
-            query_length, key_length = query_layer.shape[2], key_layer.shape[2]  # type: ignore[attr-defined]
-            if past_key_values is not None:
-                position_ids_l = torch.tensor(key_length - 1, dtype=torch.long, device=hidden_states.device).view(-1, 1)
-            else:
-                position_ids_l = torch.arange(query_length, dtype=torch.long, device=hidden_states.device).view(-1, 1)
-            position_ids_r = torch.arange(key_length, dtype=torch.long, device=hidden_states.device).view(1, -1)
-            distance = position_ids_l - position_ids_r
-
-            positional_embedding = self.distance_embedding(distance + self.max_position_embeddings - 1)
-            positional_embedding = positional_embedding.to(dtype=query_layer.dtype)  # fp16 compatibility
-
-            if self.position_embedding_type == "relative_key":
-                relative_position_scores = torch.einsum("bhld,lrd->bhlr", query_layer, positional_embedding)
-            else:
-                relative_position_scores_query = torch.einsum("bhld,lrd->bhlr", query_layer, positional_embedding)
-                relative_position_scores_key = torch.einsum("bhrd,lrd->bhlr", key_layer, positional_embedding)
-                relative_position_scores = relative_position_scores_query + relative_position_scores_key
-
-            relative_position_scores = relative_position_scores * self.scaling
+        if self.position_embedding_type in ("relative_key", "relative_key_query"):
+            relative_position_scores = (
+                relative_position_bias(
+                    query_layer, key_layer, self.distance_embedding, self.position_embedding_type, cache_position
+                )
+                * self.scaling
+            )
 
         attn_output, attn_weights = attention_forward(
             self,
@@ -998,6 +890,7 @@ class RnaFmSelfAttention(nn.Module):
             dropout=0.0 if not self.training else self.dropout.p,
             scaling=self.scaling,
             is_causal=self.is_causal,
+            cache_position=cache_position,
             attention_bias=relative_position_scores,
             **kwargs,
         )
@@ -1015,15 +908,10 @@ class RnaFmCrossAttention(nn.Module):
         is_causal: bool | None = None,
     ):
         super().__init__()
-        if config.hidden_size % config.num_attention_heads != 0 and not hasattr(config, "embedding_size"):
-            raise ValueError(
-                f"The hidden size ({config.hidden_size}) is not a multiple of the number of attention "
-                f"heads ({config.num_attention_heads})"
-            )
         self.config = config
 
         self.num_attention_heads = config.num_attention_heads
-        self.attention_head_size = int(config.hidden_size / config.num_attention_heads)
+        self.attention_head_size = config.hidden_size // config.num_attention_heads
         self.all_head_size = self.num_attention_heads * self.attention_head_size
         self.scaling = self.attention_head_size**-0.5
 
@@ -1085,23 +973,13 @@ class RnaFmCrossAttention(nn.Module):
             query_layer, key_layer = self.rotary_embeddings(query_layer, key_layer)  # type: ignore[misc]
 
         relative_position_scores = None
-        if self.position_embedding_type == "relative_key" or self.position_embedding_type == "relative_key_query":
-            query_length, key_length = query_layer.shape[2], key_layer.shape[2]  # type: ignore[attr-defined]
-            position_ids_l = torch.arange(query_length, dtype=torch.long, device=hidden_states.device).view(-1, 1)
-            position_ids_r = torch.arange(key_length, dtype=torch.long, device=hidden_states.device).view(1, -1)
-            distance = position_ids_l - position_ids_r
-
-            positional_embedding = self.distance_embedding(distance + self.max_position_embeddings - 1)
-            positional_embedding = positional_embedding.to(dtype=query_layer.dtype)  # fp16 compatibility
-
-            if self.position_embedding_type == "relative_key":
-                relative_position_scores = torch.einsum("bhld,lrd->bhlr", query_layer, positional_embedding)
-            else:
-                relative_position_scores_query = torch.einsum("bhld,lrd->bhlr", query_layer, positional_embedding)
-                relative_position_scores_key = torch.einsum("bhrd,lrd->bhlr", key_layer, positional_embedding)
-                relative_position_scores = relative_position_scores_query + relative_position_scores_key
-
-            relative_position_scores = relative_position_scores * self.scaling
+        if self.position_embedding_type in ("relative_key", "relative_key_query"):
+            relative_position_scores = (
+                relative_position_bias(
+                    query_layer, key_layer, self.distance_embedding, self.position_embedding_type, cross_attention=True
+                )
+                * self.scaling
+            )
 
         attn_output, attn_weights = attention_forward(
             self,
@@ -1184,6 +1062,7 @@ class RnaFmConvNet(nn.Module):
             [
                 RnaFmConvBlock(
                     config.num_channels,
+                    kernel_size=config.kernel_size,
                     dilation=pow(2, (i % 3)),
                     dropout=config.dropout,
                     activation=config.activation,
@@ -1213,9 +1092,9 @@ class RnaFmConvBlock(nn.Module):
         super().__init__()
         self.bn1 = nn.BatchNorm2d(num_channels)
         self.activation = ACT2FN[activation]
-        self.conv1 = nn.Conv2d(num_channels, num_channels, kernel_size, stride=stride, padding=1, bias=bias)
+        self.conv1 = nn.Conv2d(num_channels, num_channels, kernel_size, stride=stride, padding="same", bias=bias)
         self.dropout = nn.Dropout(dropout)
-        self.conv2 = nn.Conv2d(num_channels, num_channels, kernel_size, dilation=dilation, padding=dilation, bias=bias)
+        self.conv2 = nn.Conv2d(num_channels, num_channels, kernel_size, dilation=dilation, padding="same", bias=bias)
 
     def forward(self, hidden_state: Tensor) -> Tensor:
         residual = hidden_state
@@ -1231,26 +1110,19 @@ class RnaFmConvBlock(nn.Module):
 class RnaFmSecondaryStructurePredictionHead(BasePredictionHead):
 
     config: RnaFmSecondaryStructureHeadConfig
-    require_attentions: bool = False
     output_name: str = "last_hidden_state"
 
     def __init__(self, config: RnaFmConfig, head_config: RnaFmSecondaryStructureHeadConfig | None = None):
         if head_config is None:
-            head_config = (
-                RnaFmSecondaryStructureHeadConfig(config.head, num_labels=1)
-                if config.head is not None
-                else RnaFmSecondaryStructureHeadConfig()
-            )
+            options = {key: value for key, value in (config.head or {}).items() if value is not None}
+            head_config = RnaFmSecondaryStructureHeadConfig(options, num_labels=1)
         super().__init__(config, head_config)
-        if self.config.hidden_size is not None:
-            self.reduction = nn.Linear(config.hidden_size, self.config.hidden_size)
-            self.hidden_size = self.config.hidden_size
-        else:
-            self.reduction = nn.Identity()
-            self.hidden_size = config.hidden_size
-        self.projection = nn.Conv2d(self.hidden_size * 2, self.config.num_channels, kernel_size=1)
+        self.reduction = nn.Linear(config.hidden_size, self.config.hidden_size)
+        self.projection = nn.Conv2d(self.config.hidden_size * 2, self.config.num_channels, kernel_size=1)
         self.convnet = RnaFmConvNet(self.config)
-        self.prediction = nn.Conv2d(self.config.num_channels, self.config.num_labels, kernel_size=3, padding=1)
+        self.prediction = nn.Conv2d(
+            self.config.num_channels, self.config.num_labels, kernel_size=self.config.kernel_size, padding="same"
+        )
         self.criterion = Criterion(self.config)
 
     def forward(  # type: ignore[override]  # pylint: disable=arguments-renamed
@@ -1269,6 +1141,10 @@ class RnaFmSecondaryStructurePredictionHead(BasePredictionHead):
 
         if attention_mask is None:
             attention_mask = self.get_attention_mask(input_ids)
+        elif isinstance(attention_mask, NestedTensor):
+            attention_mask = attention_mask.tensor
+        if isinstance(output, NestedTensor):
+            output = output.tensor
         output, _, _ = self.remove_special_tokens(output, attention_mask, input_ids)
         seq_length = output.size(1)
 
@@ -1281,31 +1157,7 @@ class RnaFmSecondaryStructurePredictionHead(BasePredictionHead):
         contact_map = contact_map.triu() + contact_map.triu(diagonal=1).transpose(-1, -2)
         contact_map = contact_map.permute(0, 2, 3, 1)
 
-        if labels is not None:
-            return HeadOutput(contact_map, self.criterion(contact_map, labels))
-        return HeadOutput(contact_map)
-
-
-def create_position_ids_from_inputs_embeds(inputs_embeds: torch.FloatTensor, padding_idx: int = 0) -> torch.LongTensor:
-    input_shape = inputs_embeds.size()[:-1]
-    sequence_length = input_shape[1]
-
-    position_ids = torch.arange(
-        padding_idx + 1, sequence_length + padding_idx + 1, dtype=torch.long, device=inputs_embeds.device
-    )
-    return position_ids.unsqueeze(0).expand(input_shape)
-
-
-def create_position_ids_from_input_ids(
-    input_ids: torch.LongTensor, padding_idx: int = 0, past_key_values_length: int = 0
-) -> torch.LongTensor:
-    # The series of casts and type-conversions here are carefully balanced to both work with ONNX export and XLA.
-    mask = input_ids.ne(padding_idx).int()
-    if past_key_values_length == 0:
-        incremental_indices = torch.cumsum(mask, dim=1, dtype=mask.dtype) * mask
-        return incremental_indices.long() + padding_idx
-    incremental_indices = (torch.cumsum(mask, dim=1, dtype=mask.dtype) + past_key_values_length) * mask
-    return incremental_indices.long() + padding_idx
+        return self._output(contact_map, labels)
 
 
 RnaFmPreTrainedModel._can_record_outputs = {

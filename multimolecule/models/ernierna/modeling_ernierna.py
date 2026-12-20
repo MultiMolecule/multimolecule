@@ -41,7 +41,7 @@ from transformers.modeling_outputs import (
     BaseModelOutputWithPoolingAndCrossAttentions,
     ModelOutput,
 )
-from transformers.modeling_utils import OutputRecorder, PreTrainedModel
+from transformers.modeling_utils import OutputRecorder
 from transformers.processing_utils import Unpack
 from transformers.pytorch_utils import apply_chunking_to_forward
 from transformers.utils import TransformersKwargs
@@ -59,17 +59,14 @@ from multimolecule.modules import (
     TokenPredictionHead,
     attention_forward,
 )
+from multimolecule.modules.functional import relative_position_bias
 from multimolecule.tokenisers.rna.utils import get_alphabet
 
+from ..modeling_utils import PreTrainedModel
 from .configuration_ernierna import ErnieRnaConfig, ErnieRnaSecondaryStructureHeadConfig
 
 
 class ErnieRnaPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = ErnieRnaConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -168,31 +165,14 @@ class ErnieRnaModel(ErnieRnaPreTrainedModel):
         r"""
         Args:
             encoder_hidden_states:
-                Shape: `(batch_size, sequence_length, hidden_size)`
-
-                Sequence of hidden-states at the output of the last layer of the encoder. Used in the cross-attention if
-                the model is configured as a decoder.
+                Encoder outputs of shape `(batch_size, encoder_length, hidden_size)` for decoder cross-attention.
             encoder_attention_mask:
-                Shape: `(batch_size, sequence_length)`
-
-                Mask to avoid performing attention on the padding token indices of the encoder input. This mask is used
-                in the cross-attention if the model is configured as a decoder. Mask values selected in `[0, 1]`:
-
-                - 1 for tokens that are **not masked**,
-                - 0 for tokens that are **masked**.
+                Mask of shape `(batch_size, encoder_length)` with 1 for valid tokens and 0 for padding.
             past_key_values:
-                Tuple of length `config.n_layers` with each tuple having 4 tensors of shape
-                `(batch_size, num_heads, sequence_length - 1, embed_size_per_head)
-
-                Contains precomputed key and value hidden states of the attention blocks. Can be used to speed up
-                decoding.
-
-                If `past_key_values` are used, the user can optionally input only the last `decoder_input_ids` (those
-                that don't have their past key value states given to this model) of shape `(batch_size, 1)` instead of
-                all `decoder_input_ids` of shape `(batch_size, sequence_length)`.
+                An empty Transformers `Cache` or `None`. ERNIE-RNA requires the full sequence and raises
+                `ValueError` if the cache contains tokens.
             use_cache:
-                If set to `True`, `past_key_values` key value states are returned and can be used to speed up decoding
-                (see `past_key_values`).
+                Whether to return the key and value states for the full sequence in decoder mode.
         """
         output_attention_biases = (
             output_attention_biases if output_attention_biases is not None else self.config.output_attention_biases
@@ -208,9 +188,9 @@ class ErnieRnaModel(ErnieRnaPreTrainedModel):
                 else DynamicCache(config=self.config)
             )
 
-        if (input_ids is None) ^ (inputs_embeds is not None):
+        if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-        if inputs_embeds is not None and isinstance(inputs_embeds, NestedTensor):
+        if isinstance(inputs_embeds, NestedTensor):
             raise TypeError("ErnieRnaModel does not support NestedTensor inputs_embeds")
         if isinstance(input_ids, NestedTensor):
             attention_mask = input_ids.mask
@@ -230,16 +210,12 @@ class ErnieRnaModel(ErnieRnaPreTrainedModel):
         if cache_position is None:
             cache_position = torch.arange(past_key_values_length, past_key_values_length + seq_length, device=device)
 
-        if (
-            attention_mask is None
-            and input_ids is not None
-            and not isinstance(input_ids, NestedTensor)
-            and self.pad_token_id is not None
-        ):
+        if attention_mask is None and input_ids is not None and self.pad_token_id is not None:
             attention_mask = input_ids.ne(self.pad_token_id)
 
         embedding_output = self.embeddings(
             input_ids=input_ids,
+            attention_mask=attention_mask,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
             past_key_values_length=past_key_values_length,
@@ -333,7 +309,7 @@ class ErnieRnaForSequencePrediction(ErnieRnaPreTrainedModel):
         super().__init__(config)
         self.model = ErnieRnaModel(config)
         self.sequence_head = SequencePredictionHead(config)
-        self.head_config = self.sequence_head.config
+        self.head_config = config.head = self.sequence_head.config
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -365,6 +341,7 @@ class ErnieRnaForSequencePrediction(ErnieRnaPreTrainedModel):
             logits=logits,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            attention_biases=outputs.attention_biases,
         )
 
 
@@ -380,8 +357,8 @@ class ErnieRnaForTokenPrediction(ErnieRnaPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 5)))
         >>> output["logits"].shape
         torch.Size([1, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: ErnieRnaConfig):
@@ -389,7 +366,7 @@ class ErnieRnaForTokenPrediction(ErnieRnaPreTrainedModel):
         self.num_labels = config.num_labels
         self.model = ErnieRnaModel(config, add_pooling_layer=False)
         self.token_head = TokenPredictionHead(config)
-        self.head_config = self.token_head.config
+        self.head_config = config.head = self.token_head.config
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -421,6 +398,7 @@ class ErnieRnaForTokenPrediction(ErnieRnaPreTrainedModel):
             logits=logits,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            attention_biases=outputs.attention_biases,
         )
 
 
@@ -436,15 +414,15 @@ class ErnieRnaForContactPrediction(ErnieRnaPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 5, 5)))
         >>> output["logits"].shape
         torch.Size([1, 5, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: ErnieRnaConfig):
         super().__init__(config)
         self.model = ErnieRnaModel(config, add_pooling_layer=False)
         self.contact_head = ContactPredictionHead(config)
-        self.head_config = self.contact_head.config
+        self.head_config = config.head = self.contact_head.config
         self.require_attentions = self.contact_head.require_attentions
 
         # Initialize weights and apply final processing
@@ -461,9 +439,6 @@ class ErnieRnaForContactPrediction(ErnieRnaPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | ErnieRnaContactPredictorOutput:
         if self.require_attentions:
-            output_attentions = kwargs.get("output_attentions", self.config.output_attentions)
-            if output_attentions is False:
-                warn("output_attentions must be True since prediction head requires attentions.")
             kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
@@ -482,6 +457,7 @@ class ErnieRnaForContactPrediction(ErnieRnaPreTrainedModel):
             logits=logits,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            attention_biases=outputs.attention_biases,
         )
 
 
@@ -497,23 +473,16 @@ class ErnieRnaForMaskedLM(ErnieRnaPreTrainedModel):
         >>> output = model(**input, labels=input["input_ids"])
         >>> output["logits"].shape
         torch.Size([1, 7, 28])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<NllLossBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
-    _tied_weights_keys = {
-        "lm_head.decoder.weight": "model.embeddings.word_embeddings.weight",
-        "lm_head.decoder.bias": "lm_head.bias",
-    }
+    _add_pooling_layer = False
+    _tied_weights_keys = {"lm_head.decoder.weight": "model.embeddings.word_embeddings.weight"}
 
     def __init__(self, config: ErnieRnaConfig):
         super().__init__(config)
-        if config.is_decoder:
-            warn(
-                "If you want to use `ErnieRnaForMaskedLM` make sure `config.is_decoder=False` for "
-                "bi-directional self-attention."
-            )
-        self.model = ErnieRnaModel(config, add_pooling_layer=False)
+        self.model = ErnieRnaModel(config, add_pooling_layer=self._add_pooling_layer)
         self.lm_head = MaskedLMHead(config)
 
         # Initialize weights and apply final processing
@@ -558,16 +527,12 @@ class ErnieRnaForMaskedLM(ErnieRnaPreTrainedModel):
             logits=logits,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            attention_biases=outputs.attention_biases,
         )
 
 
 class ErnieRnaForPreTraining(ErnieRnaForMaskedLM):
-    def __init__(self, config: ErnieRnaConfig):
-        super().__init__(config)
-        self.model = ErnieRnaModel(config)
-
-        # Initialize weights and apply final processing
-        self.post_init()
+    _add_pooling_layer = True
 
 
 class ErnieRnaForSecondaryStructurePrediction(ErnieRnaForPreTraining):
@@ -587,7 +552,6 @@ class ErnieRnaForSecondaryStructurePrediction(ErnieRnaForPreTraining):
     def __init__(self, config: ErnieRnaConfig):
         super().__init__(config)
         self.ss_head = ErnieRnaSecondaryStructurePredictionHead(config)
-        self.require_attention_biases = True
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -603,11 +567,14 @@ class ErnieRnaForSecondaryStructurePrediction(ErnieRnaForPreTraining):
         labels_ss: Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | ErnieRnaForSecondaryStructurePredictorOutput:
-        if self.require_attention_biases:
-            output_attention_biases = kwargs.get("output_attention_biases", self.config.output_attention_biases)
-            if output_attention_biases is False:
-                warn("output_attention_biases must be True since prediction head requires attention biases.")
-            kwargs["output_attention_biases"] = True
+        if isinstance(attention_mask, NestedTensor):
+            attention_mask = attention_mask.tensor
+        if isinstance(input_ids, NestedTensor):
+            input_ids, mask = input_ids.tensor_mask
+            attention_mask = mask if attention_mask is None else mask & attention_mask.bool()
+        if kwargs.get("output_attention_biases") is False:
+            warn("The pairing head requires attention biases, overriding output_attention_biases=False.", stacklevel=1)
+        kwargs["output_attention_biases"] = True
         outputs = self.model(
             input_ids,
             attention_mask=attention_mask,
@@ -670,19 +637,23 @@ class ErnieRnaEmbeddings(nn.Module):
         position_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         past_key_values_length: int = 0,
+        attention_mask: Tensor | None = None,
     ) -> Tensor:
         if inputs_embeds is None:
             inputs_embeds = self.word_embeddings(input_ids)
         embeddings = inputs_embeds
-        reference = input_ids if input_ids is not None else inputs_embeds[..., 0]
         if self.position_embedding_type == "sinusoidal":
-            # the sinusoidal module is keyed by input_ids and already returns a tensor matching the
-            # input layout (dense tensor for dense, NestedTensor for NT) — add it directly, no nested_like.
-            embeddings = embeddings + self.position_embeddings(input_ids)
+            if input_ids is None:
+                # Sinusoidal positions depend only on which tokens are padding.
+                if attention_mask is None:
+                    attention_mask = inputs_embeds.new_ones(inputs_embeds.shape[:2], dtype=torch.long)
+                input_ids = attention_mask + (self.word_embeddings.padding_idx or 0)
+            embeddings = embeddings + self.position_embeddings(input_ids).to(embeddings.dtype)
         elif self.position_embedding_type == "absolute":
             if position_ids is None:
-                position_ids = torch.cumsum(torch.ones_like(reference, dtype=torch.long), dim=1) - 1
-                position_ids = position_ids + past_key_values_length
+                position_ids = self.position_ids[
+                    :, past_key_values_length : past_key_values_length + embeddings.size(1)
+                ]
             embeddings = embeddings + self.position_embeddings(position_ids)
         embeddings = self.layer_norm(embeddings)
         embeddings = self.dropout(embeddings)
@@ -789,6 +760,7 @@ class ErnieRnaLayer(GradientCheckpointingLayer):
                 encoder_hidden_states,
                 encoder_attention_mask,
                 past_key_values=past_key_values,
+                cache_position=cache_position,
                 **kwargs,
             )
             attention_output = cross_attention_output
@@ -842,6 +814,7 @@ class ErnieRnaAttention(nn.Module):
                 encoder_hidden_states,
                 attention_mask=encoder_attention_mask,
                 past_key_values=past_key_values,
+                cache_position=cache_position,
                 **kwargs,
             )
             attention_bias_out = attention_bias
@@ -925,26 +898,13 @@ class ErnieRnaSelfAttention(nn.Module):
         query_layer = self.transpose_for_scores(mixed_query_layer)
 
         relative_position_scores = None
-        if self.position_embedding_type == "relative_key" or self.position_embedding_type == "relative_key_query":
-            query_length, key_length = query_layer.shape[2], key_layer.shape[2]  # type: ignore[attr-defined]
-            if past_key_values is not None:
-                position_ids_l = torch.tensor(key_length - 1, dtype=torch.long, device=hidden_states.device).view(-1, 1)
-            else:
-                position_ids_l = torch.arange(query_length, dtype=torch.long, device=hidden_states.device).view(-1, 1)
-            position_ids_r = torch.arange(key_length, dtype=torch.long, device=hidden_states.device).view(1, -1)
-            distance = position_ids_l - position_ids_r
-
-            positional_embedding = self.distance_embedding(distance + self.max_position_embeddings - 1)
-            positional_embedding = positional_embedding.to(dtype=query_layer.dtype)  # fp16 compatibility
-
-            if self.position_embedding_type == "relative_key":
-                relative_position_scores = torch.einsum("bhld,lrd->bhlr", query_layer, positional_embedding)
-            else:
-                relative_position_scores_query = torch.einsum("bhld,lrd->bhlr", query_layer, positional_embedding)
-                relative_position_scores_key = torch.einsum("bhrd,lrd->bhlr", key_layer, positional_embedding)
-                relative_position_scores = relative_position_scores_query + relative_position_scores_key
-
-            relative_position_scores = relative_position_scores * self.scaling
+        if self.position_embedding_type in ("relative_key", "relative_key_query"):
+            relative_position_scores = (
+                relative_position_bias(
+                    query_layer, key_layer, self.distance_embedding, self.position_embedding_type, cache_position
+                )
+                * self.scaling
+            )
 
         # Hand the pairwise and relative-position biases to attention_forward apart from the mask, so each backend
         # combines them with its own mask format.
@@ -962,6 +922,7 @@ class ErnieRnaSelfAttention(nn.Module):
             dropout=0.0 if not self.training else self.dropout.p,
             scaling=self.scaling,
             is_causal=self.is_causal,
+            cache_position=cache_position,
             attention_bias=score_bias,
             **kwargs,
         )
@@ -1062,23 +1023,13 @@ class ErnieRnaCrossAttention(nn.Module):
         query_layer = self.transpose_for_scores(mixed_query_layer)
 
         relative_position_scores = None
-        if self.position_embedding_type == "relative_key" or self.position_embedding_type == "relative_key_query":
-            query_length, key_length = query_layer.shape[2], key_layer.shape[2]  # type: ignore[attr-defined]
-            position_ids_l = torch.arange(query_length, dtype=torch.long, device=hidden_states.device).view(-1, 1)
-            position_ids_r = torch.arange(key_length, dtype=torch.long, device=hidden_states.device).view(1, -1)
-            distance = position_ids_l - position_ids_r
-
-            positional_embedding = self.distance_embedding(distance + self.max_position_embeddings - 1)
-            positional_embedding = positional_embedding.to(dtype=query_layer.dtype)
-
-            if self.position_embedding_type == "relative_key":
-                relative_position_scores = torch.einsum("bhld,lrd->bhlr", query_layer, positional_embedding)
-            else:
-                relative_position_scores_query = torch.einsum("bhld,lrd->bhlr", query_layer, positional_embedding)
-                relative_position_scores_key = torch.einsum("bhrd,lrd->bhlr", key_layer, positional_embedding)
-                relative_position_scores = relative_position_scores_query + relative_position_scores_key
-
-            relative_position_scores = relative_position_scores * self.scaling
+        if self.position_embedding_type in ("relative_key", "relative_key_query"):
+            relative_position_scores = (
+                relative_position_bias(
+                    query_layer, key_layer, self.distance_embedding, self.position_embedding_type, cross_attention=True
+                )
+                * self.scaling
+            )
 
         attn_output, attn_weights = attention_forward(
             self,
@@ -1239,11 +1190,11 @@ class ErnieRnaSecondaryStructurePredictionHead(BasePredictionHead):
         adjacency = output.sigmoid() * self.soft_sign(output - threshold).detach()
 
         matrix_adj = self._get_squared_adjacency_matrix(adjacency, constraint)
-        lambda_values = self.activation(torch.sum(matrix_adj, dim=-1) - 1).detach()
+        excess = matrix_adj.sum(dim=-1) - 1
+        lambda_values = self.activation(excess).detach()
 
         for _ in range(num_iters):
-            matrix_adj = self._get_squared_adjacency_matrix(adjacency, constraint)
-            grad_adjacency = lambda_values * self.soft_sign(torch.sum(matrix_adj, dim=-1) - 1)
+            grad_adjacency = lambda_values * self.soft_sign(excess)
             grad_adjacency = grad_adjacency.unsqueeze(-1).expand(output.shape) - output / 2
             gradient = adjacency * constraint * (grad_adjacency + grad_adjacency.transpose(-1, -2))
 
@@ -1252,20 +1203,14 @@ class ErnieRnaSecondaryStructurePredictionHead(BasePredictionHead):
             adjacency = self.activation(torch.abs(adjacency) - sparsity * lr_min)
 
             matrix_adj = self._get_squared_adjacency_matrix(adjacency, constraint)
-            lambda_gradient = self.activation(torch.sum(matrix_adj, dim=-1) - 1)
+            excess = matrix_adj.sum(dim=-1) - 1
+            lambda_gradient = self.activation(excess)
             lambda_values = lambda_values + lr_max * lambda_gradient
             lr_max = lr_max * 0.99
 
-        output = adjacency * adjacency
-        output = (output + output.transpose(-1, -2)) / 2
-        output = output * constraint
-        output = output.clamp(0, 1).unsqueeze(-1)
+        output = matrix_adj.clamp(0, 1).unsqueeze(-1)
 
-        if labels is not None:
-            if isinstance(labels, NestedTensor) and not isinstance(output, NestedTensor):
-                output = labels.nested_like(output, strict=False)
-            return HeadOutput(output, self.criterion(output, labels))
-        return HeadOutput(output)
+        return self._output(output, labels)
 
     @staticmethod
     def _get_canonical_pair_constraint_matrix(input_ids: Tensor) -> Tensor:
@@ -1416,7 +1361,7 @@ class ErnieRnaScaledSigmoid(nn.Module):
         self.k = k
 
     def forward(self, input: Tensor) -> Tensor:
-        return 1.0 / (1.0 + torch.exp(-2 * self.k * input))
+        return torch.sigmoid(2 * self.k * input)
 
 
 @dataclass
@@ -1475,10 +1420,8 @@ class ErnieRnaForMaskedLMOutput(ModelOutput):
 
 @dataclass
 class ErnieRnaForSecondaryStructurePredictorOutput(ModelOutput):
-    """Output dataclass for secondary-structure prediction.
-
-    ``contact_map`` holds clamped [0, 1] pairing probabilities (post-activation); the values are already in
-    probability space and do NOT require a sigmoid. (Renamed from ``logits_ss`` — it is not a pre-activation logit.)
+    """
+    Secondary structure predictions with pairing probabilities in `contact_map` clipped to [0, 1].
     """
 
     loss: torch.FloatTensor | None = None

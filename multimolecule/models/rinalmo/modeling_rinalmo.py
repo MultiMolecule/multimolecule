@@ -25,7 +25,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import suppress
 from typing import Any
-from warnings import warn
 
 import torch
 from danling import NestedTensor
@@ -33,7 +32,6 @@ from torch import Tensor, nn
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache, EncoderDecoderCache
-from transformers.masking_utils import create_bidirectional_mask, create_causal_mask
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
@@ -41,7 +39,7 @@ from transformers.modeling_outputs import (
     MaskedLMOutput,
     ModelOutput,
 )
-from transformers.modeling_utils import OutputRecorder, PreTrainedModel
+from transformers.modeling_utils import OutputRecorder
 from transformers.processing_utils import Unpack
 from transformers.pytorch_utils import apply_chunking_to_forward
 from transformers.utils import TransformersKwargs
@@ -59,9 +57,12 @@ from multimolecule.modules import (
     TokenPredictionHead,
     attention_forward,
 )
+from multimolecule.modules.attention import apply_rotary_embeddings, nested_cache_positions, prepare_attention_inputs
+from multimolecule.modules.functional import create_position_ids, relative_position_bias, token_dropout
 from multimolecule.tokenisers.rna.utils import get_alphabet
 
 from ..modeling_outputs import ContactPredictorOutput, SequencePredictorOutput, TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_rinalmo import RiNALMoConfig, RiNALMoSecondaryStructureHeadConfig
 
 # RiNALMo's secondary-structure head can use ELU; transformers' ACT2FN registry does not
@@ -72,11 +73,6 @@ with suppress(AttributeError):
 
 
 class RiNALMoPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = RiNALMoConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -147,31 +143,14 @@ class RiNALMoModel(RiNALMoPreTrainedModel):
         r"""
         Args:
             encoder_hidden_states:
-                Shape: `(batch_size, sequence_length, hidden_size)`
-
-                Sequence of hidden-states at the output of the last layer of the encoder. Used in the cross-attention if
-                the model is configured as a decoder.
+                Encoder outputs of shape `(batch_size, encoder_length, hidden_size)` for decoder cross-attention.
             encoder_attention_mask:
-                Shape: `(batch_size, sequence_length)`
-
-                Mask to avoid performing attention on the padding token indices of the encoder input. This mask is used
-                in the cross-attention if the model is configured as a decoder. Mask values selected in `[0, 1]`:
-
-                - 1 for tokens that are **not masked**,
-                - 0 for tokens that are **masked**.
+                Mask of shape `(batch_size, encoder_length)` with 1 for valid tokens and 0 for padding.
             past_key_values:
-                Tuple of length `config.n_layers` with each tuple having 4 tensors of shape
-                `(batch_size, num_heads, sequence_length - 1, embed_size_per_head)
-
-                Contains precomputed key and value hidden states of the attention blocks. Can be used to speed up
-                decoding.
-
-                If `past_key_values` are used, the user can optionally input only the last `decoder_input_ids` (those
-                that don't have their past key value states given to this model) of shape `(batch_size, 1)` instead of
-                all `decoder_input_ids` of shape `(batch_size, sequence_length)`.
+                A Transformers `Cache` with keys and values from earlier decoding steps. The inputs contain
+                only new tokens. An explicit `attention_mask` covers both cached and new tokens.
             use_cache:
-                If set to `True`, `past_key_values` key value states are returned and can be used to speed up decoding
-                (see `past_key_values`).
+                Whether to return the updated `past_key_values` in decoder mode. Defaults to `config.use_cache`.
         """
         if self.config.is_decoder:
             use_cache = use_cache if use_cache is not None else self.config.use_cache
@@ -184,45 +163,40 @@ class RiNALMoModel(RiNALMoPreTrainedModel):
                 else DynamicCache(config=self.config)
             )
 
-        if isinstance(input_ids, NestedTensor) and attention_mask is None:
-            attention_mask = input_ids.mask
-        if isinstance(inputs_embeds, NestedTensor) and attention_mask is None:
-            attention_mask = inputs_embeds.mask
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-        if input_ids is not None:
-            device = input_ids.device
-            seq_length = input_ids.shape[1]
-        else:
-            device = inputs_embeds.device  # type: ignore[union-attr]
-            seq_length = inputs_embeds.shape[1]  # type: ignore[union-attr]
-
-        # past_key_values_length
         past_key_values_length = past_key_values.get_seq_length() if past_key_values is not None else 0
-        if cache_position is None:
-            cache_position = torch.arange(past_key_values_length, past_key_values_length + seq_length, device=device)
 
-        if attention_mask is None and input_ids is not None and self.pad_token_id is not None:
+        if (
+            attention_mask is None
+            and input_ids is not None
+            and not isinstance(input_ids, NestedTensor)
+            and self.pad_token_id is not None
+        ):
             attention_mask = input_ids.ne(self.pad_token_id)
             if past_key_values_length:
                 # input_ids only hold the new tokens; the cached ones are attended to as well.
                 cached = attention_mask.new_ones(input_ids.shape[0], past_key_values_length)
                 attention_mask = torch.cat([cached, attention_mask], dim=-1)
 
+        if isinstance(input_ids, NestedTensor) and past_key_values_length and cache_position is None:
+            cache_position = nested_cache_positions(input_ids, past_key_values, past_key_values_length)
         embedding_output = self.embeddings(
             input_ids=input_ids,
             position_ids=position_ids,
             attention_mask=attention_mask,
             inputs_embeds=inputs_embeds,
             past_key_values_length=past_key_values_length,
+            cache_position=cache_position,
         )
-        attention_mask, encoder_attention_mask = self._create_attention_masks(
+        attention_mask, encoder_attention_mask, cache_position = prepare_attention_inputs(
+            self.config,
             attention_mask=attention_mask,
             encoder_attention_mask=encoder_attention_mask,
             embedding_output=embedding_output,
             encoder_hidden_states=encoder_hidden_states,
-            cache_position=cache_position,
             past_key_values=past_key_values,
+            cache_position=cache_position,
         )
         encoder_outputs = self.encoder(
             embedding_output,
@@ -244,37 +218,6 @@ class RiNALMoModel(RiNALMoPreTrainedModel):
             past_key_values=encoder_outputs.past_key_values,
         )
 
-    def _create_attention_masks(
-        self,
-        attention_mask,
-        encoder_attention_mask,
-        embedding_output,
-        encoder_hidden_states,
-        cache_position,
-        past_key_values,
-    ):
-        if self.config.is_decoder:
-            attention_mask = create_causal_mask(
-                config=self.config,
-                inputs_embeds=embedding_output,
-                attention_mask=attention_mask,
-                past_key_values=past_key_values,
-            )
-        else:
-            attention_mask = create_bidirectional_mask(
-                config=self.config, inputs_embeds=embedding_output, attention_mask=attention_mask
-            )
-
-        if encoder_attention_mask is not None:
-            encoder_attention_mask = create_bidirectional_mask(
-                config=self.config,
-                inputs_embeds=embedding_output,
-                attention_mask=encoder_attention_mask,
-                encoder_hidden_states=encoder_hidden_states,
-            )
-
-        return attention_mask, encoder_attention_mask
-
 
 class RiNALMoForSequencePrediction(RiNALMoPreTrainedModel):
     """
@@ -288,15 +231,15 @@ class RiNALMoForSequencePrediction(RiNALMoPreTrainedModel):
         >>> output = model(**input, labels=torch.tensor([[1]]))
         >>> output["logits"].shape
         torch.Size([1, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RiNALMoConfig):
         super().__init__(config)
         self.model = RiNALMoModel(config)
         self.sequence_head = SequencePredictionHead(config)
-        self.head_config = self.sequence_head.config
+        self.head_config = config.head = self.sequence_head.config
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -343,15 +286,15 @@ class RiNALMoForTokenPrediction(RiNALMoPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 5)))
         >>> output["logits"].shape
         torch.Size([1, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RiNALMoConfig):
         super().__init__(config)
         self.model = RiNALMoModel(config, add_pooling_layer=False)
         self.token_head = TokenPredictionHead(config)
-        self.head_config = self.token_head.config
+        self.head_config = config.head = self.token_head.config
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -398,15 +341,15 @@ class RiNALMoForContactPrediction(RiNALMoPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 5, 5)))
         >>> output["logits"].shape
         torch.Size([1, 5, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RiNALMoConfig):
         super().__init__(config)
         self.model = RiNALMoModel(config, add_pooling_layer=False)
         self.contact_head = ContactPredictionHead(config)
-        self.head_config = self.contact_head.config
+        self.head_config = config.head = self.contact_head.config
         self.require_attentions = self.contact_head.require_attentions
 
         # Initialize weights and apply final processing
@@ -423,9 +366,6 @@ class RiNALMoForContactPrediction(RiNALMoPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | ContactPredictorOutput:
         if self.require_attentions:
-            output_attentions = kwargs.get("output_attentions", self.config.output_attentions)
-            if output_attentions is False:
-                warn("output_attentions must be True since prediction head requires attentions.")
             kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
@@ -459,22 +399,14 @@ class RiNALMoForMaskedLM(RiNALMoPreTrainedModel):
         >>> output = model(**input, labels=input["input_ids"])
         >>> output["logits"].shape
         torch.Size([1, 7, 28])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<NllLossBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
-    _tied_weights_keys = {
-        "lm_head.decoder.weight": "model.embeddings.word_embeddings.weight",
-        "lm_head.decoder.bias": "lm_head.bias",
-    }
+    _tied_weights_keys = {"lm_head.decoder.weight": "model.embeddings.word_embeddings.weight"}
 
     def __init__(self, config: RiNALMoConfig):
         super().__init__(config)
-        if config.is_decoder:
-            warn(
-                "If you want to use `RiNALMoForMaskedLM` make sure `config.is_decoder=False` for "
-                "bi-directional self-attention."
-            )
         self.model = RiNALMoModel(config, add_pooling_layer=False)
         self.lm_head = MaskedLMHead(config)
 
@@ -543,9 +475,7 @@ class RiNALMoForSecondaryStructurePrediction(RiNALMoForMaskedLM):
 
     def __init__(self, config: RiNALMoConfig):
         super().__init__(config)
-        self.model = RiNALMoModel(config, add_pooling_layer=False)
         self.ss_head = RiNALMoSecondaryStructurePredictionHead(config)
-        self.require_attentions = self.ss_head.require_attentions
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -562,11 +492,6 @@ class RiNALMoForSecondaryStructurePrediction(RiNALMoForMaskedLM):
         labels: Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | ContactPredictorOutput:
-        if self.require_attentions:
-            output_attentions = kwargs.get("output_attentions", self.config.output_attentions)
-            if output_attentions is False:
-                warn("output_attentions must be True since prediction head requires attentions.")
-            kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
             attention_mask=attention_mask,
@@ -589,17 +514,18 @@ class RiNALMoForSecondaryStructurePrediction(RiNALMoForMaskedLM):
         )
 
     def postprocess(self, outputs, input_ids=None, **kwargs):
-        contact_map = outputs["logits"].squeeze(-1).clone()
-        minima = torch.finfo(contact_map.dtype).min
-        contact_map.masked_fill_(torch.eye(contact_map.shape[-1], device=contact_map.device, dtype=torch.bool), minima)
-        if isinstance(input_ids, NestedTensor):
-            input_ids = input_ids.tensor
-        if input_ids is not None:
-            dummy = contact_map.new_zeros((*input_ids.shape, 1))
-            _, _, input_ids = self.ss_head.remove_special_tokens(dummy, None, input_ids)
-            contact_map.masked_fill_(~self.ss_head._get_canonical_pair_constraint_matrix(input_ids), minima)
-            contact_map.masked_fill_(self.ss_head._get_sharp_loop_constraint_matrix(input_ids), minima)
-        return contact_map.sigmoid().unsqueeze(-1)
+        logits = outputs["logits"].squeeze(-1)
+        if input_ids is None:
+            mask = torch.eye(logits.size(-1), device=logits.device, dtype=torch.bool).expand(logits.shape)
+        else:
+            if isinstance(input_ids, NestedTensor):
+                input_ids = input_ids.tensor
+            _, _, input_ids = self.ss_head.remove_special_tokens(input_ids.unsqueeze(-1), None, input_ids)
+            mask = ~self.ss_head._get_canonical_pair_constraint_matrix(input_ids)
+            mask |= self.ss_head._get_sharp_loop_constraint_matrix(input_ids)
+        if isinstance(logits, NestedTensor):
+            mask = logits.nested_like(mask, strict=False)
+        return logits.masked_fill(mask, torch.finfo(logits.dtype).min).sigmoid().unsqueeze(-1)
 
 
 class RiNALMoEmbeddings(nn.Module):
@@ -622,7 +548,6 @@ class RiNALMoEmbeddings(nn.Module):
             self.position_embeddings = None
         self.token_dropout = config.token_dropout
         self.mask_token_id = config.mask_token_id
-        self.pad_token_id = config.pad_token_id
 
     def forward(
         self,
@@ -631,6 +556,7 @@ class RiNALMoEmbeddings(nn.Module):
         position_ids: Tensor | None = None,
         inputs_embeds: Tensor | NestedTensor | None = None,
         past_key_values_length: int = 0,
+        cache_position: Tensor | None = None,
     ):
         if inputs_embeds is None:
             inputs_embeds = self.word_embeddings(input_ids)
@@ -638,28 +564,17 @@ class RiNALMoEmbeddings(nn.Module):
         embeddings = inputs_embeds
 
         if self.token_dropout:
-            if input_ids is None:
-                raise ValueError("Token dropout is only supported when input_ids are provided")
-            mask = input_ids == self.mask_token_id
-            embeddings = embeddings.masked_fill(mask.unsqueeze(-1), 0.0)
-            mask_ratio_train = 0.15 * 0.8  # Hardcoded as the ratio used in all RiNALMo model training runs
-            src_lengths = attention_mask.sum(-1)  # type: ignore[union-attr]
-            dtype = embeddings.dtype
-            mask_ratio_observed = mask.sum(-1).to(dtype=dtype) / src_lengths
-            embeddings = embeddings * (1 - mask_ratio_train) / (1 - mask_ratio_observed)[:, None, None]
+            embeddings = token_dropout(embeddings, input_ids, attention_mask, self.mask_token_id, cache_position)
 
         if self.position_embedding_type == "absolute":
             if position_ids is None:
-                if input_ids is not None:
-                    position_ids = create_position_ids_from_input_ids(
-                        input_ids, self.padding_idx, past_key_values_length
-                    )
-                else:
-                    position_ids = create_position_ids_from_inputs_embeds(inputs_embeds, self.padding_idx)
+                position_ids = create_position_ids(
+                    input_ids, inputs_embeds, attention_mask, self.padding_idx, past_key_values_length
+                )
                 # Reproduces an upstream off-by-one position shift; required for checkpoint compatibility.
                 position_ids = position_ids + 1
             position_embeddings = self.position_embeddings(position_ids)
-            embeddings += position_embeddings
+            embeddings = embeddings + position_embeddings
 
         if attention_mask is not None and not isinstance(embeddings, NestedTensor):
             # With a KV cache the mask also covers earlier tokens; only its tail matches these embeddings.
@@ -758,6 +673,7 @@ class RiNALMoLayer(GradientCheckpointingLayer):
                 encoder_hidden_states,
                 encoder_attention_mask,
                 past_key_values=past_key_values,
+                cache_position=cache_position,
                 **kwargs,
             )
             attention_output = cross_attention_output
@@ -813,6 +729,7 @@ class RiNALMoAttention(nn.Module):
                 encoder_hidden_states,
                 attention_mask=attention_mask,
                 past_key_values=past_key_values,
+                cache_position=cache_position,
                 **kwargs,
             )
         else:
@@ -836,15 +753,10 @@ class RiNALMoSelfAttention(nn.Module):
         is_causal: bool | None = None,
     ):
         super().__init__()
-        if config.hidden_size % config.num_attention_heads != 0 and not hasattr(config, "embedding_size"):
-            raise ValueError(
-                f"The hidden size ({config.hidden_size}) is not a multiple of the number of attention "
-                f"heads ({config.num_attention_heads})"
-            )
         self.config = config
 
         self.num_attention_heads = config.num_attention_heads
-        self.attention_head_size = int(config.hidden_size / config.num_attention_heads)
+        self.attention_head_size = config.hidden_size // config.num_attention_heads
         self.all_head_size = self.num_attention_heads * self.attention_head_size
         self.scaling = self.attention_head_size**-0.5
 
@@ -882,8 +794,13 @@ class RiNALMoSelfAttention(nn.Module):
         if past_key_values is not None and self.layer_idx is None:
             raise ValueError("layer_idx must be set when using past_key_values.")
 
+        query_layer = self.transpose_for_scores(mixed_query_layer)
         key_layer = self.transpose_for_scores(self.key(hidden_states))
         value_layer = self.transpose_for_scores(self.value(hidden_states))
+        if self.rotary_embeddings is not None:
+            query_layer, key_layer = apply_rotary_embeddings(
+                self.rotary_embeddings, query_layer, key_layer, cache_position
+            )
         if past_key_values is not None:
             current_past_key_values = (
                 past_key_values.self_attention_cache
@@ -894,36 +811,14 @@ class RiNALMoSelfAttention(nn.Module):
                 key_layer, value_layer, self.layer_idx, {"cache_position": cache_position}
             )
 
-        query_layer = self.transpose_for_scores(mixed_query_layer)
-
-        if self.position_embedding_type == "rotary":
-            query_layer, key_layer = self.rotary_embeddings(query_layer, key_layer)  # type: ignore[misc]
-
-        # NestedTensor inputs use NT.mask for attention masking inside the kernel; the
-        # dense `attention_mask` is not shape-compatible here, so drop it.
-        if isinstance(hidden_states, NestedTensor):
-            attention_mask = None
         relative_position_scores = None
-        if self.position_embedding_type == "relative_key" or self.position_embedding_type == "relative_key_query":
-            query_length, key_length = query_layer.shape[2], key_layer.shape[2]  # type: ignore[attr-defined]
-            if past_key_values is not None:
-                position_ids_l = torch.tensor(key_length - 1, dtype=torch.long, device=hidden_states.device).view(-1, 1)
-            else:
-                position_ids_l = torch.arange(query_length, dtype=torch.long, device=hidden_states.device).view(-1, 1)
-            position_ids_r = torch.arange(key_length, dtype=torch.long, device=hidden_states.device).view(1, -1)
-            distance = position_ids_l - position_ids_r
-
-            positional_embedding = self.distance_embedding(distance + self.max_position_embeddings - 1)
-            positional_embedding = positional_embedding.to(dtype=query_layer.dtype)  # fp16 compatibility
-
-            if self.position_embedding_type == "relative_key":
-                relative_position_scores = torch.einsum("bhld,lrd->bhlr", query_layer, positional_embedding)
-            else:
-                relative_position_scores_query = torch.einsum("bhld,lrd->bhlr", query_layer, positional_embedding)
-                relative_position_scores_key = torch.einsum("bhrd,lrd->bhlr", key_layer, positional_embedding)
-                relative_position_scores = relative_position_scores_query + relative_position_scores_key
-
-            relative_position_scores = relative_position_scores * self.scaling
+        if self.position_embedding_type in ("relative_key", "relative_key_query"):
+            relative_position_scores = (
+                relative_position_bias(
+                    query_layer, key_layer, self.distance_embedding, self.position_embedding_type, cache_position
+                )
+                * self.scaling
+            )
 
         attn_output, attn_weights = attention_forward(
             self,
@@ -935,6 +830,7 @@ class RiNALMoSelfAttention(nn.Module):
             dropout=0.0 if not self.training else self.dropout.p,
             scaling=self.scaling,
             is_causal=self.is_causal,
+            cache_position=cache_position,
             attention_bias=relative_position_scores,
             **kwargs,
         )
@@ -952,15 +848,10 @@ class RiNALMoCrossAttention(nn.Module):
         is_causal: bool | None = None,
     ):
         super().__init__()
-        if config.hidden_size % config.num_attention_heads != 0 and not hasattr(config, "embedding_size"):
-            raise ValueError(
-                f"The hidden size ({config.hidden_size}) is not a multiple of the number of attention "
-                f"heads ({config.num_attention_heads})"
-            )
         self.config = config
 
         self.num_attention_heads = config.num_attention_heads
-        self.attention_head_size = int(config.hidden_size / config.num_attention_heads)
+        self.attention_head_size = config.hidden_size // config.num_attention_heads
         self.all_head_size = self.num_attention_heads * self.attention_head_size
         self.scaling = self.attention_head_size**-0.5
 
@@ -1023,28 +914,14 @@ class RiNALMoCrossAttention(nn.Module):
         if self.position_embedding_type == "rotary":
             query_layer, key_layer = self.rotary_embeddings(query_layer, key_layer)  # type: ignore[misc]
 
-        # NestedTensor inputs use NT.mask for attention masking inside the kernel; the
-        # dense `attention_mask` is not shape-compatible here, so drop it.
-        if isinstance(hidden_states, NestedTensor):
-            attention_mask = None
         relative_position_scores = None
-        if self.position_embedding_type == "relative_key" or self.position_embedding_type == "relative_key_query":
-            query_length, key_length = query_layer.shape[2], key_layer.shape[2]  # type: ignore[attr-defined]
-            position_ids_l = torch.arange(query_length, dtype=torch.long, device=hidden_states.device).view(-1, 1)
-            position_ids_r = torch.arange(key_length, dtype=torch.long, device=hidden_states.device).view(1, -1)
-            distance = position_ids_l - position_ids_r
-
-            positional_embedding = self.distance_embedding(distance + self.max_position_embeddings - 1)
-            positional_embedding = positional_embedding.to(dtype=query_layer.dtype)  # fp16 compatibility
-
-            if self.position_embedding_type == "relative_key":
-                relative_position_scores = torch.einsum("bhld,lrd->bhlr", query_layer, positional_embedding)
-            else:
-                relative_position_scores_query = torch.einsum("bhld,lrd->bhlr", query_layer, positional_embedding)
-                relative_position_scores_key = torch.einsum("bhrd,lrd->bhlr", key_layer, positional_embedding)
-                relative_position_scores = relative_position_scores_query + relative_position_scores_key
-
-            relative_position_scores = relative_position_scores * self.scaling
+        if self.position_embedding_type in ("relative_key", "relative_key_query"):
+            relative_position_scores = (
+                relative_position_bias(
+                    query_layer, key_layer, self.distance_embedding, self.position_embedding_type, cross_attention=True
+                )
+                * self.scaling
+            )
 
         attn_output, attn_weights = attention_forward(
             self,
@@ -1135,18 +1012,8 @@ class RiNALMoSecondaryStructurePredictionHead(BasePredictionHead):
         self.convnet = RiNALMoConvNet2d(self.config)
         self.prediction = nn.Conv2d(self.config.num_channels, 1, kernel_size=self.config.kernel_size, padding="same")
         self.criterion = Criterion(self.config)
-        # Canonical-base token ids derived from the MultiMolecule RNA alphabet (A, C, G, U).
-        # Registered here as a non-persistent buffer so the attribute exists and `state_dict()`
-        # / `named_buffers()` are consistent; the tensor is re-registered on the input device on
-        # the first forward (see `_get_canonical_pair_constraint_matrix`) because non-persistent
-        # buffers stay on the meta device after transformers v5 `from_pretrained` meta-init.
         vocabulary = get_alphabet().vocabulary
-        canonical_token_ids = torch.tensor(
-            [vocabulary.index("A"), vocabulary.index("C"), vocabulary.index("G"), vocabulary.index("U")],
-            dtype=torch.long,
-        )
-        self.register_buffer("canonical_token_ids", canonical_token_ids, persistent=False)
-        self._initialized = False
+        self.canonical_token_ids = tuple(vocabulary.index(base) for base in "ACGU")
 
     def forward(  # type: ignore[override]  # pylint: disable=arguments-renamed
         self,
@@ -1164,6 +1031,10 @@ class RiNALMoSecondaryStructurePredictionHead(BasePredictionHead):
 
         if attention_mask is None:
             attention_mask = self.get_attention_mask(input_ids)
+        elif isinstance(attention_mask, NestedTensor):
+            attention_mask = attention_mask.tensor
+        if isinstance(output, NestedTensor):
+            output = output.tensor
         output, _, input_ids = self.remove_special_tokens(output, attention_mask, input_ids)
 
         contact_map = self.pairwise_concat(output)
@@ -1172,13 +1043,7 @@ class RiNALMoSecondaryStructurePredictionHead(BasePredictionHead):
         contact_map = self.prediction(contact_map)
         triangular = contact_map.triu(diagonal=1)
         contact_map = triangular + triangular.transpose(-1, -2)
-        contact_map = contact_map.squeeze(1)
-
-        contact_map = contact_map.unsqueeze(-1)
-
-        if labels is not None:
-            return HeadOutput(contact_map, self.criterion(contact_map, labels))
-        return HeadOutput(contact_map)
+        return self._output(contact_map.permute(0, 2, 3, 1), labels)
 
     @staticmethod
     def pairwise_concat(hidden_states: Tensor) -> Tensor:
@@ -1213,31 +1078,9 @@ class RiNALMoSecondaryStructurePredictionHead(BasePredictionHead):
         Returns:
             A binary matrix where 1 indicates positions that can form valid base pairs
         """
-        if not self._initialized:
-            # Workaround for transformers v5 meta-init: non-persistent buffers stay on the
-            # meta device after `from_pretrained`, so re-register on the input device once
-            # the real device is known.
-            vocabulary = get_alphabet().vocabulary
-            canonical_token_ids = torch.tensor(
-                [vocabulary.index("A"), vocabulary.index("C"), vocabulary.index("G"), vocabulary.index("U")],
-                dtype=torch.long,
-                device=input_ids.device,
-            )
-            self.register_buffer("canonical_token_ids", canonical_token_ids, persistent=False)
-            self._initialized = True
-        a_id, c_id, g_id, u_id = self.canonical_token_ids.unbind(0)
-        dtype = torch.get_default_dtype()
-        base_a = (input_ids == a_id).to(dtype)
-        base_c = (input_ids == c_id).to(dtype)
-        base_g = (input_ids == g_id).to(dtype)
-        base_u = (input_ids == u_id).to(dtype)
-        batch_size, seq_length = input_ids.shape
-
-        au = torch.matmul(base_a.view(batch_size, seq_length, 1), base_u.view(batch_size, 1, seq_length))
-        cg = torch.matmul(base_c.view(batch_size, seq_length, 1), base_g.view(batch_size, 1, seq_length))
-        gu = torch.matmul(base_g.view(batch_size, seq_length, 1), base_u.view(batch_size, 1, seq_length))
-
-        return (au + au.transpose(1, 2) + cg + cg.transpose(1, 2) + gu + gu.transpose(1, 2)).bool()
+        a, c, g, u = (input_ids.eq(token_id) for token_id in self.canonical_token_ids)
+        pairs = (a.unsqueeze(2) & u.unsqueeze(1)) | (g.unsqueeze(2) & (c | u).unsqueeze(1))
+        return pairs | pairs.transpose(1, 2)
 
     @staticmethod
     def _get_sharp_loop_constraint_matrix(input_ids: Tensor, threshold: int = 4) -> Tensor:
@@ -1324,25 +1167,6 @@ class RiNALMoConvLayer2d(nn.Module):
         hidden_state = self.norm3(hidden_state)
         hidden_state = self.activation3(hidden_state)
         return hidden_state + residual
-
-
-def create_position_ids_from_inputs_embeds(inputs_embeds: torch.FloatTensor, padding_idx: int = 0) -> torch.LongTensor:
-    input_shape = inputs_embeds.size()[:-1]
-    sequence_length = input_shape[1]
-
-    position_ids = torch.arange(
-        padding_idx + 1, sequence_length + padding_idx + 1, dtype=torch.long, device=inputs_embeds.device
-    )
-    return position_ids.unsqueeze(0).expand(input_shape)
-
-
-def create_position_ids_from_input_ids(
-    input_ids: torch.LongTensor, padding_idx: int = 0, past_key_values_length: int = 0
-) -> torch.LongTensor:
-    # The series of casts and type-conversions here are carefully balanced to both work with ONNX export and XLA.
-    mask = input_ids.ne(padding_idx).int()
-    incremental_indices = (torch.cumsum(mask, dim=1, dtype=mask.dtype) + past_key_values_length) * mask
-    return incremental_indices.long() + padding_idx
 
 
 RiNALMoPreTrainedModel._can_record_outputs = {

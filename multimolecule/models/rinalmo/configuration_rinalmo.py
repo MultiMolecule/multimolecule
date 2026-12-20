@@ -24,7 +24,6 @@ from __future__ import annotations
 
 from ..configuration_utils import (
     BaseHeadConfig,
-    HeadConfig,
     MaskedLMHeadConfig,
     PreTrainedConfig,
     validate_attention_dimensions,
@@ -33,71 +32,56 @@ from ..configuration_utils import (
 
 class RiNALMoConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a [`RiNALMoModel`][multimolecule.models.RiNALMoModel].
-    It is used to instantiate a RiNALMo model according to the specified arguments, defining the model architecture.
-    Instantiating a configuration with the defaults will yield a similar configuration to that of the RiNALMo
-    [lbcb-sci/RiNALMo](https://github.com/lbcb-sci/RiNALMo) architecture.
+    Configuration for [`RiNALMoModel`][multimolecule.models.RiNALMoModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the RiNALMo [lbcb-sci/RiNALMo](https://github.com/lbcb-sci/RiNALMo) architecture.
 
     Args:
         vocab_size:
-            Vocabulary size of the RiNALMo model. Defines the number of different tokens that can be represented by the
-            `input_ids` passed when calling [`RiNALMoModel`].
+            Number of tokens in the vocabulary.
         hidden_size:
-            Dimensionality of the encoder layers and the pooler layer.
+            Hidden dimension of the encoder and pooler.
         num_hidden_layers:
-            Number of hidden layers in the Transformer encoder.
+            Number of Transformer layers.
         num_attention_heads:
-            Number of attention heads for each attention layer in the Transformer encoder.
+            Number of attention heads per layer.
         intermediate_size:
-            Dimensionality of the "intermediate" (often named feed-forward) layer in the Transformer encoder.
+            Hidden dimension of the feed-forward network.
         hidden_act:
-            The non-linear activation function (function or string) in the encoder and pooler. If string, `"gelu"`,
-            `"relu"`, `"silu"` and `"gelu_new"` are supported.
+            Activation function or name, such as `"gelu"`, `"relu"`, `"silu"` or `"gelu_new"`.
         hidden_dropout:
-            The dropout probability for all fully connected layers in the embeddings, encoder, and pooler.
+            Dropout probability for hidden states.
         attention_dropout:
-            The dropout ratio for the attention probabilities.
+            Dropout probability for attention weights.
         max_position_embeddings:
-            The maximum sequence length that this model might ever be used with. Typically set this to something large
-            just in case (e.g., 512 or 1024 or 2048).
+            Maximum sequence length in tokens.
         initializer_range:
-            The standard deviation of the truncated_normal_initializer for initializing all weight matrices.
+            Standard deviation for weight initialization.
         layer_norm_eps:
-            The epsilon used by the layer normalization layers.
+            Epsilon for layer normalization.
         position_embedding_type:
-            Type of position embedding. Choose one of `"absolute"`, `"relative_key"`, `"relative_key_query"`,
-            `"rotary"`.
-            For positional embeddings use `"absolute"`. For more information on `"relative_key"`, please refer to
-            [Self-Attention with Relative Position Representations (Shaw et al.)](https://arxiv.org/abs/1803.02155).
-            For more information on `"relative_key_query"`, please refer to *Method 4* in [Improve Transformer Models
-            with Better Relative Position Embeddings (Huang et al.)](https://arxiv.org/abs/2009.13658).
+            Position embedding type. Options are `"absolute"`, `"relative_key"`, `"relative_key_query"`, `"rotary"`.
+            `"relative_key"` uses [Shaw et al.](https://arxiv.org/abs/1803.02155).
+            `"relative_key_query"` uses [Huang et al., Method 4](https://arxiv.org/abs/2009.13658).
         is_decoder:
-            Whether the model is used as a decoder or not. If `False`, the model is used as an encoder.
+            Whether to use causal self-attention for decoding.
         use_cache:
-            Whether or not the model should return the last key/values attentions (not used by all models). Only
-            relevant if `config.is_decoder=True`.
+            Whether to return the key/value cache in decoder mode.
         learnable_beta:
             Whether to make the swish-gate beta parameter learnable.
         token_dropout:
-            When this is enabled, masked tokens are treated as if they had been dropped out by input dropout.
+            Whether to zero masked token embeddings and rescale the remaining embeddings.
         head:
-            The configuration of the head.
+            Prediction head configuration.
         lm_head:
-            The configuration of the masked language model head.
+            Masked language modeling head configuration.
         add_cross_attention:
-            Whether to add cross-attention layers when the model is used as a decoder.
+            Whether to add cross-attention in decoder mode.
 
     Examples:
         >>> from multimolecule import RiNALMoConfig, RiNALMoModel
-        >>> # Initializing a RiNALMo multimolecule/rinalmo style configuration
         >>> configuration = RiNALMoConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/rinalmo style configuration
         >>> model = RiNALMoModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -121,7 +105,7 @@ class RiNALMoConfig(PreTrainedConfig):
         use_cache: bool = True,
         learnable_beta: bool = True,
         token_dropout: bool = True,
-        head: HeadConfig | None = None,
+        head: BaseHeadConfig | None = None,
         lm_head: MaskedLMHeadConfig | None = None,
         add_cross_attention: bool = False,
         **kwargs,
@@ -145,7 +129,7 @@ class RiNALMoConfig(PreTrainedConfig):
         self.use_cache = use_cache
         self.learnable_beta = learnable_beta
         self.token_dropout = token_dropout
-        self.head = HeadConfig(**head) if head is not None else None
+        self.head = BaseHeadConfig(**head) if head is not None else None
         lm_head_kwargs = dict(lm_head or {})
         lm_head_kwargs.setdefault("layer_norm_eps", layer_norm_eps)
         self.lm_head = MaskedLMHeadConfig(**lm_head_kwargs)
@@ -154,32 +138,17 @@ class RiNALMoConfig(PreTrainedConfig):
 
 class RiNALMoSecondaryStructureHeadConfig(BaseHeadConfig):
     r"""
-    Configuration class for a prediction head.
+    Configuration for the RNA secondary structure prediction head.
 
     Args:
         num_labels:
-            Number of labels to use in the last layer added to the model, typically for a classification task.
-
-            Head should look for [`Config.num_labels`][multimolecule.PreTrainedConfig] if is `None`.
+            The model predicts one score per nucleotide pair.
         problem_type:
-            Problem type for `XxxForYyyPrediction` models. Can be one of `"binary"`, `"regression"`,
-            `"multiclass"` or `"multilabel"`.
-
-            Head should look for [`Config.problem_type`][multimolecule.PreTrainedConfig] if is `None`.
+            Loss type (`binary`, `regression`, `multiclass` or `multilabel`). Defaults to the model's task type.
         dropout:
-            The dropout ratio for the hidden states.
+            Dropout probability for hidden states.
         kernel_size:
-            Kernel size of the 1D convolutional layers in the head.
-        num_layers:
-            Number of convolutional layers in the head.
-        num_channels:
-            Number of channels in the convolutional layers.
-        bias:
-            Whether to include bias terms in the convolutional layers.
-        activation:
-            Activation function used in the head.
-        kernel_size:
-            Kernel size of the 1D convolutional layers in the head.
+            Kernel size for 2D convolutions on the contact map.
         num_layers:
             Number of convolutional layers in the head.
         num_channels:

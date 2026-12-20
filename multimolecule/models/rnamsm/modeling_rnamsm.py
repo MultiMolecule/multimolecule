@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from warnings import warn
 
@@ -31,7 +31,6 @@ import torch
 from danling import NestedTensor
 from torch import Tensor, nn
 from torch.nn import functional as F
-from transformers import PreTrainedModel
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_layers import GradientCheckpointingLayer
@@ -43,21 +42,17 @@ from transformers.utils.generic import can_return_tuple, merge_with_config_defau
 from multimolecule.modules import (
     ContactAttentionHead,
     ContactPredictionHead,
+    HeadConfig,
     MaskedLMHead,
     SequencePredictionHead,
     TokenPredictionHead,
 )
 
-from ..configuration_utils import HeadConfig
+from ..modeling_utils import PreTrainedModel
 from .configuration_rnamsm import RnaMsmConfig
 
 
 class RnaMsmPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = RnaMsmConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -76,20 +71,58 @@ class RnaMsmPreTrainedModel(PreTrainedModel):
             init.copy_(module.position_ids, torch.arange(1, module.position_ids.shape[-1] + 1).expand((1, -1)))
 
 
+def _unpack_msa(input_ids: NestedTensor) -> tuple[Tensor, Tensor]:
+    ids, mask = input_ids.tensor_mask
+    # For equal sequence lengths, NestedTensor supplies a mask over alignment rows.
+    if mask.ndim < ids.ndim:
+        mask = mask.unsqueeze(-1).expand_as(ids)
+    return ids, mask
+
+
+def _query_inputs(
+    outputs: RnaMsmModelOutputWithPooling, attention_mask: Tensor | None, input_ids: Tensor | NestedTensor | None
+) -> tuple[RnaMsmModelOutputWithPooling, Tensor | None, Tensor | None]:
+    """Select the query sequence for residue predictions. Row attention already aggregates all alignments."""
+    if isinstance(input_ids, NestedTensor):
+        input_ids, attention_mask = _unpack_msa(input_ids)
+    if outputs.last_hidden_state.ndim == 4:
+        outputs = replace(outputs, last_hidden_state=outputs.last_hidden_state[:, 0])
+    if input_ids is not None and input_ids.ndim == 3:
+        input_ids = input_ids[:, 0]
+    if attention_mask is not None:
+        if attention_mask.ndim == 3:
+            attention_mask = attention_mask[:, 0]
+        attention_mask = attention_mask.to(device=outputs.last_hidden_state.device, dtype=torch.bool)
+        attention_mask = attention_mask.expand(outputs.last_hidden_state.shape[:2])
+    elif input_ids is None:
+        attention_mask = outputs.last_hidden_state.new_ones(outputs.last_hidden_state.shape[:2], dtype=torch.bool)
+    return outputs, attention_mask, input_ids
+
+
 class RnaMsmModel(RnaMsmPreTrainedModel):
     """
+    The first row of each alignment is the query sequence. The pooler and downstream prediction heads
+    use this sequence. Hidden states and masked language model logits retain all rows.
+
     Examples:
+        Aligned sequences with the same padding can share a mask of shape
+        `(batch_size, sequence_length)` or `(batch_size, 1, sequence_length)`.
+
         >>> import torch
         >>> from multimolecule import RnaMsmConfig, RnaMsmModel, RnaTokenizer
-        >>> config = RnaMsmConfig()
-        >>> model = RnaMsmModel(config)
-        >>> tokenizer = RnaTokenizer.from_pretrained("multimolecule/rna")
-        >>> input = tokenizer("ACGUN", return_tensors="pt")
-        >>> output = model(**input)
-        >>> output["last_hidden_state"].shape
-        torch.Size([1, 7, 768])
-        >>> output["pooler_output"].shape
-        torch.Size([1, 768])
+        >>> config = RnaMsmConfig(
+        ...     hidden_size=32, num_hidden_layers=1, num_attention_heads=4, intermediate_size=64, max_tokens_per_msa=8
+        ... )
+        >>> model = RnaMsmModel(config).eval()
+        >>> msa = RnaTokenizer()(["ACGUN", "ACGUU"], padding="max_length", max_length=8, return_tensors="pt")
+        >>> input_ids = msa["input_ids"].unsqueeze(0)
+        >>> mask = msa["attention_mask"].unsqueeze(0)
+        >>> with torch.no_grad():
+        ...     output = model(input_ids, attention_mask=mask[:, :1])
+        ...     detailed = model(input_ids, attention_mask=mask, output_attentions=True)
+        >>> output.last_hidden_state.shape
+        torch.Size([1, 2, 8, 32])
+        >>> torch.testing.assert_close(output.last_hidden_state, detailed.last_hidden_state)
     """
 
     def __init__(self, config: RnaMsmConfig, add_pooling_layer: bool = True):
@@ -126,13 +159,12 @@ class RnaMsmModel(RnaMsmPreTrainedModel):
         # MSA-style row/column attention path requires dense (batch, seq, feature) tensors;
         # materialise NestedTensor to dense + mask up front rather than threading it through.
         if isinstance(input_ids, NestedTensor):
-            input_ids, attention_mask = input_ids.tensor, input_ids.mask
+            input_ids, attention_mask = _unpack_msa(input_ids)
         if input_ids is not None and inputs_embeds is not None:
             raise ValueError("You cannot specify both input_ids and inputs_embeds at the same time")
         if inputs_embeds is not None and isinstance(inputs_embeds, NestedTensor):
             raise TypeError("RnaMsmModel does not support NestedTensor inputs_embeds")
         if input_ids is not None:
-            self.warn_if_padding_and_no_attention_mask(input_ids, attention_mask)
             input_shape = input_ids.size()
         elif inputs_embeds is not None:
             input_shape = inputs_embeds.size()[:-1]
@@ -162,15 +194,17 @@ class RnaMsmModel(RnaMsmPreTrainedModel):
 
         # Automatically unsqueeze input for single sequence inputs
         # RNA-MSM expects inputs with MSA
-        unsqueeze_input = inputs_embeds.ndim == 3 if inputs_embeds is not None else input_ids.ndim == 2  # type: ignore
+        unsqueeze_input = len(input_shape) == 2
         if unsqueeze_input:
-            warn("Single sequence input detected, RNA-MSM works best with MSA inputs.", stacklevel=2)
             if input_ids is not None:
                 input_ids = input_ids.unsqueeze(1)
             if inputs_embeds is not None:
                 inputs_embeds = inputs_embeds.unsqueeze(1)
-            if attention_mask.ndim == 2:
-                attention_mask = attention_mask.unsqueeze(1)
+            if position_ids is not None and position_ids.ndim == 2:
+                position_ids = position_ids.unsqueeze(1)
+
+        if attention_mask.ndim == 2:
+            attention_mask = attention_mask.unsqueeze(1)
 
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -191,9 +225,9 @@ class RnaMsmModel(RnaMsmPreTrainedModel):
             **kwargs,
         )
         sequence_output = encoder_outputs.last_hidden_state
+        pooled_output = self.pooler(sequence_output[:, 0]) if self.pooler is not None else None
         if unsqueeze_input:
             sequence_output = sequence_output.squeeze(1)
-        pooled_output = self.pooler(sequence_output) if self.pooler is not None else None
 
         return RnaMsmModelOutputWithPooling(
             last_hidden_state=sequence_output,
@@ -216,8 +250,8 @@ class RnaMsmForSequencePrediction(RnaMsmPreTrainedModel):
         >>> output = model(**input, labels=torch.tensor([[1]]))
         >>> output["logits"].shape
         torch.Size([1, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RnaMsmConfig):
@@ -272,8 +306,8 @@ class RnaMsmForTokenPrediction(RnaMsmPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 5)))
         >>> output["logits"].shape
         torch.Size([1, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RnaMsmConfig):
@@ -304,7 +338,7 @@ class RnaMsmForTokenPrediction(RnaMsmPreTrainedModel):
             **kwargs,
         )
 
-        output = self.token_head(outputs, attention_mask, input_ids, labels)
+        output = self.token_head(*_query_inputs(outputs, attention_mask, input_ids), labels=labels)
         logits, loss = output.logits, output.loss
 
         return RnaMsmTokenPredictorOutput(
@@ -328,8 +362,8 @@ class RnaMsmForContactPrediction(RnaMsmPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 5, 5)))
         >>> output["logits"].shape
         torch.Size([1, 5, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RnaMsmConfig):
@@ -363,7 +397,7 @@ class RnaMsmForContactPrediction(RnaMsmPreTrainedModel):
             **kwargs,
         )
 
-        output = self.contact_head(outputs, attention_mask, input_ids, labels)
+        output = self.contact_head(*_query_inputs(outputs, attention_mask, input_ids), labels=labels)
         logits, loss = output.logits, output.loss
 
         return RnaMsmContactPredictorOutput(
@@ -387,19 +421,16 @@ class RnaMsmForMaskedLM(RnaMsmPreTrainedModel):
         >>> output = model(**input, labels=input["input_ids"])
         >>> output["logits"].shape
         torch.Size([1, 7, 28])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<NllLossBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
-    _tied_weights_keys = {
-        "lm_head.decoder.weight": "model.embeddings.word_embeddings.weight",
-        "lm_head.decoder.bias": "lm_head.bias",
-    }
+    _tied_weights_keys = {"lm_head.decoder.weight": "model.embeddings.word_embeddings.weight"}
 
     def __init__(self, config: RnaMsmConfig):
         super().__init__(config)
         self.model = RnaMsmModel(config, add_pooling_layer=False)
-        self.lm_head = MaskedLMHead(config, weight=self.model.embeddings.word_embeddings.weight)
+        self.lm_head = MaskedLMHead(config)
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -443,27 +474,36 @@ class RnaMsmForMaskedLM(RnaMsmPreTrainedModel):
         )
 
 
+def _structure_head(config: RnaMsmConfig) -> ContactAttentionHead:
+    """The pretrained projection emits one logit per pair. Only its loss weight is configurable."""
+    loss_weight = config.head.get("loss_weight") if config.head is not None else None
+    head = HeadConfig(output_name="row_attentions", num_labels=1, bias=True, loss_weight=loss_weight)
+    return ContactAttentionHead(config, head)
+
+
 class RnaMsmForPreTraining(RnaMsmForMaskedLM):
     """
+    Predict masked tokens in every alignment row and secondary structure for the query sequence.
+
     Examples:
         >>> import torch
         >>> from multimolecule import RnaMsmConfig, RnaMsmForPreTraining, RnaTokenizer
-        >>> config = RnaMsmConfig()
+        >>> config = RnaMsmConfig(hidden_size=32, num_hidden_layers=1, num_attention_heads=4, intermediate_size=64)
         >>> model = RnaMsmForPreTraining(config)
-        >>> tokenizer = RnaTokenizer.from_pretrained("multimolecule/rna")
-        >>> input = tokenizer("ACGUN", return_tensors="pt")
-        >>> output = model(**input, labels_lm=input["input_ids"])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<MeanBackward0>)
+        >>> msa = RnaTokenizer()(["ACGUN", "ACGUU"], return_tensors="pt")
+        >>> input_ids = msa["input_ids"].unsqueeze(0)
+        >>> output = model(input_ids, attention_mask=msa["attention_mask"][:1], labels_lm=input_ids)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
         >>> output["logits_lm"].shape
-        torch.Size([1, 7, 28])
+        torch.Size([1, 2, 7, 28])
         >>> output["logits_ss"].shape
         torch.Size([1, 5, 5, 1])
     """
 
     def __init__(self, config: RnaMsmConfig):
         super().__init__(config)
-        self.ss_head = ContactAttentionHead(config, head_config=HeadConfig(output_name="row_attentions"))
+        self.ss_head = _structure_head(config)
         self.require_attentions = self.ss_head.require_attentions
 
         # Initialize weights and apply final processing
@@ -481,6 +521,8 @@ class RnaMsmForPreTraining(RnaMsmForMaskedLM):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | RnaMsmForPreTrainingOutput:
         if self.require_attentions:
+            if kwargs.get("output_attentions") is False:
+                warn("The contact head requires attentions, overriding output_attentions=False.", stacklevel=1)
             kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
@@ -494,7 +536,7 @@ class RnaMsmForPreTraining(RnaMsmForMaskedLM):
         output_lm = self.lm_head(outputs, labels=labels_lm)
         logits_lm, loss_lm = output_lm.logits, output_lm.loss
 
-        output_ss = self.ss_head(outputs, attention_mask, input_ids, labels=labels_contact)
+        output_ss = self.ss_head(*_query_inputs(outputs, attention_mask, input_ids), labels=labels_contact)
         logits_ss, loss_ss = output_ss.logits, output_ss.loss
 
         losses = tuple(l for l in (loss_lm, loss_ss) if l is not None)  # noqa: E741
@@ -529,7 +571,7 @@ class RnaMsmForSecondaryStructurePrediction(RnaMsmPreTrainedModel):
     def __init__(self, config: RnaMsmConfig):
         super().__init__(config)
         self.model = RnaMsmModel(config, add_pooling_layer=False)
-        self.ss_head = ContactAttentionHead(config, head_config=HeadConfig(output_name="row_attentions"))
+        self.ss_head = _structure_head(config)
         self.require_attentions = self.ss_head.require_attentions
 
         # Initialize weights and apply final processing
@@ -538,7 +580,7 @@ class RnaMsmForSecondaryStructurePrediction(RnaMsmPreTrainedModel):
     @can_return_tuple
     def forward(
         self,
-        input_ids: Tensor | NestedTensor,
+        input_ids: Tensor | NestedTensor | None = None,
         attention_mask: Tensor | None = None,
         position_ids: Tensor | None = None,
         inputs_embeds: Tensor | NestedTensor | None = None,
@@ -546,6 +588,8 @@ class RnaMsmForSecondaryStructurePrediction(RnaMsmPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | RnaMsmContactPredictorOutput:
         if self.require_attentions:
+            if kwargs.get("output_attentions") is False:
+                warn("The contact head requires attentions, overriding output_attentions=False.", stacklevel=1)
             kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
@@ -556,7 +600,7 @@ class RnaMsmForSecondaryStructurePrediction(RnaMsmPreTrainedModel):
             **kwargs,
         )
 
-        output = self.ss_head(outputs, attention_mask, input_ids, labels=labels)
+        output = self.ss_head(*_query_inputs(outputs, attention_mask, input_ids), labels=labels)
         logits, loss = output.logits, output.loss
 
         return RnaMsmContactPredictorOutput(
@@ -613,7 +657,7 @@ class RnaMsmEmbeddings(nn.Module):
                 position_ids = position_ids * attention_mask
         position_embeddings = self.position_embeddings(position_ids)
 
-        embeddings = inputs_embeds + position_embeddings
+        embeddings = inputs_embeds + position_embeddings.expand_as(inputs_embeds)
 
         if self.msa_embeddings is not None:
             if num_alignments > self.max_position_embeddings:
@@ -626,7 +670,7 @@ class RnaMsmEmbeddings(nn.Module):
         embeddings = self.layer_norm(embeddings)
         embeddings = self.dropout(embeddings)
         if attention_mask is not None:
-            embeddings = (embeddings * attention_mask.unsqueeze(-1)).to(embeddings.dtype)
+            embeddings = (embeddings * attention_mask.expand(input_shape).unsqueeze(-1)).to(embeddings.dtype)
         return embeddings
 
 
@@ -647,16 +691,7 @@ class RnaMsmLearnedPositionalEmbedding(nn.Embedding):
         """Input is expected to be of size [bsz x seq_length]."""
 
         # Reproduces an upstream off-by-one position shift; required for checkpoint compatibility.
-        positions = position_ids + 1
-        return F.embedding(
-            positions,
-            self.weight,
-            self.padding_idx,
-            self.max_norm,
-            self.norm_type,
-            self.scale_grad_by_freq,
-            self.sparse,
-        )
+        return super().forward(position_ids + 1)
 
 
 class RnaMsmEncoder(nn.Module):
@@ -677,7 +712,7 @@ class RnaMsmEncoder(nn.Module):
         output_attentions: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> RnaMsmModelOutput:
-        key_padding_mask = ~attention_mask.bool()
+        key_padding_mask = (~attention_mask.bool()).expand(hidden_states.shape[:3])
         all_hidden_states: list[Tensor] = []
         all_col_attentions: list[Tensor] = []
         all_row_attentions: list[Tensor] = []
@@ -715,7 +750,6 @@ class RnaMsmRowSelfAttention(nn.Module):
         super().__init__()
         self.num_attention_heads = config.num_attention_heads
         self.attention_head_size = config.hidden_size // config.num_attention_heads
-        self.all_head_size = self.num_attention_heads * self.attention_head_size
         self.scaling = self.attention_head_size**-0.5
         self.max_tokens_per_msa = config.max_tokens_per_msa
 
@@ -725,13 +759,10 @@ class RnaMsmRowSelfAttention(nn.Module):
         self.out_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=config.attention_bias)
         self.dropout = nn.Dropout(config.attention_dropout)
 
-    def align_scaling(self, num_rows: int) -> float:
-        return self.scaling / math.sqrt(num_rows)
-
     def compute_attention_weights(
         self,
         hidden_states: Tensor,
-        scaling: float,
+        scaling: float | Tensor,
         key_padding_mask: Tensor | None = None,
     ) -> Tensor:
         batch_size, num_rows, num_cols, _ = hidden_states.size()
@@ -765,8 +796,13 @@ class RnaMsmRowSelfAttention(nn.Module):
         output_attentions: bool = False,
     ) -> tuple[Tensor, Tensor | None]:
         _, num_rows, num_cols, _ = hidden_states.size()
-        scaling = self.align_scaling(num_rows)
-        if (num_rows * num_cols > self.max_tokens_per_msa) and not torch.is_grad_enabled():
+        if key_padding_mask is None:
+            scaling = self.scaling / math.sqrt(num_rows)
+        else:
+            depth = (~key_padding_mask.all(dim=-1)).sum(dim=1, dtype=hidden_states.dtype)
+            scaling = (self.scaling / depth.clamp_min(1).sqrt()).view(-1, 1, 1, 1, 1)
+        chunked = num_rows * num_cols > self.max_tokens_per_msa and not torch.is_grad_enabled()
+        if chunked:
             max_rows = max(1, self.max_tokens_per_msa // num_cols)
             attention_scores: Tensor | None = None
             for start in range(0, num_rows, max_rows):
@@ -789,8 +825,7 @@ class RnaMsmRowSelfAttention(nn.Module):
             )
 
         attention_probs = self.dropout(attention_scores.softmax(dim=-1))
-        if (num_rows * num_cols > self.max_tokens_per_msa) and not torch.is_grad_enabled():
-            max_rows = max(1, self.max_tokens_per_msa // num_cols)
+        if chunked:
             context_layer = torch.cat(
                 [
                     self.compute_attention_update(hidden_states[:, start : start + max_rows], attention_probs)
@@ -810,7 +845,6 @@ class RnaMsmColumnSelfAttention(nn.Module):
         super().__init__()
         self.num_attention_heads = config.num_attention_heads
         self.attention_head_size = config.hidden_size // config.num_attention_heads
-        self.all_head_size = self.num_attention_heads * self.attention_head_size
         self.scaling = self.attention_head_size**-0.5
         self.max_tokens_per_msa = config.max_tokens_per_msa
 
@@ -874,16 +908,9 @@ class RnaMsmColumnSelfAttention(nn.Module):
         output_attentions: bool = False,
     ) -> tuple[Tensor, Tensor | None]:
         _, num_rows, num_cols, _ = hidden_states.size()
-        if output_attentions and (num_rows * num_cols) > self.max_tokens_per_msa and not torch.is_grad_enabled():
-            return self._batched_forward(hidden_states, key_padding_mask)
-        return self.compute_attention_update(hidden_states, key_padding_mask, output_attentions)
+        if num_rows * num_cols <= self.max_tokens_per_msa or torch.is_grad_enabled():
+            return self.compute_attention_update(hidden_states, key_padding_mask, output_attentions)
 
-    def _batched_forward(
-        self,
-        hidden_states: Tensor,
-        key_padding_mask: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor]:
-        _, num_rows, num_cols, _ = hidden_states.size()
         max_cols = max(1, self.max_tokens_per_msa // num_rows)
         contexts: list[Tensor] = []
         attentions: list[Tensor] = []
@@ -893,12 +920,12 @@ class RnaMsmColumnSelfAttention(nn.Module):
                 key_padding_mask=(
                     key_padding_mask[:, :, start : start + max_cols] if key_padding_mask is not None else None
                 ),
-                output_attentions=True,
+                output_attentions=output_attentions,
             )
-            assert attention is not None
             contexts.append(output)
-            attentions.append(attention)
-        return torch.cat(contexts, dim=2), torch.cat(attentions, dim=2)
+            if attention is not None:
+                attentions.append(attention)
+        return torch.cat(contexts, dim=2), torch.cat(attentions, dim=2) if output_attentions else None
 
 
 class RnaMsmNormalizedResidualBlock(nn.Module):
@@ -944,7 +971,6 @@ class RnaMsmAxialLayer(GradientCheckpointingLayer):
         super().__init__()
         self.num_attention_heads = config.num_attention_heads
         self.attention_head_size = config.hidden_size // config.num_attention_heads
-        self.all_head_size = self.num_attention_heads * self.attention_head_size
         row_self_attention = RnaMsmRowSelfAttention(config)
         column_self_attention = RnaMsmColumnSelfAttention(config)
         feed_forward_layer = RnaMsmFeedForward(config)

@@ -27,16 +27,15 @@ from ..configuration_utils import HeadConfig, MaskedLMHeadConfig, PreTrainedConf
 
 class RnaMsmConfig(PreTrainedConfig):
     r"""
-    Configuration class for [`RnaMsmModel`][multimolecule.models.RnaMsmModel].
+    Configuration for [`RnaMsmModel`][multimolecule.models.RnaMsmModel].
 
-    Instantiating a configuration with defaults yields the Axial MSA Transformer
-    configuration of [yikunpku/RNA-MSM](https://github.com/yikunpku/RNA-MSM).
+    Defaults follow the axial MSA Transformer in [yikunpku/RNA-MSM](https://github.com/yikunpku/RNA-MSM).
 
     Args:
         vocab_size:
             Vocabulary size of the RnaMsm model.
         hidden_size:
-            Dimensionality of the encoder layers and the pooler layer.
+            Hidden dimension of the encoder and pooler.
         num_hidden_layers:
             Number of axial MSA Transformer layers in the encoder.
         num_attention_heads:

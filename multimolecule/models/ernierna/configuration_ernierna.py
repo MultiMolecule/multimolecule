@@ -24,7 +24,6 @@ from __future__ import annotations
 
 from ..configuration_utils import (
     BaseHeadConfig,
-    HeadConfig,
     MaskedLMHeadConfig,
     PreTrainedConfig,
     validate_attention_dimensions,
@@ -33,72 +32,57 @@ from ..configuration_utils import (
 
 class ErnieRnaConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`ErnieRnaModel`][multimolecule.models.ErnieRnaModel]. It is used to instantiate an ErnieRna model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the ErnieRna [Bruce-ywj/ERNIE-RNA](https://github.com/Bruce-ywj/ERNIE-RNA)
-    architecture.
+    Configuration for [`ErnieRnaModel`][multimolecule.models.ErnieRnaModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the ERNIE-RNA [Bruce-ywj/ERNIE-RNA](https://github.com/Bruce-ywj/ERNIE-RNA) architecture.
 
     Args:
         vocab_size:
-            Vocabulary size of the ErnieRna model. Defines the number of different tokens that can be represented by
-            the `input_ids` passed when calling [`ErnieRnaModel`].
+            Number of tokens in the vocabulary.
         hidden_size:
-            Dimensionality of the encoder layers and the pooler layer.
+            Hidden dimension of the encoder and pooler.
         num_hidden_layers:
-            Number of hidden layers in the Transformer encoder.
+            Number of Transformer layers.
         num_attention_heads:
-            Number of attention heads for each attention layer in the Transformer encoder.
+            Number of attention heads per layer.
         intermediate_size:
-            Dimensionality of the "intermediate" (often named feed-forward) layer in the Transformer encoder.
+            Hidden dimension of the feed-forward network.
         hidden_act:
-            The non-linear activation function (function or string) in the encoder and pooler. If string, `"gelu"`,
-            `"relu"`, `"silu"` and `"gelu_new"` are supported.
+            Activation function or name, such as `"gelu"`, `"relu"`, `"silu"` or `"gelu_new"`.
         hidden_dropout:
-            The dropout probability for all fully connected layers in the embeddings, encoder, and pooler.
+            Dropout probability for hidden states.
         attention_dropout:
-            The dropout ratio for the attention probabilities.
+            Dropout probability for attention weights.
         max_position_embeddings:
-            The maximum sequence length that this model might ever be used with. Typically set this to something large
-            just in case (e.g., 512 or 1024 or 2048).
+            Maximum sequence length in tokens.
         initializer_range:
-            The standard deviation of the truncated_normal_initializer for initializing all weight matrices.
+            Standard deviation for weight initialization.
         layer_norm_eps:
-            The epsilon used by the layer normalization layers.
+            Epsilon for layer normalization.
         pairwise_alpha:
             Scaling factor for pairwise bias in the attention mechanism.
         position_embedding_type:
-            Type of position embedding. Choose one of `"absolute"`, `"relative_key"`, `"relative_key_query"`,
+            Position embedding type. Options are `"absolute"`, `"relative_key"`, `"relative_key_query"`,
             `"sinusoidal"`.
-            For positional embeddings use `"absolute"`. For more information on `"relative_key"`, please refer to
-            [Self-Attention with Relative Position Representations (Shaw et al.)](https://arxiv.org/abs/1803.02155).
-            For more information on `"relative_key_query"`, please refer to *Method 4* in [Improve Transformer Models
-            with Better Relative Position Embeddings (Huang et al.)](https://arxiv.org/abs/2009.13658).
+            `"relative_key"` uses [Shaw et al.](https://arxiv.org/abs/1803.02155).
+            `"relative_key_query"` uses [Huang et al., Method 4](https://arxiv.org/abs/2009.13658).
         is_decoder:
-            Whether the model is used as a decoder or not. If `False`, the model is used as an encoder.
+            Whether to use causal self-attention for decoding.
         use_cache:
-            Whether or not the model should return the last key/values attentions (not used by all models). Only
-            relevant if `config.is_decoder=True`.
+            Whether to return the key/value cache in decoder mode.
         head:
-            The configuration of the head.
+            Prediction head configuration.
         lm_head:
-            The configuration of the masked language model head.
+            Masked language modeling head configuration.
         output_attention_biases:
             Whether to return attention bias maps.
         add_cross_attention:
-            Whether to add cross-attention layers when the model is used as a decoder.
+            Whether to add cross-attention in decoder mode.
 
     Examples:
         >>> from multimolecule import ErnieRnaConfig, ErnieRnaModel
-        >>> # Initializing a ERNIE-RNA multimolecule/ernierna style configuration
         >>> configuration = ErnieRnaConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/ernierna style configuration
         >>> model = ErnieRnaModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -121,7 +105,7 @@ class ErnieRnaConfig(PreTrainedConfig):
         pairwise_alpha: float = 0.8,
         is_decoder: bool = False,
         use_cache: bool = True,
-        head: HeadConfig | None = None,
+        head: BaseHeadConfig | None = None,
         lm_head: MaskedLMHeadConfig | None = None,
         output_attention_biases: bool = False,
         add_cross_attention: bool = False,
@@ -145,7 +129,7 @@ class ErnieRnaConfig(PreTrainedConfig):
         self.pairwise_alpha = pairwise_alpha
         self.is_decoder = is_decoder
         self.use_cache = use_cache
-        self.head = HeadConfig(**head) if head is not None else None
+        self.head = BaseHeadConfig(**head) if head is not None else None
         lm_head_kwargs = dict(lm_head or {})
         lm_head_kwargs.setdefault("layer_norm_eps", layer_norm_eps)
         self.lm_head = MaskedLMHeadConfig(**lm_head_kwargs)
@@ -155,22 +139,17 @@ class ErnieRnaConfig(PreTrainedConfig):
 
 class ErnieRnaSecondaryStructureHeadConfig(BaseHeadConfig):
     r"""
-    Configuration class for a prediction head.
+    Configuration for the RNA secondary structure prediction head.
 
     Args:
         num_labels:
-            Number of labels to use in the last layer added to the model, typically for a classification task.
-
-            Head should look for [`Config.num_labels`][multimolecule.PreTrainedConfig] if is `None`.
+            The model predicts one score per nucleotide pair.
         problem_type:
-            Problem type for `XxxForYyyPrediction` models. Can be one of `"binary"`, `"regression"`,
-            `"multiclass"` or `"multilabel"`.
-
-            Head should look for [`Config.problem_type`][multimolecule.PreTrainedConfig] if is `None`.
+            Loss type (`binary`, `regression`, `multiclass` or `multilabel`). Defaults to the model's task type.
         dropout:
-            The dropout ratio for the hidden states.
+            Dropout probability for hidden states.
         kernel_size:
-            Kernel size of the 1D convolutional layers in the head.
+            Kernel size for 2D convolutions on the contact map.
         num_layers:
             Number of convolutional layers in the head.
         num_channels:

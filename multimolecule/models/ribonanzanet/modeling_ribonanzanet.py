@@ -35,7 +35,7 @@ from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import OutputRecorder, PreTrainedModel
+from transformers.modeling_utils import OutputRecorder
 from transformers.processing_utils import Unpack
 from transformers.pytorch_utils import apply_chunking_to_forward
 from transformers.utils import TransformersKwargs
@@ -53,15 +53,11 @@ from multimolecule.modules import (
 )
 
 from ..configuration_utils import HeadConfig
+from ..modeling_utils import PreTrainedModel
 from .configuration_ribonanzanet import RibonanzaNetConfig
 
 
 class RibonanzaNetPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = RibonanzaNetConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -126,55 +122,31 @@ class RibonanzaNetModel(RibonanzaNetPreTrainedModel):
     @capture_outputs
     def forward(
         self,
-        input_ids: Tensor | NestedTensor,
+        input_ids: Tensor | NestedTensor | None = None,
         attention_mask: Tensor | None = None,
         inputs_embeds: Tensor | NestedTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | RibonanzaNetModelOutputWithPooling:
         if isinstance(input_ids, NestedTensor):
             input_ids, attention_mask = input_ids.tensor, input_ids.mask
-        if input_ids is not None and inputs_embeds is not None:
-            raise ValueError("You cannot specify both input_ids and inputs_embeds at the same time")
-        if inputs_embeds is not None and isinstance(inputs_embeds, NestedTensor):
+        if (input_ids is None) == (inputs_embeds is None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        if isinstance(inputs_embeds, NestedTensor):
             raise TypeError("RibonanzaNetModel does not support NestedTensor inputs_embeds")
-        if input_ids is not None:
-            self.warn_if_padding_and_no_attention_mask(input_ids, attention_mask)
-            input_shape = input_ids.size()
-        elif inputs_embeds is not None:
-            input_shape = inputs_embeds.size()[:-1]
-        else:
-            raise ValueError("You have to specify either input_ids or inputs_embeds")
-
-        batch_size, seq_length = input_shape
-        device = input_ids.device if input_ids is not None else inputs_embeds.device  # type: ignore[union-attr]
-
+        embedding_output = self.embeddings(input_ids=input_ids, inputs_embeds=inputs_embeds)
+        input_shape = embedding_output.shape[:2]
         if attention_mask is None:
             attention_mask = (
                 input_ids.ne(self.pad_token_id)
-                if self.pad_token_id is not None
-                else torch.ones(((batch_size, seq_length)), device=device)
+                if input_ids is not None and self.pad_token_id is not None
+                else embedding_output.new_ones(input_shape)
             )
-        else:
-            # Must make a clone here because the attention mask might be reused in other modules
-            # and we need to process it to mimic the behavior of the original implementation.
-            # See more in https://github.com/Shujun-He/RibonanzaNet/issues/4
-            attention_mask = attention_mask.clone()
-        attention_mask = attention_mask.to(self.dtype)
-
-        # We can provide a self-attention mask of dimensions [batch_size, from_seq_length, to_seq_length]
-        # ourselves in which case we just need to make it broadcastable to all heads.
-        extended_attention_mask: Tensor = self.get_extended_attention_mask(attention_mask, input_shape)
-        attention_mask = attention_mask.unsqueeze(-1)
-
-        # attention_probs has shape bsz x n_heads x N x N
-
-        embedding_output = self.embeddings(
-            input_ids=input_ids,
-            inputs_embeds=inputs_embeds,
-        )
+        # The original attention code sets padding to -1 in place for subsequent convolutions.
+        attention_mask = attention_mask.to(dtype=self.dtype, copy=not self.fix_attention_mask)
+        extended_attention_mask = self.get_extended_attention_mask(attention_mask, input_shape)
         encoder_outputs = self.encoder(
             embedding_output,
-            attention_mask=attention_mask,
+            attention_mask=attention_mask.unsqueeze(-1),
             extended_attention_mask=extended_attention_mask,
             **kwargs,
         )
@@ -238,8 +210,8 @@ class RibonanzaNetForSequencePrediction(RibonanzaNetPreTrainedModel):
         >>> output = model(**input, labels=torch.tensor([[1]]))
         >>> output["logits"].shape
         torch.Size([1, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RibonanzaNetConfig):
@@ -254,7 +226,7 @@ class RibonanzaNetForSequencePrediction(RibonanzaNetPreTrainedModel):
     @can_return_tuple
     def forward(
         self,
-        input_ids: Tensor | NestedTensor,
+        input_ids: Tensor | NestedTensor | None = None,
         attention_mask: Tensor | None = None,
         inputs_embeds: Tensor | NestedTensor | None = None,
         labels: Tensor | None = None,
@@ -292,8 +264,8 @@ class RibonanzaNetForTokenPrediction(RibonanzaNetPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 5)))
         >>> output["logits"].shape
         torch.Size([1, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RibonanzaNetConfig):
@@ -346,8 +318,8 @@ class RibonanzaNetForContactPrediction(RibonanzaNetPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 5, 5)))
         >>> output["logits"].shape
         torch.Size([1, 5, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RibonanzaNetConfig):
@@ -370,9 +342,6 @@ class RibonanzaNetForContactPrediction(RibonanzaNetPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | RibonanzaNetContactPredictorOutput:
         if self.require_attentions:
-            output_attentions = kwargs.get("output_attentions", self.config.output_attentions)
-            if output_attentions is False:
-                warn("output_attentions must be True since prediction head requires attentions.")
             kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
@@ -456,8 +425,8 @@ class RibonanzaNetForSecondaryStructurePrediction(RibonanzaNetForPreTraining):
         >>> output = model(**input, labels_ss=torch.randint(2, (1, 5, 5)))
         >>> output["logits_ss"].shape
         torch.Size([1, 5, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<MeanBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RibonanzaNetConfig):
@@ -479,9 +448,8 @@ class RibonanzaNetForSecondaryStructurePrediction(RibonanzaNetForPreTraining):
         labels_dms: Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | RibonanzaNetForSecondaryStructurePredictorOutput:
-        output_pairwise_states = kwargs.get("output_pairwise_states", self.config.output_pairwise_states)
-        if not output_pairwise_states:
-            warn("output_pairwise_states must be True since prediction head requires pairwise states.")
+        if kwargs.get("output_pairwise_states") is False:
+            warn("The pairing head requires pairwise states, overriding output_pairwise_states=False.", stacklevel=1)
         kwargs["output_pairwise_states"] = True
         outputs = self.model(
             input_ids,
@@ -529,8 +497,8 @@ class RibonanzaNetForDegradationPrediction(RibonanzaNetPreTrainedModel):
         >>> output = model(**input, labels_reactivity=torch.randn(1, 5))
         >>> output["logits_reactivity"].shape
         torch.Size([1, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<MeanBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RibonanzaNetConfig):
@@ -615,9 +583,11 @@ class RibonanzaNetForSequenceDropoutPrediction(RibonanzaNetPreTrainedModel):
         >>> model = RibonanzaNetForSequenceDropoutPrediction(config)
         >>> tokenizer = RnaTokenizer.from_pretrained("multimolecule/rna")
         >>> input = tokenizer("ACGUN", return_tensors="pt")
-        >>> output = model(**input, labels_reactivity=torch.randn(1, 5))
+        >>> output = model(**input, labels_2a3=torch.randn(1, 1))
         >>> output["logits_2a3"].shape
         torch.Size([1, 1])
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: RibonanzaNetConfig):
@@ -756,16 +726,11 @@ class RibonanzaNetEncoder(nn.Module):
         **kwargs: Unpack[TransformersKwargs],
     ) -> RibonanzaNetModelOutput:
         pairwise_states = self.pairwise_embeddings(hidden_states)
-        attention_mask_ = attention_mask.clone() if attention_mask is not None else None
-
         for i, layer_module in enumerate(self.layer):
-            # applies attention_mask for convolution
             if attention_mask is not None:
-                if not self.fix_attention_mask:
-                    attention_mask = (
-                        (attention_mask_ == 1).to(dtype=hidden_states.dtype) if i == 0 else attention_mask_.clone()  # type: ignore[union-attr] # noqa: E501
-                    )
-                hidden_states = hidden_states * attention_mask
+                # The original first convolution zeros padding before switching to the signed mask.
+                conv_mask = attention_mask == 1 if i == 0 and not self.fix_attention_mask else attention_mask
+                hidden_states = hidden_states * conv_mask
 
             layer_outputs = layer_module(hidden_states, pairwise_states, extended_attention_mask, **kwargs)
             hidden_states, pairwise_states = layer_outputs[:2]
@@ -1107,12 +1072,6 @@ class RibonanzaNetPairwiseAttention(nn.Module):
 class RibonanzaNetPairwiseTriangleAttention(nn.Module):
     def __init__(self, config: RibonanzaNetConfig, axis: str = "row"):
         super().__init__()
-        if config.pairwise_size % config.pairwise_num_attention_heads != 0:
-            raise ValueError(
-                f"The pairwise_size ({config.pairwise_size}) is not a multiple of the number of attention "
-                f"heads ({config.pairwise_num_attention_heads})"
-            )
-
         if axis not in {"row", "col"}:
             raise ValueError(f"axis should be either row or col, but got {axis}")
 
@@ -1141,16 +1100,7 @@ class RibonanzaNetPairwiseTriangleAttention(nn.Module):
         output_attentions: bool = False,
     ):
         """
-        how to do masking
-        for row tri attention:
-        attention matrix is brijh, where b is batch, r is row, h is head
-        so mask should be b()ijh, i.e. take self attention mask and unsqueeze(1,-1)
-        add negative inf to matrix before softmax
-
-        for col tri attention
-        attention matrix is bijlh, so take self attention mask and unsqueeze(3,-1)
-
-        take attention_mask and spawn pairwise mask, and unsqueeze accordingly
+        Apply triangular attention along rows or columns of the pairwise representation.
         """
         pairwise_states = self.layer_norm(pairwise_states)
 
@@ -1302,23 +1252,16 @@ class RibonanzaNetAxisDropout(nn.Dropout):
         Raises:
             ValueError: If a dimension in batch_dim is invalid for the input tensor.
         """
-        # If we are not in training mode or if p == 0, do nothing.
         if not self.training or self.p == 0:
             return x
 
-        # Validate the requested batch dimensions.
+        shape = list(x.shape)
         for dim in self.batch_dim:
             if dim >= x.ndim or dim < -x.ndim:
                 raise ValueError(f"Invalid batch_dim {dim} for tensor of rank {x.ndim}")
-
-        # Shape for the broadcasted dropout mask.
-        shape = [1 if i in self.batch_dim else s for i, s in enumerate(x.shape)]
-        mask = torch.ones(shape, device=x.device, dtype=x.dtype)
-
-        # Use native F.dropout on the mask for consistent scaling and randomness.
-        mask = F.dropout(mask, p=self.p, training=self.training, inplace=self.inplace)
-
-        return x * mask
+            shape[dim] = 1
+        mask = F.dropout(x.new_ones(shape), p=self.p, inplace=True)
+        return x.mul_(mask) if self.inplace else x * mask
 
 
 class RibonanzaNetSecondaryStructurePredictionHead(BasePredictionHead):
@@ -1365,9 +1308,7 @@ class RibonanzaNetSecondaryStructurePredictionHead(BasePredictionHead):
         output = self.dropout(pairwise_state)
         output = self.decoder(output)
 
-        if labels is not None:
-            return HeadOutput(output, self.criterion(output, labels))
-        return HeadOutput(output)
+        return self._output(output, labels)
 
 
 class RibonanzaNetSequenceDropoutPredictionHead(BasePredictionHead):
@@ -1400,9 +1341,7 @@ class RibonanzaNetSequenceDropoutPredictionHead(BasePredictionHead):
         output = self.dropout(output)
         output = self.decoder(output).mean(dim=1).exp()
 
-        if labels is not None:
-            return HeadOutput(output, self.criterion(output, labels))
-        return HeadOutput(output)
+        return self._output(output, labels)
 
 
 @dataclass

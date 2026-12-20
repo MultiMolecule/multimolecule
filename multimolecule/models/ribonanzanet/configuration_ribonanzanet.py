@@ -27,29 +27,21 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig, validate_attenti
 
 class RibonanzaNetConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`RibonanzaNetModel`][multimolecule.models.RibonanzaNetModel].
-    It is used to instantiate a RibonanzaNet model according to the specified arguments, defining the model
-    architecture.
-    Instantiating a configuration with the defaults will yield a similar configuration to that of the RibonanzaNet
-    [Shujun-He/RibonanzaNet](https://github.com/Shujun-He/RibonanzaNet) architecture.
+    Configuration for [`RibonanzaNetModel`][multimolecule.models.RibonanzaNetModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the RibonanzaNet [Shujun-He/RibonanzaNet](https://github.com/Shujun-He/RibonanzaNet) architecture.
 
     Args:
         vocab_size:
-            Vocabulary size of the RibonanzaNet model. Defines the number of different tokens that can be represented by
-            the `input_ids` passed when calling [`RibonanzaNetModel`].
+            Number of tokens in the vocabulary.
         hidden_size:
-            Dimensionality of the encoder layers and the pooler layer.
+            Hidden dimension of the encoder and pooler.
         num_hidden_layers:
-            Number of hidden layers in the Transformer encoder.
+            Number of Transformer layers.
         num_attention_heads:
-            Number of attention heads for each attention layer in the Transformer encoder.
+            Number of attention heads per layer.
         intermediate_size:
-            Dimensionality of the "intermediate" (often named feed-forward) layer in the Transformer encoder.
+            Hidden dimension of the feed-forward network.
         pairwise_size:
             Dimensionality of the pairwise representation.
         pairwise_attention_size:
@@ -63,36 +55,32 @@ class RibonanzaNetConfig(PreTrainedConfig):
         use_triangular_attention:
             Whether to use triangular attention for pairwise representations.
         hidden_act:
-            The non-linear activation function (function or string) in the encoder and pooler. If string, `"gelu"`,
-            `"relu"`, `"silu"` and `"gelu_new"` are supported.
+            Activation function or name, such as `"gelu"`, `"relu"`, `"silu"` or `"gelu_new"`.
         pairwise_hidden_act:
             The non-linear activation function used in the pairwise network.
         hidden_dropout:
-            The dropout probability for all fully connected layers in the embeddings, encoder, and pooler.
+            Dropout probability for hidden states.
         attention_dropout:
-            The dropout ratio for the attention probabilities.
+            Dropout probability for attention weights.
         output_pairwise_states:
             Whether to return pairwise states from the encoder.
         initializer_range:
-            The standard deviation of the truncated_normal_initializer for initializing all weight matrices.
+            Standard deviation for weight initialization.
         layer_norm_eps:
-            The epsilon used by the layer normalization layers.
+            Epsilon for layer normalization.
         head:
-            The configuration of the head.
+            Prediction head configuration.
         fix_attention_mask:
-            Whether to apply compatibility fixes to the attention mask behavior.
+            Use an additive mask to exclude padding before softmax.
         fix_attention_residual:
-            Whether to apply compatibility fixes to attention residual connections.
+            Apply the attention residual and layer normalization once instead of twice.
         fix_pairwise_dropout:
-            Whether to apply compatibility fixes to pairwise dropout behavior.
+            Share dropout masks across rows for outgoing updates and columns for incoming updates.
 
     Examples:
         >>> from multimolecule import RibonanzaNetConfig, RibonanzaNetModel
-        >>> # Initializing a RibonanzaNet multimolecule/ribonanzanet style configuration
         >>> configuration = RibonanzaNetConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/ribonanzanet style configuration
         >>> model = RibonanzaNetModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -128,7 +116,8 @@ class RibonanzaNetConfig(PreTrainedConfig):
         kwargs.setdefault("tie_word_embeddings", False)
         super().__init__(**kwargs)
         validate_attention_dimensions(hidden_size, num_attention_heads)
-        validate_attention_dimensions(pairwise_size, pairwise_num_attention_heads)
+        if use_triangular_attention:
+            validate_attention_dimensions(pairwise_size, pairwise_num_attention_heads)
         self.vocab_size = vocab_size
         self.type_vocab_size = 2
         self.hidden_size = hidden_size
