@@ -26,8 +26,7 @@
 # <https://multimolecule.danling.org/about/license-faq>.
 
 
-import math
-
+import pytest
 import torch
 
 from multimolecule.modules.embeddings.sinusoidal import SinusoidalEmbedding
@@ -36,84 +35,44 @@ from multimolecule.modules.embeddings.sinusoidal import SinusoidalEmbedding
 class TestSinusoidalEmbedding:
     """Unit tests for SinusoidalEmbedding class."""
 
-    def test_initialization(self):
-        """Test basic SinusoidalEmbedding initialization."""
-        num_embeddings = 128
-        embedding_dim = 64
-        padding_idx = None
-
-        sinusoidal_emb = SinusoidalEmbedding(num_embeddings, embedding_dim, padding_idx)
-
-        assert sinusoidal_emb.num_embeddings == num_embeddings
-        assert sinusoidal_emb.embedding_dim == embedding_dim
-        assert sinusoidal_emb.padding_idx == padding_idx
-        assert sinusoidal_emb.bias == 1
-        assert sinusoidal_emb.weight.shape == (num_embeddings, embedding_dim)
-        assert sinusoidal_emb.weight.requires_grad is False
-        assert "weight" in sinusoidal_emb._buffers
-        assert not sinusoidal_emb.state_dict()
-
     def test_forward_no_padding(self):
-        num_embeddings = 128
-        embedding_dim = 64
+        embedding = SinusoidalEmbedding(128, 6)
+        input_ids = torch.tensor([[1, 2, 3], [6, 7, 8]])
+        output = embedding(input_ids)
+        angles = torch.tensor([[1.0], [2.0], [3.0]]) * torch.tensor([1.0, 0.01, 0.0001])
+        torch.testing.assert_close(output, torch.cat((angles.sin(), angles.cos()), dim=-1))
+        assert torch.equal(output, embedding(input_ids))
+        assert not output.requires_grad
+        assert not embedding.state_dict()
 
-        sinusoidal_emb = SinusoidalEmbedding(num_embeddings, embedding_dim)
-
-        input_ids = torch.tensor([[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]])
-        batch_size, seq_length = input_ids.shape
-
-        embeddings = sinusoidal_emb(input_ids)
-        assert embeddings.shape == (seq_length, embedding_dim)
-
-        embeddings2 = sinusoidal_emb(input_ids)
-        assert torch.equal(embeddings, embeddings2)
-
-    def test_forward_with_padding(self):
-        num_embeddings = 50
-        embedding_dim = 32
-        padding_idx = 0
-
-        sinusoidal_emb = SinusoidalEmbedding(num_embeddings, embedding_dim, padding_idx)
-
-        padding_embedding = sinusoidal_emb.weight[padding_idx]
-        assert torch.allclose(padding_embedding, torch.zeros(embedding_dim))
-
-        input_ids = torch.tensor([[1, 2, 0, 0], [3, 4, 5, 0]])
-        embeddings = sinusoidal_emb(input_ids)
-
-        batch_size, seq_length = input_ids.shape
-        assert embeddings.shape == (batch_size, seq_length, embedding_dim)
-
-        position_ids = sinusoidal_emb.get_position_ids(input_ids, padding_idx) + sinusoidal_emb.bias
-
-        non_padding_positions = input_ids != padding_idx
-        for i, j in torch.nonzero(non_padding_positions, as_tuple=False):
-            assert position_ids[i, j] > padding_idx
+    @pytest.mark.parametrize("bias", [0, 1])
+    def test_forward_with_padding(self, bias):
+        embedding = SinusoidalEmbedding(50, 32, padding_idx=0, bias=bias)
+        input_ids = torch.tensor([[1, 0, 2, 0], [3, 4, 5, 0]])
+        output = embedding(input_ids)
+        assert output.shape == (2, 4, 32)
+        expected = SinusoidalEmbedding(50, 32, bias=1 + bias)(torch.tensor([[3, 4, 5]]))
+        torch.testing.assert_close(output[0, [0, 2]], expected[:2])
+        torch.testing.assert_close(output[1, :3], expected)
+        if bias == 0:
+            assert torch.count_nonzero(output[input_ids == 0]) == 0
 
     def test_auto_extend(self):
-        num_embeddings = 10
-        embedding_dim = 16
+        embedding = SinusoidalEmbedding(10, 16)
+        input_ids = torch.arange(15).unsqueeze(0)
+        prefix = embedding(input_ids[:, :5])
+        output = embedding(input_ids)
+        torch.testing.assert_close(output, SinusoidalEmbedding(20, 16)(input_ids))
+        torch.testing.assert_close(output[:5], prefix)
+        assert not embedding.state_dict()
 
-        sinusoidal_emb = SinusoidalEmbedding(num_embeddings, embedding_dim)
-
-        long_input_ids = torch.arange(15).unsqueeze(0)  # sequence length 15 > 10
-
-        embeddings = sinusoidal_emb(long_input_ids)
-
-        assert sinusoidal_emb.weight.shape[0] >= 15 + sinusoidal_emb.bias + 1
-        assert embeddings.shape == (15, embedding_dim)
-
-    def test_different_bias_values(self):
-        num_embeddings = 50
-        embedding_dim = 32
-
-        for bias in [0, 1, 2, 5]:
-            sinusoidal_emb = SinusoidalEmbedding(num_embeddings, embedding_dim, bias=bias)
-            assert sinusoidal_emb.bias == bias
-
-            input_ids = torch.tensor([[1, 2, 3]])
-            embeddings = sinusoidal_emb(input_ids)
-            assert embeddings.shape == (3, embedding_dim)
+    @pytest.mark.parametrize("bias", [0, 1, 2, 5])
+    def test_position_bias(self, bias):
+        embedding = SinusoidalEmbedding(50, 32, bias=bias)
+        output = embedding(torch.tensor([[1, 2, 3]]))
+        positions = torch.arange(bias, bias + 3, dtype=torch.float32)
+        torch.testing.assert_close(output[:, 0], positions.sin())
+        torch.testing.assert_close(output[:, 16], positions.cos())
 
     def test_update_weight(self):
         num_embeddings = 10
@@ -129,26 +88,18 @@ class TestSinusoidalEmbedding:
 
         assert torch.allclose(sinusoidal_emb.weight[:num_embeddings], original_weight)
 
-    def test_get_embedding(self):
-        num_embeddings = 20
-        embedding_dim = 8
+    @pytest.mark.parametrize("dim", [7, 8])
+    def test_get_embedding(self, dim):
+        output = SinusoidalEmbedding.get_embedding(20, dim)
+        assert output.shape == (20, dim)
+        assert not output.requires_grad
 
-        embeddings = SinusoidalEmbedding.get_embedding(num_embeddings, embedding_dim)
-        assert embeddings.shape == (num_embeddings, embedding_dim)
-        assert embeddings.requires_grad is False
-
-    def test_get_embedding_with_padding(self):
-        num_embeddings = 20
-        embedding_dim = 8
-        padding_idx = 0
-
-        embeddings_padded = SinusoidalEmbedding.get_embedding(num_embeddings, embedding_dim, padding_idx)
-        assert torch.allclose(embeddings_padded[padding_idx], torch.zeros(embedding_dim))
-
-    def test_get_embedding_odd_dimension(self):
-        odd_dim = 7
-        embeddings_odd = SinusoidalEmbedding.get_embedding(10, odd_dim)
-        assert embeddings_odd.shape == (10, odd_dim)
+    @pytest.mark.parametrize("padding_idx", [0, 3])
+    def test_padding_preservation(self, padding_idx):
+        short = SinusoidalEmbedding.get_embedding(20, 16, padding_idx)
+        long = SinusoidalEmbedding.get_embedding(40, 16, padding_idx)
+        assert torch.count_nonzero(short[padding_idx]) == 0
+        torch.testing.assert_close(long[:20], short)
 
     def test_get_position_ids_no_padding(self):
         tensor = torch.ones(2, 5)
@@ -168,64 +119,17 @@ class TestSinusoidalEmbedding:
         assert torch.equal(position_ids_padded[1], expected_second)
 
     def test_sinusoidal_pattern(self):
-        num_embeddings = 100
-        embedding_dim = 64
+        output = SinusoidalEmbedding.get_embedding(100, 64)
+        angles = 10 * torch.logspace(0, -4, 32)
+        torch.testing.assert_close(output[10, :32], angles.sin(), atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(output[10, 32:], angles.cos(), atol=1e-6, rtol=1e-5)
 
-        embeddings = SinusoidalEmbedding.get_embedding(num_embeddings, embedding_dim)
-
-        pos = 10
-        half_dim = embedding_dim // 2
-
-        for dim in range(0, min(half_dim, 4)):
-            emb_factor = math.exp(dim * -(math.log(10000) / (half_dim - 1)))
-            angle = pos * emb_factor
-
-            expected_sin = math.sin(angle)
-            expected_cos = math.cos(angle)
-
-            assert torch.allclose(embeddings[pos, dim], torch.tensor(expected_sin), atol=1e-6)
-            assert torch.allclose(embeddings[pos, dim + half_dim], torch.tensor(expected_cos), atol=1e-6)
-
-    def test_embedding_properties(self):
-        num_embeddings = 50
-        embedding_dim = 32
-
-        embeddings = SinusoidalEmbedding.get_embedding(num_embeddings, embedding_dim)
-
-        assert torch.all(embeddings >= -1.1)
-        assert torch.all(embeddings <= 1.1)
-
-        assert not torch.allclose(embeddings[0], embeddings[1])
-        assert not torch.allclose(embeddings[5], embeddings[10])
-
-    def test_padding_preservation(self):
-        num_embeddings = 20
-        embedding_dim = 16
-        padding_idx = 3
-
-        embeddings1 = SinusoidalEmbedding.get_embedding(num_embeddings, embedding_dim, padding_idx)
-        embeddings2 = SinusoidalEmbedding.get_embedding(num_embeddings * 2, embedding_dim, padding_idx)
-
-        assert torch.allclose(embeddings1[padding_idx], torch.zeros(embedding_dim))
-        assert torch.allclose(embeddings2[padding_idx], torch.zeros(embedding_dim))
-
-        for i in range(num_embeddings):
-            if i != padding_idx:
-                assert torch.allclose(embeddings1[i], embeddings2[i])
-
-    def test_float16(self):
-        num_embeddings = 128
-        embedding_dim = 8
-        sinusodial_emb_fp32 = SinusoidalEmbedding(num_embeddings, embedding_dim, dtype=torch.float32)
-        sinusodial_emb_fp16 = SinusoidalEmbedding(num_embeddings, embedding_dim, dtype=torch.float16)
-
-        input_ids = torch.tensor([[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]])
-
-        embeddings_fp16 = sinusodial_emb_fp16(input_ids)
-        embeddings_fp32 = sinusodial_emb_fp32(input_ids)
-
-        assert embeddings_fp16.dtype == torch.float16
-        assert torch.allclose(embeddings_fp16.float(), embeddings_fp32, atol=1e-4, rtol=1e-2)
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_precision(self, dtype):
+        ids = torch.ones(1, 512, dtype=torch.long)
+        expected = SinusoidalEmbedding(512, 8)(ids)
+        actual = SinusoidalEmbedding(512, 8, dtype=dtype)(ids)
+        torch.testing.assert_close(actual, expected.to(dtype))
 
     def test_materializes_after_meta_init(self):
         with torch.device("meta"):
@@ -234,7 +138,11 @@ class TestSinusoidalEmbedding:
 
         input_ids = torch.ones(1, 4, dtype=torch.long)
         embeddings = sinusoidal_emb(input_ids)
-        expected = SinusoidalEmbedding.get_embedding(16, 8)
+        torch.testing.assert_close(embeddings, SinusoidalEmbedding(16, 8)(input_ids))
 
-        assert torch.equal(sinusoidal_emb.weight, expected)
-        assert torch.equal(embeddings, expected[1:5])
+
+def test_single_frequency():
+    positions = torch.tensor([0.0, 1.0, 2.0])
+    embedding = SinusoidalEmbedding(3, 2, bias=0)
+    actual = embedding(torch.tensor([[1, 2, 3]]))
+    torch.testing.assert_close(actual, torch.stack((positions.sin(), positions.cos()), dim=-1))

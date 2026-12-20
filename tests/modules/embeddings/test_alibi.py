@@ -33,6 +33,6 @@ class TestALiBi:
             alibi = ALiBi(4)
         alibi.to_empty(device="cpu")
 
-        expected = torch.tensor(ALiBi.get_slopes(4))
+        expected = torch.tensor([1 / 4, 1 / 16, 1 / 64, 1 / 256])
 
         assert torch.equal(alibi.slopes, expected)

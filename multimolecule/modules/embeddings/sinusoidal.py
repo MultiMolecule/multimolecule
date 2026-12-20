@@ -38,15 +38,8 @@ class SinusoidalEmbedding(nn.Embedding):
     r"""
     Sinusoidal positional embeddings for inputs with any length.
 
-    Note: **Freezing**
-        The embeddings are frozen and cannot be trained.
-        They will not be saved in the model's state_dict.
-
-    Tip: **Padding Idx**
-        Padding symbols are ignored if the padding_idx is specified.
-
-    Success: **Sequence Length**
-        These embeddings get automatically extended in forward if more positions is needed.
+    The fixed embeddings are extended in `forward` when needed and are not saved in the
+    model state dict. When `padding_idx` is set, padding symbols are ignored.
 
     Args:
         num_embeddings: The number of embeddings to use.
@@ -122,14 +115,17 @@ class SinusoidalEmbedding(nn.Embedding):
         if device is None:
             device = get_default_device()
         half_dim = embedding_dim // 2
-        emb = torch.exp(torch.arange(half_dim, device=device, dtype=dtype) * -(math.log(10000) / (half_dim - 1)))
-        emb = torch.arange(num_embeddings, device=device, dtype=dtype).unsqueeze(1) * emb.unsqueeze(0)
+        # Low-precision arange can assign adjacent positions the same angle.
+        compute_dtype = torch.promote_types(dtype, torch.float32)
+        frequencies = torch.arange(half_dim, device=device, dtype=compute_dtype)
+        emb = torch.exp(frequencies * -(math.log(10000) / max(half_dim - 1, 1)))
+        emb = torch.arange(num_embeddings, device=device, dtype=compute_dtype).unsqueeze(1) * emb.unsqueeze(0)
         emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=1).view(num_embeddings, -1)
         if embedding_dim % 2 == 1:
-            emb = torch.cat([emb, torch.zeros(num_embeddings, 1, dtype=dtype, device=device)], dim=1)
+            emb = torch.cat([emb, emb.new_zeros(num_embeddings, 1)], dim=1)
         if padding_idx is not None:
             emb[padding_idx, :] = 0
-        return emb.detach()
+        return emb.to(dtype)
 
     @staticmethod
     def get_position_ids(tensor: Tensor, padding_idx: int | None = None):

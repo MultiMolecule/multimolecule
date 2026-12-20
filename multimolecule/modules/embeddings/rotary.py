@@ -41,12 +41,7 @@ class RotaryEmbedding(nn.Module):
     Query and keys are transformed by rotation
     matrices which depend on their relative positions.
 
-    Tip: **Cache**
-        The inverse frequency buffer is cached and updated only when the sequence length changes or the device changes.
-
-    Success: **Sequence Length**
-        Rotary Embedding is irrespective of the sequence length and can be used for any sequence length.
-        Use the `scale` parameter to extend context length beyond training (e.g., scale=2.0 doubles effective context).
+    The `scale` parameter extends the effective context length (for example, `scale=2.0` doubles it).
 
     Example:
         >>> embedding = RotaryEmbedding(embedding_dim=64)
@@ -164,16 +159,18 @@ class RotaryEmbedding(nn.Module):
             or self._cos_cached.dtype != x.dtype
         )
         if needs_update:
-            self._seq_len_cached = seq_length
-            t = torch.arange(seq_length, device=x.device, dtype=self.inv_freq.dtype)
-            # Apply scaling: divide frequencies by scale to extend context length
-            freqs = torch.outer(t, self.inv_freq) / self.scale
-            if self.interleaved:
-                emb = freqs.repeat_interleave(2, dim=-1).to(x.device)
-            else:
-                emb = torch.cat((freqs, freqs), dim=-1).to(x.device)
-            self._cos_cached = emb.cos().to(dtype=x.dtype)[None, None, :, :]
-            self._sin_cached = emb.sin().to(dtype=x.dtype)[None, None, :, :]
+            # A later training step may need to save these tables for backward.
+            with torch.inference_mode(False):
+                self._seq_len_cached = seq_length
+                t = torch.arange(seq_length, device=x.device, dtype=self.inv_freq.dtype)
+                # Apply scaling: divide frequencies by scale to extend context length
+                freqs = torch.outer(t, self.inv_freq) / self.scale
+                if self.interleaved:
+                    emb = freqs.repeat_interleave(2, dim=-1)
+                else:
+                    emb = torch.cat((freqs, freqs), dim=-1)
+                self._cos_cached = emb.cos().to(dtype=x.dtype)[None, None, :, :]
+                self._sin_cached = emb.sin().to(dtype=x.dtype)[None, None, :, :]
         # At this point, _cos_cached and _sin_cached are guaranteed to be Tensor
         assert self._cos_cached is not None and self._sin_cached is not None
         return self._cos_cached, self._sin_cached
