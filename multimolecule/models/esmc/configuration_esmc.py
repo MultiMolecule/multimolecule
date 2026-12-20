@@ -29,10 +29,9 @@ from ..configuration_utils import HeadConfig, MaskedLMHeadConfig, PreTrainedConf
 
 class EsmCConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of an
-    [`EsmCModel`][multimolecule.models.EsmCModel]. It is used to instantiate an ESMC model according to the specified
-    arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a similar
-    configuration to Biohub's [biohub/ESMC-300M](https://huggingface.co/biohub/ESMC-300M) architecture after conversion
+    Configuration for [`EsmCModel`][multimolecule.models.EsmCModel].
+
+    Defaults follow Biohub's [biohub/ESMC-300M](https://huggingface.co/biohub/ESMC-300M) architecture after conversion
     to the MultiMolecule protein vocabulary.
 
     Args:
@@ -42,7 +41,7 @@ class EsmCConfig(PreTrainedConfig):
         hidden_size:
             Dimensionality of the encoder layers.
         num_hidden_layers:
-            Number of hidden layers in the Transformer encoder.
+            Number of Transformer layers.
         num_attention_heads:
             Number of attention heads for each attention layer.
         intermediate_size:
@@ -78,7 +77,7 @@ class EsmCConfig(PreTrainedConfig):
         head:
             The configuration of the downstream prediction heads.
         lm_head:
-            The configuration of the masked language model head.
+            Masked language modeling head configuration.
     """
 
     model_type = "esmc"

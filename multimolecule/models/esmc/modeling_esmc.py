@@ -23,19 +23,19 @@
 from __future__ import annotations
 
 from typing import Any
-from warnings import warn
 
+import torch
 from danling import NestedTensor
 from torch import Tensor, nn
 from torch.nn import functional as F
-from transformers.masking_utils import create_bidirectional_mask
+from transformers.masking_utils import create_bidirectional_mask, packed_sequence_mask_function
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
     BaseModelOutputWithPoolingAndCrossAttentions,
     MaskedLMOutput,
 )
-from transformers.modeling_utils import OutputRecorder, PreTrainedModel
+from transformers.modeling_utils import OutputRecorder
 from transformers.processing_utils import Unpack
 from transformers.pytorch_utils import apply_chunking_to_forward
 from transformers.utils import TransformersKwargs
@@ -52,15 +52,11 @@ from multimolecule.modules import (
 )
 
 from ..modeling_outputs import ContactPredictorOutput, SequencePredictorOutput, TokenPredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_esmc import EsmCConfig
 
 
 class EsmCPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = EsmCConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -128,8 +124,25 @@ class EsmCModel(EsmCPreTrainedModel):
 
         embedding_output = self.embeddings(input_ids=input_ids, inputs_embeds=inputs_embeds)
 
+        if isinstance(attention_mask, NestedTensor):
+            attention_mask = attention_mask.tensor
+        if attention_mask is not None and attention_mask.ndim == 2:
+            attention_mask = attention_mask.expand(embedding_output.shape[:2])
         if sequence_id is not None:
-            attn_mask = (sequence_id.unsqueeze(-1) == sequence_id.unsqueeze(-2)).unsqueeze(1)
+            # transformers' flash mask builder drops mask functions, so sequence_id would be ignored silently.
+            if "flash" in (self.config._attn_implementation or ""):
+                raise ValueError(f"sequence_id is not supported with {self.config._attn_implementation}.")
+            if attention_mask is not None and attention_mask.ndim == 4:
+                same_sequence = sequence_id[:, None, :, None] == sequence_id[:, None, None, :]
+                fill = False if attention_mask.dtype == torch.bool else float("-inf")
+                attn_mask = attention_mask.masked_fill(~same_sequence, fill)
+            else:
+                attn_mask = create_bidirectional_mask(
+                    config=self.config,
+                    inputs_embeds=embedding_output,
+                    attention_mask=attention_mask,
+                    and_mask_function=packed_sequence_mask_function(sequence_id.expand(embedding_output.shape[:2])),
+                )
         elif isinstance(embedding_output, NestedTensor) and attention_mask is None:
             attn_mask = None
         else:
@@ -163,8 +176,8 @@ class EsmCForSequencePrediction(EsmCPreTrainedModel):
         >>> output = model(**input, labels=torch.tensor([[1]]))
         >>> output["logits"].shape
         torch.Size([1, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: EsmCConfig):
@@ -216,8 +229,8 @@ class EsmCForTokenPrediction(EsmCPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 9)))
         >>> output["logits"].shape
         torch.Size([1, 9, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: EsmCConfig):
@@ -269,8 +282,8 @@ class EsmCForContactPrediction(EsmCPreTrainedModel):
         >>> output = model(**input, labels=torch.randint(2, (1, 9, 9)))
         >>> output["logits"].shape
         torch.Size([1, 9, 9, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<BinaryCrossEntropyWithLogitsBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: EsmCConfig):
@@ -293,9 +306,6 @@ class EsmCForContactPrediction(EsmCPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, ...] | ContactPredictorOutput:
         if self.require_attentions:
-            output_attentions = kwargs.get("output_attentions", self.config.output_attentions)
-            if output_attentions is False:
-                warn("output_attentions must be True since prediction head requires attentions.")
             kwargs["output_attentions"] = True
         outputs = self.model(
             input_ids,
@@ -328,15 +338,13 @@ class EsmCForMaskedLM(EsmCPreTrainedModel):
         >>> output = model(**input, labels=input["input_ids"])
         >>> output["logits"].shape
         torch.Size([1, 11, 37])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<NllLossBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     # ESMC does not tie input and output embeddings. Only the decoder bias alias
     # follows the Transformers convention used by ``MaskedLMHead``.
-    _tied_weights_keys = {
-        "lm_head.decoder.bias": "lm_head.bias",
-    }
+    _tied_weights_keys = {"lm_head.decoder.weight": "model.embeddings.word_embeddings.weight"}
 
     def __init__(self, config: EsmCConfig):
         super().__init__(config)
@@ -345,12 +353,6 @@ class EsmCForMaskedLM(EsmCPreTrainedModel):
 
         # Initialize weights and apply final processing
         self.post_init()
-
-    def get_expanded_tied_weights_keys(self, all_submodels: bool = False) -> dict:
-        tied_weights = super().get_expanded_tied_weights_keys(all_submodels=all_submodels)
-        if all_submodels:
-            return tied_weights
-        return tied_weights | self._tied_weights_keys
 
     def get_output_embeddings(self):
         return self.lm_head.decoder
@@ -548,16 +550,12 @@ class EsmCSelfAttention(nn.Module):
         value_states = self.value(hidden_states).view(hidden_shape).transpose(1, 2)
         query_states, key_states = self.rotary_embeddings(query_states, key_states)
 
-        attention_bias = attention_mask
-        if isinstance(hidden_states, NestedTensor):
-            attention_bias = None
-
         attn_output, attn_weights = attention_forward(
             self,
             query_states,
             key_states,
             value_states,
-            attention_bias,
+            attention_mask,
             attn_implementation=self.config._attn_implementation,
             dropout=0.0 if not self.training else self.dropout.p,
             scaling=self.scaling,
