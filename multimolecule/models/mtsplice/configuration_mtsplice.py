@@ -28,15 +28,10 @@ from ..configuration_utils import PreTrainedConfig
 
 class MtSpliceConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`MtSpliceModel`][multimolecule.models.MtSpliceModel]. It is used to instantiate a MTSplice model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the MTSplice
-    [gagneurlab/MMSplice_MTSplice](https://github.com/gagneurlab/MMSplice_MTSplice) architecture.
+    Configuration for [`MtSpliceModel`][multimolecule.models.MtSpliceModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the MTSplice [gagneurlab/MMSplice_MTSplice](https://github.com/gagneurlab/MMSplice_MTSplice)
+    architecture.
 
     MTSplice (Cheng et al. 2021) is the tissue-specific second generation of MMSplice. It scores a cassette exon
     together with its flanking introns through two parallel dilated-convolution towers: an *acceptor* (3' splice
@@ -81,11 +76,8 @@ class MtSpliceConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import MtSpliceConfig, MtSpliceModel
-        >>> # Initializing a MTSplice multimolecule/mtsplice style configuration
         >>> configuration = MtSpliceConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/mtsplice style configuration
         >>> model = MtSpliceModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -112,13 +104,12 @@ class MtSpliceConfig(PreTrainedConfig):
         problem_type: str | None = "regression",
         bos_token_id: int | None = None,
         eos_token_id: int | None = None,
-        pad_token_id: int = 4,
+        pad_token_id: int | None = 4,
         **kwargs,
     ):
-        if pad_token_id != vocab_size:
+        if pad_token_id is not None and pad_token_id < vocab_size:
             raise ValueError(
-                f"MTSplice expects `pad_token_id` ({pad_token_id}) to equal `vocab_size` ({vocab_size}) so "
-                "`N` padding is encoded as all-zero input channels."
+                f"MTSplice expects pad_token_id ({pad_token_id}) outside the {vocab_size} nucleotide channels."
             )
         super().__init__(num_labels=num_labels, pad_token_id=pad_token_id, **kwargs)
         self.bos_token_id = bos_token_id  # type: ignore[assignment]

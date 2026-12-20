@@ -53,19 +53,13 @@ class PangolinStageConfig(FlatDict):
 
 class PangolinConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`PangolinModel`][multimolecule.models.PangolinModel]. It is used to instantiate a Pangolin model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    similar configuration to that of the Pangolin [tkzeng/Pangolin](https://github.com/tkzeng/Pangolin) architecture.
+    Configuration for [`PangolinModel`][multimolecule.models.PangolinModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the Pangolin [tkzeng/Pangolin](https://github.com/tkzeng/Pangolin) architecture.
 
     Args:
         vocab_size:
-            Vocabulary size of the Pangolin model. Defines the number of different tokens that can be represented by
-            the `input_ids` passed when calling [`PangolinModel`].
+            Number of tokens in the vocabulary.
             Defaults to 5 (`A`, `C`, `G`, `U`, `N`).
         context:
             The length of the context window. The input sequence is padded with zeros of length `context // 2` on each
@@ -103,11 +97,8 @@ class PangolinConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import PangolinConfig, PangolinModel
-        >>> # Initializing a Pangolin multimolecule/pangolin style configuration
         >>> configuration = PangolinConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/pangolin style configuration
         >>> model = PangolinModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -129,7 +120,7 @@ class PangolinConfig(PreTrainedConfig):
         head: HeadConfig | None = None,
         problem_type: str | None = "regression",
         output_contexts: bool = False,
-        pad_token_id: int = 4,
+        pad_token_id: int | None = 4,
         bos_token_id: int | None = None,
         eos_token_id: int | None = None,
         unk_token_id: int = 4,
@@ -169,7 +160,7 @@ class PangolinConfig(PreTrainedConfig):
         self.head = head
         self.output_contexts = output_contexts
 
-        if vocab_size <= pad_token_id:
+        if pad_token_id is not None and pad_token_id >= vocab_size:
             raise ValueError(f"vocab_size ({vocab_size}) must include pad_token_id ({pad_token_id}).")
         if hidden_size <= 0:
             raise ValueError(f"hidden_size must be positive, got {hidden_size}.")

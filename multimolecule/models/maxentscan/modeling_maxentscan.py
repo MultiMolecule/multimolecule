@@ -28,12 +28,14 @@ from typing import Any
 import torch
 from danling import NestedTensor
 from torch import Tensor, nn
-from transformers.modeling_utils import PreTrainedModel
+from transformers import initialization as init
 from transformers.utils.generic import can_return_tuple
 
 from multimolecule.modules import Criterion
+from multimolecule.modules.functional import compute_loss
 
 from ..modeling_outputs import SequencePredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_maxentscan import MaxEntScanConfig
 
 # The streamline RNA alphabet is `ACGUN`. MaxEntScan only scores `ACGU`; the maximum-entropy
@@ -75,7 +77,7 @@ SCORE3_DENOMINATOR = (5, 6, 7, 8)
 # fixed "parameters" of MaxEntScan and are loaded into the score-table buffers on every `__init__`,
 # so the model is correct without any external checkpoint. The score tables are persistent buffers
 # (they are the model's parameters and serialize into the saved checkpoint); the derived
-# constants below stay non-persistent and are reconstructed in `__init__`.
+# constants below stay non-persistent and are reconstructed during initialization.
 _TABLE_DIR = os.path.dirname(__file__)
 SCORE5_TABLE_FILE = os.path.join(_TABLE_DIR, "score5_me2x5.txt")
 SCORE3_TABLE_FILE = os.path.join(_TABLE_DIR, "score3_me2x3acc.txt")
@@ -93,27 +95,16 @@ class MaxEntScanPreTrainedModel(PreTrainedModel):
 
     @torch.no_grad()
     def _init_weights(self, module):
-        # MaxEntScan has no trainable parameters; nothing to initialize.
-        return
+        if isinstance(module, MaxEntScanScorer):
+            init.copy_(module.probabilities, module.probabilities.new_tensor(module.PROBABILITIES[module.mode]))
 
     @property
     def dtype(self) -> torch.dtype:
-        # MaxEntScan has no `nn.Parameter`; the base `PreTrainedModel.dtype` iterates
-        # `self.parameters()` and raises `StopIteration` for a parameter-free model. Fall back
-        # to the dtype of the first floating-point buffer (or float32 if none is set yet).
-        for tensor in self.buffers():
-            if tensor.is_floating_point():
-                return tensor.dtype
-        return torch.float32
+        return next(self.buffers()).dtype
 
     @property
     def device(self) -> torch.device:
-        # MaxEntScan has no `nn.Parameter`; the base `PreTrainedModel.device` iterates
-        # `self.parameters()` and raises `StopIteration` for a parameter-free model. Fall back
-        # to the device of the first score-table buffer.
-        for tensor in self.buffers():
-            return tensor.device
-        return torch.device("cpu")
+        return next(self.buffers()).device
 
 
 class MaxEntScanModel(MaxEntScanPreTrainedModel):
@@ -211,7 +202,7 @@ class MaxEntScanForSequencePrediction(MaxEntScanPreTrainedModel):
             **kwargs,
         )
         logits = outputs.logits
-        loss = self.criterion(logits, labels) if labels is not None else None
+        loss = compute_loss(self.criterion, logits, labels, self.config.head.loss_weight)
         return SequencePredictorOutput(loss=loss, logits=logits)
 
 
@@ -235,17 +226,12 @@ class MaxEntScanScorer(nn.Module):
     # Background nucleotide frequencies (identical for both modes) and the hardcoded consensus
     # probabilities at the two consensus positions, order A,C,G,T (from `score5.pl`/`score3.pl`).
     BGD = (0.27, 0.23, 0.23, 0.27)
-    CONS = {
-        "score5": ((0.004, 0.0032, 0.9896, 0.0032), (0.0034, 0.0039, 0.0042, 0.9884)),
-        "score3": ((0.9903, 0.0032, 0.0034, 0.0030), (0.0027, 0.0037, 0.9905, 0.0030)),
+    PROBABILITIES = {
+        "score5": (BGD, (0.004, 0.0032, 0.9896, 0.0032), (0.0034, 0.0039, 0.0042, 0.9884)),
+        "score3": (BGD, (0.9903, 0.0032, 0.0034, 0.0030), (0.0027, 0.0037, 0.9905, 0.0030)),
     }
-    bgd: Tensor
-    score5_cons1: Tensor
-    score5_cons2: Tensor
+    probabilities: Tensor
     score5_me2x5: Tensor
-    score3_cons1: Tensor
-    score3_cons2: Tensor
-    _dtype_reference: Tensor
 
     def __init__(self, config: MaxEntScanConfig):
         super().__init__()
@@ -258,44 +244,15 @@ class MaxEntScanScorer(nn.Module):
         else:
             for index, table in enumerate(load_score3_tables()):
                 self.register_buffer(f"score3_table_{index}", table, persistent=True)
-        # The small derived constants (background / consensus ratios) and the dtype tracker are
-        # non-persistent: they are reconstructed lazily on the first `forward`. This mirrors the
-        # transformers-v5 meta-init workaround used by other table-based MultiMolecule models
-        # (`from_pretrained` does not restore non-persistent buffers, leaving them uninitialised).
-        self._constants_ready = False
-        self.register_buffer("bgd", torch.tensor(self.BGD), persistent=False)
-        cons1, cons2 = self.CONS[self.mode]
-        self.register_buffer(f"{self.mode}_cons1", torch.tensor(cons1), persistent=False)
-        self.register_buffer(f"{self.mode}_cons2", torch.tensor(cons2), persistent=False)
-        # Zero-size buffer that tracks the model's active dtype so the score is cast consistently
-        # after .half() / .to(bf16).
-        self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
-
-    def _ensure_constants(self, device: torch.device) -> None:
-        # Rebuild the non-persistent constant buffers on the input device. After `from_pretrained`
-        # these buffers hold uninitialised memory, so they must be restored before first use.
-        if self._constants_ready and self.bgd.device == device:
-            return
-        self.register_buffer("bgd", torch.tensor(self.BGD, device=device), persistent=False)
-        cons1, cons2 = self.CONS[self.mode]
-        self.register_buffer(f"{self.mode}_cons1", torch.tensor(cons1, device=device), persistent=False)
-        self.register_buffer(f"{self.mode}_cons2", torch.tensor(cons2, device=device), persistent=False)
-        if self._dtype_reference.device != device:
-            self.register_buffer(
-                "_dtype_reference", torch.empty(0, dtype=self._dtype_reference.dtype, device=device), persistent=False
-            )
-        self._constants_ready = True
+        self.register_buffer("probabilities", torch.tensor(self.PROBABILITIES[self.mode]), persistent=False)
 
     def forward(self, input_ids: Tensor) -> Tensor:
-        self._ensure_constants(input_ids.device)
-        dtype = self._dtype_reference.dtype if self._dtype_reference.dtype.is_floating_point else torch.float32
-        # MaxEntScan only models ACGU; clamp the `N`/unknown token onto A so lookups stay in range.
         bases = input_ids.clamp(max=3).long()
         if self.mode == "score5":
             score = self._score5(bases)
         else:
             score = self._score3(bases)
-        return score.to(dtype=dtype).unsqueeze(-1)
+        return score.unsqueeze(-1)
 
     def _hash(self, bases: Tensor, positions: tuple[int, ...]) -> Tensor:
         # Base-4 hash, most-significant digit first, matching `&hashseq` with T represented as U.
@@ -304,19 +261,20 @@ class MaxEntScanScorer(nn.Module):
             index = index * 4 + bases[:, pos]
         return index
 
-    def _consensus(self, bases: Tensor, positions: tuple[int, int], cons1: Tensor, cons2: Tensor) -> Tensor:
+    def _consensus(self, bases: Tensor, positions: tuple[int, int]) -> Tensor:
         p0, p1 = positions
         b0, b1 = bases[:, p0], bases[:, p1]
-        return cons1[b0] * cons2[b1] / (self.bgd[b0] * self.bgd[b1])
+        bgd, cons1, cons2 = self.probabilities.unbind()
+        return cons1[b0] * cons2[b1] / (bgd[b0] * bgd[b1])
 
     def _score5(self, bases: Tensor) -> Tensor:
-        consensus = self._consensus(bases, SCORE5_CONS_POSITIONS, self.score5_cons1, self.score5_cons2)
+        consensus = self._consensus(bases, SCORE5_CONS_POSITIONS)
         rest = self.score5_me2x5[self._hash(bases, SCORE5_REST_POSITIONS)]
         score = consensus * rest
         return torch.log2(score.clamp_min(torch.finfo(score.dtype).tiny))
 
     def _score3(self, bases: Tensor) -> Tensor:
-        consensus = self._consensus(bases, SCORE3_CONS_POSITIONS, self.score3_cons1, self.score3_cons2)
+        consensus = self._consensus(bases, SCORE3_CONS_POSITIONS)
         # `rest` is the 21-mer with the AG consensus removed; submodels slice into this 21-mer.
         rest = bases[:, SCORE3_REST_POSITIONS]
         decomposition = torch.ones(bases.size(0), dtype=consensus.dtype, device=bases.device)
@@ -346,7 +304,7 @@ def load_score5_table() -> Tensor:
     values = _read_floats(SCORE5_TABLE_FILE)
     if len(values) != 4**7:
         raise ValueError(f"{SCORE5_TABLE_FILE}: expected {4 ** 7} probabilities, found {len(values)}")
-    return torch.tensor(values, dtype=torch.float32)
+    return torch.tensor(values)
 
 
 def load_score3_tables() -> list[Tensor]:
@@ -357,6 +315,6 @@ def load_score3_tables() -> list[Tensor]:
         raise ValueError(f"{SCORE3_TABLE_FILE}: expected {sum(sizes)} probabilities, found {len(values)}")
     tables, offset = [], 0
     for size in sizes:
-        tables.append(torch.tensor(values[offset : offset + size], dtype=torch.float32))
+        tables.append(torch.tensor(values[offset : offset + size]))
         offset += size
     return tables

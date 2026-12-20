@@ -45,15 +45,10 @@ class DeltaSpliceLayerConfig(FlatDict):
 
 class DeltaSpliceConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`DeltaSpliceModel`][multimolecule.models.DeltaSpliceModel]. It is used to instantiate a DeltaSplice model
-    according to the specified arguments, defining the model architecture. Instantiating a configuration with the
-    defaults will yield a configuration similar to the official
-    [chaolinzhanglab/DeltaSplice](https://github.com/chaolinzhanglab/DeltaSplice) architecture.
+    Configuration for [`DeltaSpliceModel`][multimolecule.models.DeltaSpliceModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the official [chaolinzhanglab/DeltaSplice](https://github.com/chaolinzhanglab/DeltaSplice)
+    architecture.
 
     Args:
         vocab_size:
@@ -238,10 +233,6 @@ class DeltaSpliceConfig(PreTrainedConfig):
         if self.context < self.convolution_reduction:
             raise ValueError(
                 f"context ({self.context}) must be at least the encoder reduction ({self.convolution_reduction})."
-            )
-        if (self.context - self.convolution_reduction) % 2:
-            raise ValueError(
-                f"context ({self.context}) and encoder reduction ({self.convolution_reduction}) must have same parity."
             )
 
     @property

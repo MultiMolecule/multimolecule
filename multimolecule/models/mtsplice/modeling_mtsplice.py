@@ -29,30 +29,27 @@ from typing import Any
 import torch
 from danling import NestedTensor
 from torch import Tensor, nn
-from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple
 
 from multimolecule.modules import Criterion
+from multimolecule.modules.context import checkpoint_with_batch_norm
+from multimolecule.modules.functional import compute_loss, one_hot_embeddings, unpad_sequences
 
 from ..modeling_outputs import SequencePredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_mtsplice import MtSpliceConfig
 
 
 class MtSplicePreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = MtSpliceConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
+    _input_embed_layer = "embeddings"
     _can_record_outputs: dict[str, Any] | None = None
     _no_split_modules = ["MtSpliceTower"]
 
@@ -104,8 +101,8 @@ class MtSpliceModel(MtSplicePreTrainedModel):
         super().__init__(config)
         self.config = config
         self.embeddings = MtSpliceEmbedding(config)
-        self.acceptor_tower = MtSpliceTower(config, config.acceptor_length)
-        self.donor_tower = MtSpliceTower(config, config.donor_length)
+        self.acceptor_tower = MtSpliceTower(config)
+        self.donor_tower = MtSpliceTower(config)
         self.pooler = MtSplicePooler()
         self.prediction = MtSplicePredictionHead(config)
         self.gradient_checkpointing = False
@@ -162,8 +159,8 @@ class MtSpliceModel(MtSplicePreTrainedModel):
         )
         acceptor, donor = self._split(embedding_output)
         if self.gradient_checkpointing and self.training:
-            acceptor = self._gradient_checkpointing_func(self.acceptor_tower.__call__, acceptor)
-            donor = self._gradient_checkpointing_func(self.donor_tower.__call__, donor)
+            acceptor = checkpoint_with_batch_norm(self._gradient_checkpointing_func, self.acceptor_tower, acceptor)
+            donor = checkpoint_with_batch_norm(self._gradient_checkpointing_func, self.donor_tower, donor)
         else:
             acceptor = self.acceptor_tower(acceptor)
             donor = self.donor_tower(donor)
@@ -174,11 +171,10 @@ class MtSpliceModel(MtSplicePreTrainedModel):
         acceptor = inputs_embeds[..., : self.config.acceptor_length]
         donor = inputs_embeds[..., -self.config.donor_length :]
         if isinstance(acceptor, NestedTensor):
-            # The windows are a fixed acceptor_length/donor_length, hence uniform (no padding):
-            # densify so the towers run as one batched dense conv. The ragged structure was only
-            # needed to slice each sequence's own window; threading it through the fixed-size
-            # towers would add per-element bookkeeping for no compute saving (and is slower).
-            acceptor, donor = acceptor.tensor, donor.tensor
+            # Full windows have equal lengths and can be processed as a dense batch.
+            window = max(self.config.acceptor_length, self.config.donor_length)
+            if inputs_embeds.element_sizes()[:, -1].min() >= window:
+                acceptor, donor = acceptor.tensor, donor.tensor
         return acceptor, donor
 
 
@@ -237,7 +233,7 @@ class MtSpliceForSequencePrediction(MtSplicePreTrainedModel):
         )
 
         features = outputs.delta_logits if outputs.delta_logits is not None else outputs.logits
-        loss = self.criterion(features, labels) if labels is not None else None
+        loss = compute_loss(self.criterion, features, labels, self.config.head.loss_weight)
         return SequencePredictorOutput(loss=loss, logits=features)
 
 
@@ -250,7 +246,7 @@ class MtSpliceTower(nn.Module):
     re-weighting of the resulting features.
     """
 
-    def __init__(self, config: MtSpliceConfig, length: int):
+    def __init__(self, config: MtSpliceConfig):
         super().__init__()
         self.stem = nn.Conv1d(
             config.vocab_size,
@@ -262,7 +258,7 @@ class MtSpliceTower(nn.Module):
         self.blocks = nn.ModuleList(
             [MtSpliceBlock(config, dilation=config.dilation_base ** (i + 1)) for i in range(config.num_blocks)]
         )
-        self.spline = MtSpliceSplineWeight(config, length)
+        self.spline = MtSpliceSplineWeight(config)
 
     def forward(self, hidden_state: Tensor) -> Tensor:
         hidden_state = self.act(self.stem(hidden_state))
@@ -282,9 +278,8 @@ class MtSpliceEmbedding(nn.Module):
     def __init__(self, config: MtSpliceConfig):
         super().__init__()
         self.vocab_size = config.vocab_size
-        self.num_tokens = self.vocab_size + 1
-        # Zero-size buffer used to track the model's current dtype after .half() / .to(bf16)
-        # so F.one_hot output (always int64) can be cast to the active dtype in forward.
+        self.zero_token_ids = (config.pad_token_id, config.unk_token_id)
+        # Track the embedding dtype across model conversions.
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
     def forward(
@@ -295,11 +290,12 @@ class MtSpliceEmbedding(nn.Module):
     ) -> Tensor:
         dtype = self._dtype_reference.dtype
         if inputs_embeds is None:
-            inputs_embeds = F.one_hot(input_ids, num_classes=self.num_tokens)[..., : self.vocab_size].to(dtype=dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype, zero_token_ids=self.zero_token_ids)
         else:
             inputs_embeds = inputs_embeds.to(dtype=dtype)
         if attention_mask is not None:
             inputs_embeds = (inputs_embeds * attention_mask.unsqueeze(-1)).to(inputs_embeds.dtype)
+            inputs_embeds = unpad_sequences(inputs_embeds, attention_mask)
         return inputs_embeds.transpose(1, 2)
 
 
@@ -347,9 +343,8 @@ class MtSpliceSplineWeight(nn.Module):
     otherwise produce NaNs after ``from_pretrained``.
     """
 
-    def __init__(self, config: MtSpliceConfig, length: int):
+    def __init__(self, config: MtSpliceConfig):
         super().__init__()
-        self.length = length
         self.spline_bases = config.spline_bases
         self.spline_degree = config.spline_degree
         self.kernel = nn.Parameter(torch.zeros(config.spline_bases, config.hidden_size))
@@ -359,15 +354,19 @@ class MtSpliceSplineWeight(nn.Module):
         key = (length, device, dtype)
         basis = self._basis_cache.get(key)
         if basis is None:
-            basis = build_bspline_basis(length, self.spline_bases, self.spline_degree, device=device, dtype=dtype)
+            # A later training step may need to save the basis for backward.
+            with torch.inference_mode(False):
+                basis = build_bspline_basis(length, self.spline_bases, self.spline_degree, device=device, dtype=dtype)
             self._basis_cache[key] = basis
         return basis
 
     def forward(self, hidden_state: Tensor) -> Tensor:
+        if isinstance(hidden_state, NestedTensor):
+            return NestedTensor([self.forward(row) for row in hidden_state])
         length = hidden_state.size(-1)
         basis = self._basis(length, hidden_state.device, hidden_state.dtype)
         spline = (basis @ self.kernel) + 1.0
-        return hidden_state * spline.transpose(0, 1).unsqueeze(0)
+        return hidden_state * spline.transpose(0, 1)
 
 
 class MtSplicePooler(nn.Module):

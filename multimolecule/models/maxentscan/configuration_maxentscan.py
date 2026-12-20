@@ -33,22 +33,16 @@ WINDOW_FOR_MODE = {"score5": SCORE5_WINDOW, "score3": SCORE3_WINDOW}
 
 class MaxEntScanConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`MaxEntScanModel`][multimolecule.models.MaxEntScanModel]. It is used to instantiate a MaxEntScan scorer according
-    to the specified arguments, defining the model behavior. Instantiating a configuration with the defaults will yield
-    a configuration equivalent to the 5' splice-site scorer (`score5`) of the original MaxEntScan tool.
+    Configuration for [`MaxEntScanModel`][multimolecule.models.MaxEntScanModel].
+
+    The default scorer is MaxEntScan's 5' splice-site model (`score5`).
 
     MaxEntScan is a maximum-entropy model and has no trainable weights. The score tables are fixed maximum-entropy
     probability tables published with the original tool and are registered as buffers on the model.
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
-
     Args:
         vocab_size:
-            Vocabulary size of the MaxEntScan model. Defines the number of different tokens that can be represented by
-            the `input_ids` passed when calling [`MaxEntScanModel`].
+            Number of tokens in the vocabulary.
             Defaults to 5 (the streamline RNA alphabet `ACGUN`).
         mode:
             Which splice-site scorer to use. `"score5"` scores 5' (donor) splice sites, `"score3"` scores 3' (acceptor)
@@ -61,11 +55,8 @@ class MaxEntScanConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import MaxEntScanConfig, MaxEntScanModel
-        >>> # Initializing a MaxEntScan multimolecule/maxentscan-score5 style configuration
         >>> configuration = MaxEntScanConfig()
-        >>> # Initializing a model (with random buffers) from the multimolecule/maxentscan-score5 style configuration
         >>> model = MaxEntScanModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

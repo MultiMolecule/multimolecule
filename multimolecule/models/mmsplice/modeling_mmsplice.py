@@ -33,30 +33,33 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple
 
 from multimolecule.modules import Criterion
+from multimolecule.modules.context import checkpoint_with_batch_norm
+from multimolecule.modules.functional import compute_loss, one_hot_embeddings, unpad_sequences
 
 from ..modeling_outputs import SequencePredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_mmsplice import MODULE_ORDER, MmSpliceConfig, MmSpliceModuleConfig
 
 # Upstream MMSplice clips the sigmoid splice-site probabilities before taking
 # the logit (mmsplice.utils.logit, clip_threshold=1e-5).
 LOGIT_CLIP = 1e-5
+_OVERHANG = 100
+
+
+def _intron_lengths(config: MmSpliceConfig) -> tuple[int, int]:
+    return max(_OVERHANG, config.acceptor_intron_length + 1), max(_OVERHANG, config.donor_intron_length + 1)
 
 
 class MmSplicePreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = MmSpliceConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
+    _input_embed_layer = "embeddings"
     _can_record_outputs: dict[str, Any] | None = None
     _no_split_modules = ["MmSpliceModule"]
 
@@ -107,6 +110,7 @@ class MmSpliceModel(MmSplicePreTrainedModel):
     def __init__(self, config: MmSpliceConfig):
         super().__init__(config)
         self.embeddings = MmSpliceEmbedding(config)
+        self.padding = tuple(length - _OVERHANG for length in _intron_lengths(config))
         self.region_models = nn.ModuleDict({name: MmSpliceModule(config, name) for name in MODULE_ORDER})
         self.gradient_checkpointing = False
         # Initialize weights and apply final processing
@@ -160,11 +164,22 @@ class MmSpliceModel(MmSplicePreTrainedModel):
             attention_mask=attention_mask,
             inputs_embeds=inputs_embeds,
         )
+        # All regions share two flanks and at least one position between them.
+        minimum = 2 * _OVERHANG + 1
+        if isinstance(embedding_output, NestedTensor) and embedding_output.element_sizes()[:, -1].min() < minimum:
+            embedding_output = NestedTensor(
+                [F.pad(row, (0, max(0, minimum - row.size(-1)))) for row in embedding_output]
+            )
+        elif embedding_output.size(-1) < minimum:
+            embedding_output = F.pad(embedding_output, (0, minimum - embedding_output.size(-1)))
+        if any(self.padding):
+            embedding_output = F.pad(embedding_output, self.padding)
+
         scores = []
         for name in MODULE_ORDER:
             module = self.region_models[name]
             if self.gradient_checkpointing and self.training:
-                score = self._gradient_checkpointing_func(module.__call__, embedding_output)
+                score = checkpoint_with_batch_norm(self._gradient_checkpointing_func, module, embedding_output)
             else:
                 score = module(embedding_output)
             scores.append(score)
@@ -232,7 +247,7 @@ class MmSpliceForSequencePrediction(MmSplicePreTrainedModel):
                 "Use MmSpliceModel for reference-only module scores."
             )
         logits = self.prediction(outputs.delta_logits)
-        loss = self.criterion(logits, labels) if labels is not None else None
+        loss = compute_loss(self.criterion, logits, labels, self.config.head.loss_weight)
 
         return SequencePredictorOutput(loss=loss, logits=logits)
 
@@ -296,16 +311,12 @@ class MmSpliceEmbedding(nn.Module):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("You have to specify either input_ids or inputs_embeds")
-            channel_ids = input_ids.to(torch.long)
-            valid = (channel_ids >= 0) & (channel_ids < self.vocab_size)
-            one_hot = F.one_hot(channel_ids.clamp(min=0, max=self.vocab_size - 1), num_classes=self.vocab_size)
-            inputs_embeds = one_hot.to(dtype=self._float_tensor.dtype) * valid.unsqueeze(-1).to(
-                self._float_tensor.dtype
-            )
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, self._float_tensor.dtype)
         else:
             inputs_embeds = inputs_embeds.to(dtype=self._float_tensor.dtype)
         if attention_mask is not None:
             inputs_embeds = (inputs_embeds * attention_mask.unsqueeze(-1)).to(inputs_embeds.dtype)
+            inputs_embeds = unpad_sequences(inputs_embeds, attention_mask)
         return inputs_embeds.transpose(1, 2)
 
 
@@ -324,7 +335,7 @@ class MmSpliceRegion(nn.Module):
     def __init__(self, config: MmSpliceConfig, name: str):
         super().__init__()
         self.name = name
-        self.overhang = (100, 100)
+        self.overhang = _intron_lengths(config)
         self.acceptor_intron_cut = config.acceptor_intron_cut
         self.donor_intron_cut = config.donor_intron_cut
         self.acceptor_intron_length = config.acceptor_intron_length
@@ -335,31 +346,6 @@ class MmSpliceRegion(nn.Module):
     def forward(self, inputs_embeds: Tensor) -> Tensor:
         intronl, intronr = self.overhang
 
-        # MMSplice operates on an exon flanked by `overhang` intron bp on each
-        # side. The MultiMolecule interface only sees the token sequence, so the
-        # whole input is interpreted as the overhanged exon. When the sequence is
-        # shorter than the two flanks (degenerate / unit-test inputs) the missing
-        # context is zero-padded, mirroring the upstream ``SeqSpliter`` N-pad and
-        # keeping the slice arithmetic valid (a no-op for realistic inputs).
-        minimum = intronl + intronr + 1
-        if inputs_embeds.size(-1) < minimum:
-            inputs_embeds = F.pad(inputs_embeds, (0, minimum - inputs_embeds.size(-1)))
-
-        # Upstream pads N if the available intron context is shorter than the
-        # length the splice-site models were trained on.
-        lackl = self.acceptor_intron_length - intronl
-        padl = 0
-        if lackl >= 0:
-            padl = lackl + 1
-            intronl += padl
-        lackr = self.donor_intron_length - intronr
-        padr = 0
-        if lackr >= 0:
-            padr = lackr + 1
-            intronr += padr
-        if padl or padr:
-            inputs_embeds = F.pad(inputs_embeds, (padl, padr))
-
         if self.name == "acceptor_intron":
             return inputs_embeds[..., : intronl - self.acceptor_intron_cut]
         if self.name == "acceptor":
@@ -367,10 +353,7 @@ class MmSpliceRegion(nn.Module):
             end = intronl + self.acceptor_exon_length
             return self._window(inputs_embeds, start, end)
         if self.name == "exon":
-            exon = inputs_embeds[..., intronl:-intronr]
-            if exon.size(-1) == 0:
-                exon = inputs_embeds.new_zeros(inputs_embeds.size(0), inputs_embeds.size(1), 1)
-            return exon
+            return inputs_embeds[..., intronl:-intronr]
         if self.name == "donor":
             return inputs_embeds[..., -(intronr + self.donor_exon_length) : -intronr + self.donor_intron_length]
         # donor_intron
@@ -460,7 +443,6 @@ class MmSpliceDenseModule(nn.Module):
             self.conv_norm = nn.BatchNorm1d(channels, eps=eps) if module_config["conv_batch_norm"] else None
 
         self.pointwise = None
-        self.pointwise_norm = None
         if module_config["pointwise_channels"]:
             pw = module_config["pointwise_channels"]
             self.pointwise = nn.Conv1d(channels, pw, kernel_size=1)
@@ -484,8 +466,6 @@ class MmSpliceDenseModule(nn.Module):
                 hidden_state = self.conv_norm(hidden_state)
         if self.pointwise is not None:
             hidden_state = F.relu(self.pointwise(hidden_state))
-            if self.pointwise_norm is None:
-                raise RuntimeError("MMSplice pointwise convolution is missing its batch normalization layer")
             hidden_state = self.pointwise_norm(hidden_state)
         # Keras Flatten on a (batch, length, channels) tensor; our tensors are
         # (batch, channels, length), so transpose to match the flatten order.

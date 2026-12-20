@@ -26,8 +26,6 @@ from chanfig import FlatDict
 
 from ..configuration_utils import HeadConfig, PreTrainedConfig
 
-DEFAULT_TISSUE_NAMES = tuple(f"tissue_{index}" for index in range(15))
-
 
 class SpTransformerFeatureEncoderConfig(FlatDict):
     r"""
@@ -47,20 +45,14 @@ class SpTransformerFeatureEncoderConfig(FlatDict):
 
 class SpTransformerConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`SpTransformerModel`][multimolecule.models.SpTransformerModel]. It is used to instantiate a SpTransformer model
-    according to the specified arguments, defining the model architecture. Instantiating a configuration with the
-    defaults will yield a similar configuration to that of the SpliceTransformer
-    [ShenLab-Genomics/SpliceTransformer](https://github.com/ShenLab-Genomics/SpliceTransformer) architecture.
+    Configuration for [`SpTransformerModel`][multimolecule.models.SpTransformerModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the SpliceTransformer
+    [ShenLab-Genomics/SpliceTransformer](https://github.com/ShenLab-Genomics/SpliceTransformer) architecture.
 
     Args:
         vocab_size:
-            Vocabulary size of the SpTransformer model. Defines the number of different tokens that can be represented
-            by the `input_ids` passed when calling [`SpTransformerModel`].
+            Number of tokens in the vocabulary.
             Defaults to 5 (`A`, `C`, `G`, `U`, `N`).
         context:
             The length of the context window. The encoder consumes `context` nucleotides of flanking context on each
@@ -112,11 +104,8 @@ class SpTransformerConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import SpTransformerConfig, SpTransformerModel
-        >>> # Initializing a SpTransformer multimolecule/sptransformer style configuration
         >>> configuration = SpTransformerConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/sptransformer style configuration
         >>> model = SpTransformerModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
@@ -256,6 +245,4 @@ class SpTransformerConfig(PreTrainedConfig):
 def _resolve_tissue_names(num_tissues: int, tissue_names: list[str] | None) -> list[str]:
     if tissue_names is not None:
         return [str(name) for name in tissue_names]
-    names = list(DEFAULT_TISSUE_NAMES[:num_tissues])
-    names.extend(f"tissue_{index}" for index in range(len(names), num_tissues))
-    return names
+    return [f"tissue_{index}" for index in range(num_tissues)]

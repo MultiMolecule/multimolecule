@@ -30,27 +30,18 @@ from danling import NestedTensor
 from torch import Tensor, nn
 from transformers import initialization as init
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import Criterion
+from multimolecule.modules.functional import compute_loss
 
 from ..modeling_outputs import SequencePredictorOutput
+from ..modeling_utils import PreTrainedModel
 from .configuration_hal import HalConfig
-
-# MultiMolecule streamline RNA tokenizer order is ["A", "C", "G", "U", "N", ...].
-# Only the four canonical nucleotides contribute hexamer features; the index map below assigns
-# each canonical token id a base-`nucleobase_size` digit and marks every other id as -1 (ignored).
-CANONICAL_TOKENS = ("A", "C", "G", "U")
 
 
 class HalPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = HalConfig
     base_model_prefix = "model"
     _can_record_outputs: dict[str, Any] | None = None
@@ -167,7 +158,7 @@ class HalForSequencePrediction(HalPreTrainedModel):
         logits = outputs.pooler_output
         if logits is None:
             raise RuntimeError("HalModel did not return `pooler_output`")
-        loss = self.criterion(logits, labels) if labels is not None else None
+        loss = compute_loss(self.criterion, logits, labels, self.config.head.loss_weight)
         return SequencePredictorOutput(loss=loss, logits=logits)
 
 
@@ -188,14 +179,7 @@ class HalModule(nn.Module):
 
 
 class HalEmbedding(nn.Module):
-    r"""
-    Converts MultiMolecule token ids into normalized hexamer (k-mer) frequency features.
-
-    The k-mer index map is a deterministic constant fully determined by the configuration, so it is *not*
-    a checkpoint tensor. It is rebuilt lazily in `forward` from config rather than relied upon as a loaded
-    buffer: under Transformers v5 `from_pretrained` materializes modules on the meta device and only restores
-    tensors present in the checkpoint, so a non-persistent buffer set in `__init__` would be left uninitialized.
-    """
+    """Normalized k-mer frequencies over the canonical A, C, G, U token IDs."""
 
     def __init__(self, config: HalConfig):
         super().__init__()
@@ -205,14 +189,6 @@ class HalEmbedding(nn.Module):
         self.num_kmers = config.num_kmers
         self.region_length = config.region_length
 
-    def token_to_digit(self, device: torch.device) -> Tensor:
-        # Deterministic index map rebuilt from config: each vocabulary id maps to its
-        # base-`nucleobase_size` digit, or -1 if the token is not a canonical nucleotide.
-        token_to_digit = torch.full((self.vocab_size,), -1, dtype=torch.long, device=device)
-        for token, digit in zip(CANONICAL_TOKENS[: self.nucleobase_size], range(self.nucleobase_size)):
-            token_to_digit[CANONICAL_TOKENS.index(token)] = digit
-        return token_to_digit
-
     def forward(
         self, input_ids: Tensor, attention_mask: Tensor | None = None, dtype: torch.dtype = torch.float32
     ) -> Tensor:
@@ -220,8 +196,7 @@ class HalEmbedding(nn.Module):
             input_ids = input_ids.unsqueeze(0)
         if bool(((input_ids < 0) | (input_ids >= self.vocab_size)).any()):
             raise ValueError(f"HAL token ids must be in [0, {self.vocab_size}), got values outside that range")
-        digits = self.token_to_digit(input_ids.device)[input_ids]
-        valid = digits >= 0
+        valid = input_ids < self.nucleobase_size
         if attention_mask is not None:
             valid = valid & attention_mask.bool()
 
@@ -239,15 +214,10 @@ class HalEmbedding(nn.Module):
         powers = self.nucleobase_size ** torch.arange(
             self.kmer_size - 1, -1, -1, device=input_ids.device, dtype=torch.long
         )
-        for start in range(num_windows):
-            window_digits = digits[:, start : start + self.kmer_size]
-            window_valid = valid[:, start : start + self.kmer_size].all(dim=1)
-            # No early-continue guard here: scatter_add_ with all-zero `update` is a no-op,
-            # so skipping the sync avoids a GPU→CPU round-trip on every iteration.
-            indices = (window_digits.clamp(min=0) * powers).sum(dim=1)
-            indices = torch.where(window_valid, indices, torch.zeros_like(indices))
-            update = window_valid.to(dtype)
-            frequencies.scatter_add_(1, indices.unsqueeze(1), update.unsqueeze(1))
+        windows = input_ids.unfold(1, self.kmer_size, 1)
+        window_valid = valid.unfold(1, self.kmer_size, 1).all(dim=-1)
+        indices = (windows * powers).sum(dim=-1).masked_fill(~window_valid, 0)
+        frequencies.scatter_add_(1, indices, window_valid.to(dtype))
 
         totals = frequencies.sum(dim=1, keepdim=True).clamp(min=1.0)
         return frequencies / totals
@@ -264,11 +234,9 @@ class HalModelOutput(ModelOutput):
         hexamer_frequencies (`torch.FloatTensor` of shape `(batch_size, num_kmers)`, *optional*):
             The normalized hexamer (k-mer) frequency features derived from the input sequence region.
         hidden_states:
-            Always `None`; HAL is a single linear layer and has no intermediate hidden states. Provided for
-            compatibility with the Transformers output convention.
+            Always `None`.
         attentions:
-            Always `None`; HAL has no attention layers. Provided for compatibility with the Transformers output
-            convention.
+            Always `None`.
     """
 
     pooler_output: Tensor | None = None

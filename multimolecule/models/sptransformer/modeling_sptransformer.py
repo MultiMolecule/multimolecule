@@ -33,7 +33,7 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import OutputRecorder, PreTrainedModel
+from transformers.modeling_utils import OutputRecorder
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
@@ -41,15 +41,11 @@ from transformers.utils.output_capturing import capture_outputs
 
 from multimolecule.modules import TokenPredictionHead
 
+from ..modeling_utils import PreTrainedModel
 from .configuration_sptransformer import SpTransformerConfig
 
 
 class SpTransformerPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = SpTransformerConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -168,20 +164,13 @@ class SpTransformerModel(SpTransformerPreTrainedModel):
             inputs_embeds=inputs_embeds,
         )
 
-        target_output_len = embedding_output.size(2) - 2 * self.config.context
-        max_seq_len = self.config.max_seq_len
-        odd_fix = embedding_output.size(2) & 1
-
         projected = self.projection(embedding_output)
-        projected = _pad_or_crop_features(projected, max_seq_len, odd_fix)
-
         features = [feature_encoder(embedding_output) for feature_encoder in self.feature_encoders]
-        if features:
-            features = torch.cat(features, dim=1)
-            features = _pad_or_crop_features(features, max_seq_len, odd_fix)
-            hidden_state = torch.cat([features, projected], dim=1)
-        else:
-            hidden_state = projected
+        hidden_state = torch.cat([*features, projected], dim=1) if features else projected
+        difference = self.config.max_seq_len - hidden_state.size(-1)
+        left = difference // 2
+        right = difference - left
+        hidden_state = F.pad(hidden_state, (left, right))
         hidden_state = self.projection.fuse(hidden_state)
         encoder_outputs = self.encoder(
             hidden_state,
@@ -190,17 +179,13 @@ class SpTransformerModel(SpTransformerPreTrainedModel):
         )
         context = encoder_outputs.last_hidden_state
 
-        logits = self.prediction(context)
-
-        logits = _pad_or_crop_outputs(logits, target_output_len, odd_fix)
-        context = context.transpose(1, 2)
-        context = _pad_or_crop_outputs(context, target_output_len, odd_fix)
+        # Undo the asymmetric padding and trim the flanking context in the same step.
+        output_padding = (0, 0, -left - self.config.context, -right - self.config.context)
+        logits = F.pad(self.prediction(context), output_padding)
+        context = F.pad(context.transpose(1, 2), output_padding)
         hidden_states = None
         if output_hidden_states and encoder_outputs.hidden_states is not None:
-            hidden_states = tuple(
-                _pad_or_crop_outputs(hidden_state, target_output_len, odd_fix)
-                for hidden_state in encoder_outputs.hidden_states
-            )
+            hidden_states = tuple(F.pad(state, output_padding) for state in encoder_outputs.hidden_states)
 
         return SpTransformerModelOutput(
             last_hidden_state=context,
@@ -230,8 +215,8 @@ class SpTransformerForTokenPrediction(SpTransformerPreTrainedModel):
         >>> output = model(input_ids, labels=torch.rand(1, 8, 2))
         >>> output["logits"].shape
         torch.Size([1, 8, 2])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<MseLossBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: SpTransformerConfig):
@@ -486,12 +471,10 @@ class SpTransformerAttention(nn.Module):
 
 
 class SpTransformerSelfAttention(nn.Module):
-    """Self attention with a mix of local (windowed) heads and Sinkhorn (sorted-bucket) heads.
+    """Self-attention with local windows and sorted Sinkhorn buckets.
 
-    Reproduces the inference-time behavior of the upstream `sinkhorn-transformer` block as configured by
-    SpTransformer: ``non_permutative=True`` with the parameter-free attention sort net, ``n_sortcut=0`` and
-    one top bucket. The upstream code reuses the reordered keys as the reordered values when ``n_sortcut==0``;
-    this checkpoint-faithful quirk is preserved here.
+    Each Sinkhorn query bucket attends to its own bucket and one selected bucket. The selected bucket's
+    weighted keys also serve as its values.
     """
 
     def __init__(self, config: SpTransformerConfig):
@@ -704,18 +687,6 @@ class SpTransformerPredictionHead(nn.Module):
         return torch.cat([splice, usage], dim=1).transpose(1, 2)
 
 
-def _pad_or_crop_features(hidden_state: Tensor, target_length: int, odd_fix: int) -> Tensor:
-    seq_len = hidden_state.size(-1)
-    pad = (-(seq_len - target_length)) // 2
-    return F.pad(hidden_state, (pad, pad + odd_fix))
-
-
-def _pad_or_crop_outputs(hidden_state: Tensor, target_length: int, odd_fix: int) -> Tensor:
-    seq_len = hidden_state.size(1)
-    pad = (-(seq_len - target_length)) // 2
-    return F.pad(hidden_state.transpose(1, 2), (pad + odd_fix, pad)).transpose(1, 2)
-
-
 def _look_around(x: Tensor, backward: int = 1, forward: int = 1, pad_value: int = -1) -> Tensor:
     """For a `(batch, windows, window, dim)` tensor, concatenate each window with its `backward`/`forward`
     neighbouring windows along the token axis, padding boundaries with `pad_value`.
@@ -732,58 +703,37 @@ def _look_around(x: Tensor, backward: int = 1, forward: int = 1, pad_value: int 
 @dataclass
 class SpTransformerAttentionMap(ModelOutput):
     r"""
-    Faithful, structured attention weights for **one** SpTransformer attention layer.
+    Local and Sinkhorn attention weights for one SpTransformer layer.
 
-    SpTransformer's attention layer (`SpTransformerSelfAttention`) is *not* dense self-attention. It
-    splits the heads into two groups with fundamentally different sparse-attention structures, so there is **no
-    single dense `(batch, heads, seq, seq)` tensor** that faithfully represents the computation. Fabricating one
-    (e.g. by scattering the block weights into a zero-filled `seq x seq` grid) would be a misleading
-    interpretability artifact. Instead, this object exposes the *actual* `softmax` weights computed in the
-    forward pass for each attention type, plus the indexing/permutation needed to map them back to absolute
-    sequence positions.
-
-    Conventions: ``B`` = batch, ``S`` = sequence length, ``W`` = ``window_size`` = ``bucket_size``,
-    ``num_windows`` = ``S // W``, ``num_buckets`` = ``S // W``. Local heads come first along the head axis,
-    Sinkhorn heads second, matching the split inside `SpTransformerSelfAttention`.
+    `B` is the batch size, `S` the sequence length at the attention layer, and `W` the window and bucket size.
+    Each layer has `S // W` windows and the same number of buckets. Local heads precede Sinkhorn heads.
+    Applying each group's weights to its corresponding values reproduces its attention output.
+    A group with no heads has `None` for both its weights and position data.
 
     Args:
         local_attentions (`torch.FloatTensor` of shape
             `(B, num_local_heads, num_windows, W, (look_backward + 1 + look_forward) * W)`, *optional*):
-            Per-window softmax weights of the *windowed-local* heads. For window ``w``, query position ``i``
-            (a token at absolute position ``w * W + i``) attends to a key axis that is the concatenation of
-            windows ``[w - look_backward, ..., w, ..., w + look_forward]`` (each of length ``W``). Out-of-range
-            neighbour windows are zero-padded and *masked* (their softmax weight is exactly ``0``). Use
-            `local_key_positions` to recover the absolute source position of every key-axis column. `None` when
-            the layer has no local heads.
+            Softmax weights for each window. Query `i` in window `w` has absolute position `w * W + i`.
+            The key axis spans windows `w - look_backward` through `w + look_forward` in sequence order.
         local_key_positions (`torch.LongTensor` of shape
             `(num_windows, (look_backward + 1 + look_forward) * W)`, *optional*):
-            Absolute source sequence position for each key-axis column of `local_attentions`. Padded
-            (out-of-range) columns are marked with ``-1`` and always carry softmax weight ``0``. Shared across
-            batch and heads.
+            Absolute position of each local key, shared across batches and heads. Padded positions have
+            index `-1` and zero attention weight.
         sinkhorn_attentions (`torch.FloatTensor` of shape
             `(B, num_sinkhorn_heads, num_buckets, W, 2 * W)`, *optional*):
-            Per-bucket softmax weights of the *Sinkhorn sorted-bucket* heads. For query bucket ``u``, the key
-            axis (length ``2 * W``) is the concatenation of (a) the *single sorted/reordered* key bucket
-            selected for ``u`` (columns ``0 : W``) and (b) ``u``'s own local bucket (columns ``W : 2 * W``).
-            Map columns back to sequence positions via `sinkhorn_reorder` (for the first half) and
-            ``u * W + j`` (for the second half). `None` when the layer has no Sinkhorn heads.
+            Softmax weights for each query bucket `u`. The first `W` keys come from the source bucket selected
+            by `sinkhorn_reorder`. The last `W` keys come from positions `u * W` through `(u + 1) * W - 1`.
         sinkhorn_reorder (`torch.FloatTensor` of shape `(B, num_sinkhorn_heads, num_buckets, num_buckets)`,
             *optional*):
-            The bucket-permutation / sort matrix produced by the parameter-free attention-sort net
-            (``differentiable_topk(R, k=1)``). Row ``u`` is a one-hot-like (weighted) row whose nonzero entry
-            ``v`` means query bucket ``u``'s reordered key bucket (columns ``0 : W`` of `sinkhorn_attentions`)
-            is source bucket ``v`` (absolute positions ``v * W : v * W + W``), scaled by that entry. This is
-            exactly the matrix used to gather the reordered keys in the forward pass. `None` when the layer has
-            no Sinkhorn heads.
-        bucket_size (`int`): ``W``, the local-attention window size and Sinkhorn bucket size.
-        look_backward (`int`): number of preceding windows each local window attends to (``1`` upstream).
-        look_forward (`int`): number of following windows each local window attends to (``1`` upstream).
-        num_local_heads (`int`): number of windowed-local heads (first heads along the head axis).
-        num_sinkhorn_heads (`int`): number of Sinkhorn sorted-bucket heads (remaining heads).
-        sequence_length (`int`): ``S``, the attention-block sequence length these weights were computed on.
-
-    Faithfulness guarantee: re-deriving the per-type attention output by contracting these exact softmax
-    weights with the (block-gathered) values reproduces the layer's attention output bit-for-bit.
+            Bucket selection weights. The nonzero entry in row `u`, column `v` scales the keys from source
+            positions `v * W` through `(v + 1) * W - 1` for query bucket `u`. Those scaled keys also serve as
+            the values for the first `W` columns of `sinkhorn_attentions`.
+        bucket_size (`int`): Number of positions `W` per window or bucket.
+        look_backward (`int`): Number of preceding windows in local attention (one).
+        look_forward (`int`): Number of following windows in local attention (one).
+        num_local_heads (`int`): Number of local attention heads.
+        num_sinkhorn_heads (`int`): Number of Sinkhorn attention heads.
+        sequence_length (`int`): Sequence length `S` at the attention layer.
     """
 
     local_attentions: torch.FloatTensor | None = None
@@ -825,13 +775,8 @@ class SpTransformerModelOutput(ModelOutput):
             predicted sequence length. The final entry is the same representation as `last_hidden_state`.
         attentions (`tuple(SpTransformerAttentionMap)`, *optional*, returned when `output_attentions=True` is passed or
             when `config.output_attentions=True`):
-            One [`SpTransformerAttentionMap`] per attention layer (in forward order). SpTransformer mixes
-            *windowed-local* heads and *Sinkhorn sorted-bucket* heads, which are heterogeneous sparse attention
-            patterns that **cannot** be faithfully flattened into a single dense `(batch, heads, seq, seq)` tensor.
-            Each [`SpTransformerAttentionMap`] therefore exposes the *real, structured* softmax weights actually
-            used in the forward pass, together with the index/permutation metadata needed to map them back to
-            sequence positions. See [`SpTransformerAttentionMap`] for the exact schema. **These are not dense
-            attention matrices**; treating them as such would misrepresent the computation.
+            One [`SpTransformerAttentionMap`] per layer in forward order, with local and Sinkhorn attention
+            weights and the corresponding source positions and bucket assignments.
     """
 
     last_hidden_state: torch.FloatTensor | None = None

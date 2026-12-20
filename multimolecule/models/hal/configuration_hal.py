@@ -27,24 +27,17 @@ from ..configuration_utils import HeadConfig, PreTrainedConfig
 
 class HalConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`HalModel`][multimolecule.models.HalModel]. It is used to instantiate a HAL model according to the specified
-    arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a similar
-    configuration to that of the HAL model from
-    [Learning the Sequence Determinants of Alternative Splicing from Millions of Random
-    Sequences](https://doi.org/10.1016/j.cell.2015.09.054).
+    Configuration for [`HalModel`][multimolecule.models.HalModel].
+
+    Defaults follow the HAL model from [Learning the Sequence Determinants of Alternative Splicing from Millions of
+    Random Sequences](https://doi.org/10.1016/j.cell.2015.09.054).
 
     HAL (Hexamer Additive Linear model) is a linear model over hexamer (k-mer) features that predicts alternative
     splicing outcomes such as 5' splice-site usage. The model weights are a published table of hexamer coefficients.
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
-
     Args:
         vocab_size:
-            Vocabulary size of the HAL model. Defines the number of different tokens that can be represented by the
-            `input_ids` passed when calling [`HalModel`]. Only the four canonical nucleotides contribute hexamer
+            Number of tokens in the vocabulary. Only the four canonical nucleotides contribute hexamer
             features; remaining ids are ignored when counting hexamers.
             Defaults to 5.
         kmer_size:
@@ -63,11 +56,8 @@ class HalConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import HalConfig, HalModel
-        >>> # Initializing a HAL multimolecule/hal style configuration
         >>> configuration = HalConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/hal style configuration
         >>> model = HalModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

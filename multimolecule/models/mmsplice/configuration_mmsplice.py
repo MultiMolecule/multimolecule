@@ -101,15 +101,10 @@ class MmSpliceModuleConfig(FlatDict):
 
 class MmSpliceConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`MmSpliceModel`][multimolecule.models.MmSpliceModel]. It is used to instantiate a MMSplice model according to the
-    specified arguments, defining the model architecture. Instantiating a configuration with the defaults will yield a
-    configuration to that of the MMSplice
-    [gagneurlab/MMSplice_MTSplice](https://github.com/gagneurlab/MMSplice_MTSplice) architecture.
+    Configuration for [`MmSpliceModel`][multimolecule.models.MmSpliceModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the MMSplice [gagneurlab/MMSplice_MTSplice](https://github.com/gagneurlab/MMSplice_MTSplice)
+    architecture.
 
     MMSplice (Cheng et al. 2019, *Genome Biology*) is a *modular* model. Five
     independent sub-networks (``acceptor_intron``, ``acceptor``, ``exon``,
@@ -118,9 +113,6 @@ class MmSpliceConfig(PreTrainedConfig):
     variant-effect estimation the model is run on the reference and the
     alternative sequence and the per-module score deltas are combined by the
     fixed upstream linear model into a delta-logit-PSI splicing-effect score.
-
-    The default module configurations replicate the upstream pretrained weights
-    exactly (see [`MmSpliceModuleConfig`]).
 
     Args:
         vocab_size:
@@ -160,11 +152,8 @@ class MmSpliceConfig(PreTrainedConfig):
 
     Examples:
         >>> from multimolecule import MmSpliceConfig, MmSpliceModel
-        >>> # Initializing a MMSplice multimolecule/mmsplice style configuration
         >>> configuration = MmSpliceConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/mmsplice style configuration
         >>> model = MmSpliceModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 

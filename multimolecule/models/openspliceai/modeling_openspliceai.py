@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -32,23 +31,21 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.utils.generic import can_return_tuple
 
-from multimolecule.modules import TokenPredictionHead, preserve_batch_norm_stats
+from multimolecule.modules import TokenPredictionHead
+from multimolecule.modules.context import checkpoint_with_batch_norm
+from multimolecule.modules.functional import one_hot_embeddings
 
+from ..modeling_utils import PreTrainedModel
 from .configuration_openspliceai import OpenSpliceAiConfig
 
 
 class OpenSpliceAiPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = OpenSpliceAiConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
+    _input_embed_layer = "embeddings"
     _no_split_modules = ["OpenSpliceAiBlock"]
 
     @torch.no_grad()
@@ -143,8 +140,8 @@ class OpenSpliceAiForTokenPrediction(OpenSpliceAiPreTrainedModel):
         >>> output = model(input_ids, labels=torch.randint(3, (1, 5)))
         >>> output["logits"].shape
         torch.Size([1, 5, 3])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<NllLossBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: OpenSpliceAiConfig):
@@ -198,6 +195,11 @@ class OpenSpliceAiForTokenPrediction(OpenSpliceAiPreTrainedModel):
             **kwargs,
         )
 
+        if attention_mask is None and inputs_embeds is not None:
+            if isinstance(inputs_embeds, NestedTensor):
+                attention_mask = inputs_embeds.mask
+            else:
+                attention_mask = inputs_embeds.new_ones(inputs_embeds.shape[:2], dtype=torch.bool)
         output = self.token_head(outputs, attention_mask, input_ids, labels)
         logits, loss = output.logits, output.loss
 
@@ -215,7 +217,7 @@ class OpenSpliceAiEmbedding(nn.Module):
     def __init__(self, config: OpenSpliceAiConfig):
         super().__init__()
         self.vocab_size = config.vocab_size
-        self.num_tokens = self.vocab_size + 1
+        self.zero_token_ids = (config.pad_token_id, config.unk_token_id)
         self.padding = config.context // 2
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
@@ -227,7 +229,7 @@ class OpenSpliceAiEmbedding(nn.Module):
     ) -> Tensor:
         dtype = self._dtype_reference.dtype
         if inputs_embeds is None:
-            inputs_embeds = F.one_hot(input_ids, num_classes=self.num_tokens)[..., : self.vocab_size].to(dtype=dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype, zero_token_ids=self.zero_token_ids)
         else:
             inputs_embeds = inputs_embeds.to(dtype=dtype)
         if attention_mask is not None:
@@ -260,11 +262,8 @@ class OpenSpliceAiEncoder(nn.Module):
             all_hidden_states = all_hidden_states + (self._crop(context),)  # type: ignore[operator]
         for stage in self.stages:
             if self.gradient_checkpointing and self.training:
-                hidden_state, context = self._gradient_checkpointing_func(
-                    stage.__call__,
-                    hidden_state,
-                    context,
-                    context_fn=lambda stage=stage: (nullcontext(), preserve_batch_norm_stats(stage)),
+                hidden_state, context = checkpoint_with_batch_norm(
+                    self._gradient_checkpointing_func, stage, hidden_state, context
                 )
             else:
                 hidden_state, context = stage(hidden_state, context)

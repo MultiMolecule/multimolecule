@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import math
-from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -33,23 +32,21 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.utils.generic import can_return_tuple
 
-from multimolecule.modules import TokenPredictionHead, preserve_batch_norm_stats
+from multimolecule.modules import TokenPredictionHead
+from multimolecule.modules.context import checkpoint_with_batch_norm
+from multimolecule.modules.functional import one_hot_embeddings
 
+from ..modeling_utils import PreTrainedModel
 from .configuration_deltasplice import DeltaSpliceConfig
 
 
 class DeltaSplicePreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = DeltaSpliceConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
+    _input_embed_layer = "embeddings"
     _no_split_modules = ["DeltaSpliceLayer"]
 
     @torch.no_grad()
@@ -391,7 +388,7 @@ class DeltaSpliceEmbedding(nn.Module):
     def __init__(self, config: DeltaSpliceConfig):
         super().__init__()
         self.vocab_size = config.vocab_size
-        self.num_tokens = config.vocab_size + 1
+        self.zero_token_ids = (config.pad_token_id, config.unk_token_id)
         self.padding = config.context // 2
         self.register_buffer("_dtype_reference", torch.empty(0), persistent=False)
 
@@ -405,7 +402,7 @@ class DeltaSpliceEmbedding(nn.Module):
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("You have to specify either input_ids or inputs_embeds")
-            inputs_embeds = F.one_hot(input_ids, num_classes=self.num_tokens)[..., : self.vocab_size].to(dtype=dtype)
+            inputs_embeds = one_hot_embeddings(input_ids, self.vocab_size, dtype, zero_token_ids=self.zero_token_ids)
         else:
             inputs_embeds = inputs_embeds.to(dtype=dtype)
         if attention_mask is not None:
@@ -455,11 +452,7 @@ class DeltaSpliceEncoder(nn.Module):
         hidden_state = self.projection(hidden_state)
         for layer in self.layers:
             if self.gradient_checkpointing and self.training:
-                hidden_state = self._gradient_checkpointing_func(
-                    layer.__call__,
-                    hidden_state,
-                    context_fn=lambda layer=layer: (nullcontext(), preserve_batch_norm_stats(layer)),
-                )
+                hidden_state = checkpoint_with_batch_norm(self._gradient_checkpointing_func, layer, hidden_state)
             else:
                 hidden_state = layer(hidden_state)
             if record_contexts:
@@ -580,7 +573,7 @@ class DeltaSpliceModelOutput(ModelOutput):
         contexts (`tuple(torch.FloatTensor)`, *optional*):
             Per-layer valid-convolution representations cropped to the input sequence length.
         hidden_states (`tuple(torch.FloatTensor)`, *optional*):
-            Same content as `contexts`; provided for Transformers hidden-state compatibility.
+            Same hidden states as `contexts`.
     """
 
     last_hidden_state: torch.FloatTensor | None = None

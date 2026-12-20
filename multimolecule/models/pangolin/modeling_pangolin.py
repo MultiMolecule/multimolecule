@@ -23,9 +23,7 @@
 from __future__ import annotations
 
 import math
-from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 from danling import NestedTensor
@@ -34,27 +32,22 @@ from torch.nn import functional as F
 from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.modeling_outputs import ModelOutput
-from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 from transformers.utils.generic import can_return_tuple, merge_with_config_defaults
-from transformers.utils.output_capturing import capture_outputs
 
-from multimolecule.modules import TokenPredictionHead, preserve_batch_norm_stats
+from multimolecule.modules import TokenPredictionHead
+from multimolecule.modules.context import checkpoint_with_batch_norm
 
+from ..modeling_utils import PreTrainedModel
 from .configuration_pangolin import PangolinConfig
 
 
 class PangolinPreTrainedModel(PreTrainedModel):
-    """
-    An abstract class to handle weights initialization and a simple interface for downloading and loading pretrained
-    models.
-    """
-
     config_class = PangolinConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
-    _can_record_outputs: dict[str, Any] | None = None
+    _input_embed_layer = "embeddings"
     _no_split_modules = ["PangolinBlock"]
 
     @torch.no_grad()
@@ -112,7 +105,7 @@ class PangolinModel(PangolinPreTrainedModel):
         self.post_init()
 
     @merge_with_config_defaults
-    @capture_outputs
+    @can_return_tuple
     def forward(
         self,
         input_ids: Tensor | NestedTensor | None = None,
@@ -128,8 +121,6 @@ class PangolinModel(PangolinPreTrainedModel):
         output_contexts = kwargs.get("output_contexts", self.config.output_contexts)
         output_hidden_states = kwargs.get("output_hidden_states", self.config.output_hidden_states)
         record_contexts = bool(output_contexts) or bool(output_hidden_states)
-        kwargs["output_contexts"] = record_contexts
-        kwargs["output_hidden_states"] = record_contexts
 
         embedding_output = self.embeddings(
             input_ids=input_ids,
@@ -138,7 +129,8 @@ class PangolinModel(PangolinPreTrainedModel):
         )
 
         member_outputs = [
-            [member(embedding_output, **kwargs) for member in tissue_members] for tissue_members in self.members
+            [member(embedding_output, output_contexts=record_contexts) for member in tissue_members]
+            for tissue_members in self.members
         ]
         flat_outputs = [output for tissue_outputs in member_outputs for output in tissue_outputs]
 
@@ -153,9 +145,7 @@ class PangolinModel(PangolinPreTrainedModel):
         contexts: tuple[Tensor, ...] | None = None
         if record_contexts:
             per_member_contexts = [out.contexts for out in flat_outputs if out.contexts is not None]
-            if per_member_contexts:
-                num_stages = len(per_member_contexts[0])
-                contexts = tuple(_average_tensors([m[idx] for m in per_member_contexts]) for idx in range(num_stages))
+            contexts = tuple(_average_tensors(list(stage)) for stage in zip(*per_member_contexts))
 
         return PangolinModelOutput(
             last_hidden_state=last_hidden_state,
@@ -209,8 +199,8 @@ class PangolinForTokenPrediction(PangolinPreTrainedModel):
         >>> output = model(input_ids, labels=torch.rand(1, 5, 1))
         >>> output["logits"].shape
         torch.Size([1, 5, 1])
-        >>> output["loss"]  # doctest:+ELLIPSIS
-        tensor(..., grad_fn=<MseLossBackward0>)
+        >>> output["loss"].ndim, output["loss"].requires_grad
+        (0, True)
     """
 
     def __init__(self, config: PangolinConfig):
@@ -266,13 +256,9 @@ class PangolinModule(nn.Module):
         self.encoder = PangolinEncoder(config)
         self.prediction = PangolinPredictionHead(config)
 
-    def forward(
-        self,
-        inputs_embeds: Tensor,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> PangolinModuleOutput:
+    def forward(self, inputs_embeds: Tensor, output_contexts: bool = False) -> PangolinModuleOutput:
         embedding = self.projection(inputs_embeds)
-        outputs = self.encoder(embedding, **kwargs)
+        outputs = self.encoder(embedding, output_contexts=output_contexts)
         context = outputs.last_context
         probabilities = self.prediction(context).transpose(1, 2)
 
@@ -300,75 +286,39 @@ class PangolinEmbedding(nn.Module):
         attention_mask: Tensor | None = None,
         inputs_embeds: Tensor | NestedTensor | None = None,
     ) -> Tensor:
-        dtype = self._dtype_reference.dtype
         if inputs_embeds is None:
-            if isinstance(input_ids, NestedTensor):
-                storage = [F.one_hot(t, num_classes=self.vocab_size).to(dtype=dtype) for t in input_ids]
-                inputs_embeds = _nested_like(input_ids, storage)
-            else:
-                inputs_embeds = F.one_hot(input_ids, num_classes=self.vocab_size).to(dtype=dtype)
-        elif isinstance(inputs_embeds, NestedTensor):
-            inputs_embeds = _nested_like(inputs_embeds, [t.to(dtype=dtype) for t in inputs_embeds])
-        else:
-            inputs_embeds = inputs_embeds.to(dtype=dtype)
+            inputs_embeds = F.one_hot(input_ids, num_classes=self.vocab_size)
+        inputs_embeds = inputs_embeds.to(dtype=self._dtype_reference.dtype)
         if attention_mask is not None and not isinstance(inputs_embeds, NestedTensor):
             inputs_embeds = (inputs_embeds * attention_mask.unsqueeze(-1)).to(inputs_embeds.dtype)
-        inputs_embeds = inputs_embeds.transpose(1, 2)
-        if isinstance(inputs_embeds, NestedTensor):
-            storage = []
-            for t in inputs_embeds:
-                pad = torch.zeros(t.size(0), self.padding, device=t.device, dtype=t.dtype)
-                storage.append(torch.cat([pad, t, pad], dim=1))
-            inputs_embeds = _nested_like(inputs_embeds, storage)
-        else:
-            batch_size = inputs_embeds.size(0)
-            padding = torch.zeros(
-                batch_size, self.vocab_size, self.padding, device=inputs_embeds.device, dtype=inputs_embeds.dtype
-            )
-            inputs_embeds = torch.cat([padding, inputs_embeds, padding], dim=2)
-        return inputs_embeds
+        return F.pad(inputs_embeds.transpose(1, 2), (self.padding, self.padding))
 
 
 class PangolinEncoder(nn.Module):
     def __init__(self, config: PangolinConfig):
         super().__init__()
-        self.config = config
-        self.context = config.context
         self.padding = config.context // 2
         self.conv = nn.Conv1d(config.hidden_size, config.hidden_size, 1, padding="same")
         self.stages = nn.ModuleList([PangolinStage(config, **s) for s in config.stages])
-        self.context_recorder = PangolinContextRecorder()
         self.gradient_checkpointing = False
 
-    def forward(
-        self,
-        hidden_state: Tensor,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> PangolinModuleOutput:
-        record_contexts = kwargs.get("output_contexts", self.config.output_contexts) or kwargs.get(
-            "output_hidden_states", self.config.output_hidden_states
-        )
-        all_contexts: tuple[Tensor, ...] | None = () if record_contexts else None
+    def forward(self, hidden_state: Tensor, output_contexts: bool = False) -> PangolinModuleOutput:
         skip = self.conv(hidden_state)
-        if record_contexts:
-            trimmed_context = skip[:, :, self.padding : -self.padding].transpose(1, 2)
-            all_contexts = all_contexts + (self.context_recorder(trimmed_context),)  # type: ignore[operator]
+        contexts = []
         for stage in self.stages:
+            if output_contexts:
+                contexts.append(skip[:, :, self.padding : -self.padding].transpose(1, 2))
             if self.gradient_checkpointing and self.training:
-                hidden_state, skip = self._gradient_checkpointing_func(
-                    stage.__call__,
-                    hidden_state,
-                    skip,
-                    context_fn=lambda stage=stage: (nullcontext(), preserve_batch_norm_stats(stage)),
+                hidden_state, skip = checkpoint_with_batch_norm(
+                    self._gradient_checkpointing_func, stage, hidden_state, skip
                 )
             else:
                 hidden_state, skip = stage(hidden_state, skip)
-            if record_contexts:
-                trimmed_context = skip[:, :, self.padding : -self.padding].transpose(1, 2)
-                all_contexts = all_contexts + (self.context_recorder(trimmed_context),)  # type: ignore[operator]
 
         skip = skip[:, :, self.padding : -self.padding]
-        return PangolinModuleOutput(last_context=skip, contexts=all_contexts)
+        if output_contexts:
+            contexts.append(skip.transpose(1, 2))
+        return PangolinModuleOutput(last_context=skip, contexts=tuple(contexts) if output_contexts else None)
 
 
 class PangolinStage(nn.Module):
@@ -448,11 +398,6 @@ class PangolinPredictionHead(nn.Module):
         return torch.cat(outputs, dim=1)
 
 
-class PangolinContextRecorder(nn.Module):
-    def forward(self, context: Tensor) -> Tensor:
-        return context
-
-
 def _average_tensors(values: list[Tensor] | list[NestedTensor]) -> Tensor | NestedTensor:
     if isinstance(values[0], NestedTensor):
         stacked = torch.stack([v.tensor for v in values], dim=0)  # type: ignore[union-attr]
@@ -466,16 +411,6 @@ def _average_tensors(values: list[Tensor] | list[NestedTensor]) -> Tensor | Nest
             mask_value=reference.mask_value,
         )
     return torch.mean(torch.stack(values), dim=0)
-
-
-def _nested_like(reference: NestedTensor, tensors: list[Tensor]) -> NestedTensor:
-    """Build a NestedTensor that mirrors `reference`'s construction kwargs."""
-    return NestedTensor(
-        tensors,
-        batch_first=reference.batch_first,
-        padding_value=reference.padding_value,
-        mask_value=reference.mask_value,
-    )
 
 
 @dataclass
@@ -497,7 +432,7 @@ class PangolinModelOutput(ModelOutput):
             hidden_size)`. Skip vectors recorded after each stage, averaged across ensemble members.
         hidden_states (`tuple(torch.FloatTensor)`, *optional*, returned when `output_hidden_states=True` is passed or
             when `config.output_hidden_states=True`):
-            Same content as `contexts`; provided for compatibility with the Transformers hidden-states convention.
+            Same hidden states as `contexts`.
     """
 
     last_hidden_state: torch.FloatTensor | None = None
@@ -537,8 +472,3 @@ class PangolinTokenPredictorOutput(ModelOutput):
     logits: torch.FloatTensor | None = None
     contexts: tuple[torch.FloatTensor, ...] | None = None
     hidden_states: tuple[torch.FloatTensor, ...] | None = None
-
-
-PangolinPreTrainedModel._can_record_outputs = {
-    "contexts": PangolinContextRecorder,
-}

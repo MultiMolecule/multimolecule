@@ -47,20 +47,14 @@ class OpenSpliceAiStageConfig(FlatDict):
 
 class OpenSpliceAiConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a
-    [`OpenSpliceAiModel`][multimolecule.models.OpenSpliceAiModel]. It is used to instantiate an OpenSpliceAI model
-    according to the specified arguments, defining the model architecture. Instantiating a configuration with the
-    defaults will yield a similar configuration to that of the OpenSpliceAI
-    [Kuanhao-Chao/OpenSpliceAI](https://github.com/Kuanhao-Chao/OpenSpliceAI) `openspliceai-mane` 10000nt architecture.
+    Configuration for [`OpenSpliceAiModel`][multimolecule.models.OpenSpliceAiModel].
 
-    Configuration objects inherit from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig] and can be used to
-    control the model outputs. Read the documentation from [`PreTrainedConfig`][multimolecule.models.PreTrainedConfig]
-    for more information.
+    Defaults follow the OpenSpliceAI [Kuanhao-Chao/OpenSpliceAI](https://github.com/Kuanhao-Chao/OpenSpliceAI)
+    `openspliceai-mane` 10000nt architecture.
 
     Args:
         vocab_size:
-            Vocabulary size of the OpenSpliceAI model. Defines the number of different tokens that can be represented
-            by the `input_ids` passed when calling [`OpenSpliceAiModel`].
+            Number of tokens in the vocabulary.
             Defaults to 4 (the one-hot nucleotide channels `A`, `C`, `G`, `U`).
         context:
             The length of the context window. The input sequence will be padded with zeros of length `context // 2` on
@@ -82,17 +76,14 @@ class OpenSpliceAiConfig(PreTrainedConfig):
         num_labels:
             Number of output labels (neither / acceptor / donor).
         head:
-            The configuration of the prediction head.
+            Prediction head configuration.
         output_contexts:
             Whether to output the context vectors for each stage.
 
     Examples:
         >>> from multimolecule import OpenSpliceAiConfig, OpenSpliceAiModel
-        >>> # Initializing an OpenSpliceAI multimolecule/openspliceai style configuration
         >>> configuration = OpenSpliceAiConfig()
-        >>> # Initializing a model (with random weights) from the multimolecule/openspliceai style configuration
         >>> model = OpenSpliceAiModel(configuration)
-        >>> # Accessing the model configuration
         >>> configuration = model.config
     """
 
