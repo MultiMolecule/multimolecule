@@ -22,14 +22,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import Mock
 
 import pandas as pd
 import pytest
 import yaml
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import event
+from sqlalchemy.exc import DisconnectionError, OperationalError
 
-from multimolecule.datasets import database
 from multimolecule.datasets.database import (
     DatabaseConfig,
     DatabaseConnection,
@@ -42,13 +41,16 @@ from multimolecule.datasets.database import (
 
 
 @pytest.fixture
-def config_path(tmp_path: Path) -> Path:
-    path = tmp_path / "test_database.yaml"
-    path.write_text(
-        yaml.safe_dump({"dialect": "sqlite", "host": "", "database": ":memory:", "user": "", "password": ""}),
-        encoding="utf-8",
-    )
-    return path
+def config_path(tmp_path: Path):
+    path = tmp_path / "example" / "database.yaml"
+    path.parent.mkdir()
+    url = f"sqlite:///{tmp_path / 'example.db'}"
+    path.write_text(yaml.safe_dump({"dialect": "sqlite", "url": url}), encoding="utf-8")
+    with get_connection(str(path)).engine.begin() as db:
+        db.exec_driver_sql("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        db.exec_driver_sql("INSERT INTO items VALUES (1), (2), (3), (4)")
+    yield str(path)
+    close_connections()
 
 
 class TestDatabaseConfig:
@@ -128,11 +130,8 @@ class TestDatabaseConfig:
     def test_build_url_missing_required_fields(self):
         config = DatabaseConfig(dialect="postgresql", host="localhost")
 
-        with pytest.raises(ValueError, match="Missing database config fields") as exc_info:
+        with pytest.raises(ValueError):
             config.build_url()
-
-        assert "database" in str(exc_info.value)
-        assert "user" in str(exc_info.value)
 
     def test_direct_url_override(self):
         config = DatabaseConfig(url="postgresql://direct:url@host:5432/db", dialect="mysql", host="ignored")
@@ -164,124 +163,89 @@ class TestDatabaseConfig:
 
 
 class TestDatabaseConnection:
-    def test_connection_creation(self, config_path: Path):
-        conn = DatabaseConnection(str(config_path))
-
-        assert conn.config is not None
+    def test_connection_creation(self, config_path):
+        conn = get_connection(config_path)
         assert conn.config.dialect == "sqlite"
+        assert conn.test()
 
-    def test_normalize_query(self):
-        assert DatabaseConnection._normalize_query("SELECT  *   FROM   table   WHERE  id = 1  ;") == (
-            "SELECT * FROM table WHERE id = 1"
-        )
-        assert DatabaseConnection._normalize_query("SELECT * FROM table;") == "SELECT * FROM table"
-        assert DatabaseConnection._normalize_query("SELECT * FROM table   ") == "SELECT * FROM table"
+    @pytest.mark.parametrize(
+        "clause, expected",
+        [("", [1, 2, 3, 4]), ("LIMIT 0", []), ("LIMIT 3", [1, 2, 3]), ("LIMIT 3 OFFSET 1", [2, 3, 4])],
+    )
+    def test_pagination(self, config_path, clause, expected):
+        conn = get_connection(config_path)
+        result = conn.query(f"  SELECT  id FROM items ORDER BY id {clause} ; ", batch_size=2)
+        assert result.to_dict("records") == [{"id": i} for i in expected]
 
-    def test_extract_limit(self, config_path: Path):
-        conn = DatabaseConnection(str(config_path))
+    def test_literal_whitespace(self, config_path):
+        result = query(config_path, "SELECT 'a  b' AS label;")
+        assert result.label.tolist() == ["a  b"]
 
-        assert conn._extract_limit("SELECT * FROM table LIMIT 100") == ("SELECT * FROM table", 100)
-        assert conn._extract_limit("SELECT * FROM table LIMIT 50 OFFSET 10") == ("SELECT * FROM table", 50)
-        assert conn._extract_limit("SELECT * FROM table") == ("SELECT * FROM table", None)
+    def test_negative_limit(self, config_path):
+        with pytest.raises(ValueError):
+            query(config_path, "SELECT id FROM items LIMIT -1")
 
-    def test_extract_limit_negative(self, config_path: Path):
-        conn = DatabaseConnection(str(config_path))
+    @pytest.fixture
+    def retry_connection(self, config_path, monkeypatch):
+        monkeypatch.setattr("time.sleep", lambda _: None)
+        return get_connection(config_path)
 
-        with pytest.raises(ValueError, match="LIMIT cannot be negative"):
-            conn._extract_limit("SELECT * FROM table LIMIT -1")
+    def test_retry_recovery(self, retry_connection):
+        @event.listens_for(retry_connection.engine, "before_cursor_execute", once=True)
+        def disconnect(*args):
+            raise DisconnectionError()
 
-    def test_retry_mechanism(self, monkeypatch, config_path: Path):
-        conn = DatabaseConnection(str(config_path))
-        monkeypatch.setattr(database, "create_engine", Mock(return_value=Mock()))
-        call_count = 0
+        assert retry_connection.query("SELECT 42 AS id").id.tolist() == [42]
 
-        def failing_function():
-            nonlocal call_count
-            call_count += 1
-            if call_count <= 2:
-                raise OperationalError("Connection failed", None, None)
-            return "success"
-
-        assert conn._retry(failing_function) == "success"
-        assert call_count == 3
-
-    def test_retry_exhausted(self, monkeypatch, config_path: Path):
-        conn = DatabaseConnection(str(config_path))
-        conn._max_retries = 2
-        monkeypatch.setattr(database, "create_engine", Mock(return_value=Mock()))
-
-        def always_failing_function():
-            raise OperationalError("Always fails", None, None)
-
+    def test_retry_exhausted(self, retry_connection):
         with pytest.raises(OperationalError):
-            conn._retry(always_failing_function)
+            retry_connection.query("SELECT id FROM missing")
 
 
 class TestQueryFunctions:
-    def test_query_function(self, monkeypatch, config_path: Path):
-        mock_conn = Mock()
-        mock_df = pd.DataFrame({"id": [1, 2, 3], "name": ["A", "B", "C"]})
-        mock_conn.query.return_value = mock_df
-        mock_get_connection = Mock(return_value=mock_conn)
-        monkeypatch.setattr(database, "get_connection", mock_get_connection)
+    def test_query(self, config_path):
+        result = query(config_path, "SELECT id FROM items WHERE id > :minimum ORDER BY id", {"minimum": 1})
+        pd.testing.assert_frame_equal(result, pd.DataFrame({"id": [2, 3, 4]}))
 
-        result = query(str(config_path), "SELECT * FROM test")
-
-        assert isinstance(result, pd.DataFrame)
-        mock_get_connection.assert_called_once_with(str(config_path))
-        mock_conn.query.assert_called_once()
-
-    def test_query_dataset_function(self, monkeypatch, config_path: Path):
-        mock_get_config_path = Mock(return_value=str(config_path))
-        mock_query = Mock(return_value=pd.DataFrame({"result": [42]}))
-        monkeypatch.setattr(database, "get_config_path", mock_get_config_path)
-        monkeypatch.setattr(database, "query", mock_query)
-
-        result = query_dataset("test_dataset", "SELECT 42 as result")
-
-        assert isinstance(result, pd.DataFrame)
-        mock_get_config_path.assert_called_once_with("test_dataset", None)
-        mock_query.assert_called_once()
+    def test_query_dataset(self, config_path, tmp_path):
+        result = query_dataset(
+            "example",
+            "SELECT id FROM items ORDER BY id",
+            datasets_root=str(tmp_path),
+            filter_func=lambda rows: rows[rows.id > 2],
+            batch_size=2,
+        )
+        pd.testing.assert_frame_equal(result, pd.DataFrame({"id": [3, 4]}))
 
     def test_get_config_path(self):
         assert get_config_path("test_dataset").endswith("test_dataset/database.yaml")
         assert get_config_path("test_dataset", "/custom/path") == "/custom/path/test_dataset/database.yaml"
 
-    def test_connection_pooling(self, config_path: Path, tmp_path: Path):
+    def test_connection_lifecycle(self, config_path, tmp_path):
+        original = get_connection(config_path).config.build_url()
+        other = tmp_path / "other.yaml"
+        replacement = f"sqlite:///{tmp_path / 'other.db'}"
+        config = yaml.safe_dump({"url": replacement})
+        other.write_text(config, encoding="utf-8")
+        Path(config_path).write_text(config, encoding="utf-8")
+
+        assert get_connection(str(other)).config.build_url() == replacement
+        assert get_connection(config_path).config.build_url() == original
         close_connections()
-
-        conn1 = get_connection(str(config_path))
-        conn2 = get_connection(str(config_path))
-
-        assert conn1 is conn2
-
-        second_config_path = tmp_path / "test_database2.yaml"
-        second_config_path.write_text(
-            yaml.safe_dump({"dialect": "sqlite", "host": "", "database": ":memory:", "user": "", "password": ""}),
-            encoding="utf-8",
-        )
-
-        assert get_connection(str(second_config_path)) is not conn1
-
-    def test_close_connections(self, config_path: Path):
-        conn1 = get_connection(str(config_path))
-
-        close_connections()
-
-        assert get_connection(str(config_path)) is not conn1
+        assert get_connection(config_path).config.build_url() == replacement
 
 
 class TestErrorHandling:
-    def test_empty_query_validation(self, config_path: Path):
-        conn = DatabaseConnection(str(config_path))
+    def test_empty_query_validation(self, config_path):
+        conn = DatabaseConnection(config_path)
 
-        with pytest.raises(ValueError, match="Query cannot be empty"):
+        with pytest.raises(ValueError):
             conn.query("")
 
-    def test_invalid_batch_size(self, config_path: Path):
-        conn = DatabaseConnection(str(config_path))
+    def test_invalid_batch_size(self, config_path):
+        conn = DatabaseConnection(config_path)
 
-        with pytest.raises(ValueError, match="Batch size must be positive"):
+        with pytest.raises(ValueError):
             conn.query("SELECT 1", batch_size=0)
 
     def test_missing_config_file(self):

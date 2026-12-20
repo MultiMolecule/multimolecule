@@ -20,6 +20,7 @@
 # <https://multimolecule.danling.org/about/license-faq>.
 
 import pyarrow as pa
+import pytest
 import torch
 
 from multimolecule.data.utils import infer_discrete_map, map_value, truncate_batch, truncate_value
@@ -52,8 +53,9 @@ class TestTruncateBatch:
 
 
 class TestInferDiscreteMap:
-    def test_string_column_skips_nulls(self):
-        column = pa.array(["abc", None, "ba"])
+    @pytest.mark.parametrize("dtype", [pa.string(), pa.large_string()])
+    def test_string_column_skips_nulls(self, dtype):
+        column = pa.array(["abc", None, "ba"], type=dtype)
 
         assert infer_discrete_map(column) == {"a": 0, "b": 1, "c": 2}
 

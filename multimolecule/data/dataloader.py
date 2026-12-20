@@ -44,15 +44,13 @@ class DataLoader(data.DataLoader):
         collate_fn: Callable[..., Any] = no_collate,
         **kwargs: Any,
     ) -> None:
-        is_train = None
-        if hasattr(dataset, "train"):
-            is_train = dataset.train
-        elif hasattr(dataset, "split"):
-            is_train = dataset.split in defaults.TRAIN_SPLITS
         if shuffle is None:
-            if is_train is None:
+            if hasattr(dataset, "train"):
+                shuffle = dataset.train
+            elif hasattr(dataset, "split"):
+                shuffle = dataset.split in defaults.TRAIN_SPLITS
+            if shuffle is None:
                 raise ValueError("`shuffle` must be specified if dataset is not a MultiMolecule Dataset")
-            shuffle = is_train
         if drop_last is None:
             drop_last = False
         if distributed is None:

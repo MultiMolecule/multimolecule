@@ -51,7 +51,7 @@ class Task:
     num_labels: int = 1
 
     def __post_init__(self):
-        if self.type in (TaskType.Binary) and self.num_labels != 1:
+        if self.type == TaskType.Binary and self.num_labels != 1:
             raise ValueError(f"num_labels must be 1 for {self.type} task")
         if self.type in (TaskType.MultiClass, TaskType.MultiLabel) and self.num_labels == 1:
             raise ValueError(f"num_labels must not be 1 for {self.type} task")

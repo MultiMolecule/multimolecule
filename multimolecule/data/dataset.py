@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from typing import Any, List, Tuple
 from warnings import warn
 
@@ -31,6 +32,7 @@ import danling as dl
 import datasets
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 from chanfig import NestedDict
 from danling import NestedTensor
@@ -80,74 +82,45 @@ alphabets = {
 datasets.disable_progress_bars()
 
 
+def _discrete_feature(feature, task: Task | None):
+    if isinstance(feature, (datasets.List, datasets.LargeList)):
+        return replace(feature, feature=_discrete_feature(feature.feature, task))
+    ids = datasets.Value("int64")
+    if feature.dtype in ("string", "large_string") and (task is None or task.level != TaskLevel.Sequence):
+        return datasets.List(ids)
+    return ids
+
+
 @DATASETS.register("auto", default=True)
 class Dataset(datasets.Dataset):
     r"""
-    The base class for all datasets.
-
-    Dataset is a subclass of [`datasets.Dataset`][] that provides additional functionality for handling structured data.
-    It has three main features:
-
-    - column identification: identify the special columns (sequence and structure columns) in the dataset.
-    - tokenization: tokenize the sequence columns in the dataset using a pretrained tokenizer.
-    - task inference: infer the task type and level of each label column in the dataset.
-
-    Attributes:
-        tasks: A nested dictionary of [`Task`][]s for each label column in the dataset.
-        tokenizer: The pretrained tokenizer to use for tokenization.
-        truncation: Whether to truncate sequences that exceed the maximum length of the tokenizer.
-        max_seq_length: The maximum length of the input sequences.
-        data_cols: The names of all columns in the dataset.
-        feature_cols: The names of the feature columns in the dataset.
-        label_cols: The names of the label columns in the dataset.
-        sequence_cols: The names of the sequence columns in the dataset.
-        column_names_map: A mapping of column names to new column names.
-        preprocess: Whether to preprocess the dataset.
+    A [`datasets.Dataset`][] that tokenizes sequences and infers a prediction task for each label column.
 
     Args:
-        data: The dataset. This can be a path to a file, a tag on the Hugging Face Hub, a pyarrow.Table,
-            a [dict][], a [list][], or a [pandas.DataFrame][].
-        split: The split of the dataset.
-        tokenizer: A pretrained tokenizer to use for tokenization.
-            Either `tokenizer` or `pretrained` must be specified.
-        pretrained: The name of a pretrained tokenizer to use for tokenization.
-            Either `tokenizer` or `pretrained` must be specified.
-        feature_cols: The names of the feature columns in the dataset.
-            Will be inferred automatically if not specified.
-        label_cols: The names of the label columns in the dataset.
-            Will be inferred automatically if not specified.
-        id_cols: The names of the ID columns in the dataset.
-            Will be inferred automatically if not specified.
-        preprocess: Whether to preprocess the dataset.
-            Preprocessing involves pre-tokenizing the sequences using the tokenizer.
-            Defaults to `True`.
-        auto_rename_sequence_col: Whether to automatically rename sequence columns to standard name.
-            Only works when there is exactly one sequence column
-            You can control the naming through `multimolecule.defaults.SEQUENCE_COL_NAME`.
-            For more refined control, use `column_names_map`.
-        auto_rename_label_col: Whether to automatically rename label column to standard name.
-            Only works when there is exactly one label column.
-            You can control the naming through `multimolecule.defaults.LABEL_COL_NAME`.
-            For more refined control, use `column_names_map`.
-        column_names_map: A mapping of column names to new column names.
-            This is useful for renaming columns to inputs that are expected by a model.
-            Defaults to `None`.
-        truncation: Whether to truncate sequences that exceed the maximum length of the tokenizer.
-            Defaults to `False`.
-        max_seq_length: The maximum length of the input sequences.
-            Defaults to the `model_max_length` of the tokenizer.
-        tasks: A mapping of [`Tasks`][]s.
-            Will be inferred automatically if not specified.
-        discrete_map: A mapping of column names to discrete mappings.
-            This is useful for mapping the raw value to nominal value in classification tasks.
-            Will be inferred automatically if not specified.
-        nan_process: How to handle NaN and inf values in the dataset.
-            Can be "ignore", "error", "drop", or "fill". Defaults to "ignore".
-        fill_value: The value to fill NaN and inf values with.
-            Defaults to 0.
-        info: The dataset info.
-        indices_table: The indices table.
-        fingerprint: The fingerprint of the dataset.
+        data: Local file, Hugging Face dataset ID, Arrow table, DataFrame, dictionary or list.
+        split: Dataset split to load.
+        feature_cols: Input columns. Inferred when omitted.
+        label_cols: Target columns. Inferred when omitted.
+        id_cols: Identifier columns. Inferred when omitted.
+        sequence_cols: Columns containing strings or token IDs already formatted by the tokenizer.
+        ignored_cols: Columns omitted from batches and automatic label detection. Defaults to the identifier columns.
+        auto_rename_sequence_col: Rename the single sequence column to `multimolecule.defaults.SEQUENCE_COL_NAME`.
+        auto_rename_label_col: Rename a single label column to `multimolecule.defaults.LABEL_COL_NAME`. Off by default.
+        column_names_map: Rename matching source columns in each split. Explicit names take precedence.
+        tasks: Tasks keyed by final label names. Inferred when omitted.
+        discrete_map: Class IDs keyed by final column names. Reuse the training split's mappings on other splits.
+        sequence_type: Sequence type used to select the default tokenizer.
+        tokenizer: Tokenizer instance. Takes precedence over `pretrained`.
+        pretrained: Tokenizer name or path. Defaults to the tokenizer for the inferred sequence type.
+        truncation: Truncate sequences and their token or contact labels to fit `max_seq_length`. Defaults to `True`.
+        max_seq_length: Token limit including special tokens. Defaults to the tokenizer's `model_max_length`.
+        nan_process: How to handle missing or infinite values. One of `ignore` (default), `error`, `drop` or `fill`.
+        fill_value: Replacement for missing values when `nan_process="fill"`. Defaults to 0.
+        info: Hugging Face dataset metadata.
+        indices: Row indices or an Arrow index table.
+        fingerprint: Dataset fingerprint.
+        preprocess: Tokenize and transform data at construction time. By default, transformations run on access.
+        train: Whether this is a training split. Inferred from `split` when omitted.
     """
 
     _id_cols: List
@@ -155,6 +128,7 @@ class Dataset(datasets.Dataset):
     _label_cols: List
 
     _sequence_cols: List
+    _encoded_cols: List
     _secondary_structure_cols: List
     _sequence_type: str
 
@@ -174,7 +148,7 @@ class Dataset(datasets.Dataset):
 
     def __init__(
         self,
-        data: Table | DataFrame | dict | list | str,
+        data: Table | pa.Table | DataFrame | dict | list | str,
         split: datasets.NamedSplit | None = None,
         feature_cols: List | None = None,
         label_cols: List | None = None,
@@ -185,7 +159,7 @@ class Dataset(datasets.Dataset):
         auto_rename_label_col: bool | None = None,
         column_names_map: Mapping[str, str] | None = None,
         tasks: Mapping[str, Task] | None = None,
-        discrete_map: Mapping[str, int] | None = None,
+        discrete_map: Mapping[str, Mapping[str | int, int]] | None = None,
         sequence_type: str | None = None,
         tokenizer: PreTrainedTokenizerBase | None = None,
         pretrained: str | None = None,
@@ -227,33 +201,32 @@ class Dataset(datasets.Dataset):
             train=train,
         )
 
+    @classmethod
     def build_table(
-        self,
-        data: Table | DataFrame | dict | str,
+        cls,
+        data: Table | pa.Table | DataFrame | dict | list | str,
         split: datasets.NamedSplit | None = None,
         feature_cols: List | None = None,
         label_cols: List | None = None,
         nan_process: str | None = "ignore",
         fill_value: str | int | float = 0,
-    ) -> datasets.table.Table:
+    ) -> Tuple[Table | pa.Table, datasets.NamedSplit | None]:
         splits = ()
-        is_hf_dataset = False
         if isinstance(data, str):
             with suppress(FileNotFoundError):
                 splits = get_dataset_split_names(data)
-                is_hf_dataset = bool(splits)
-        if is_hf_dataset:
-            data, split = self._build_table_from_datasets(data, split, splits)
+        if isinstance(data, str) and splits:
+            data, split = cls._build_table_from_datasets(data, split, splits)
         else:
-            data, split = self._build_table_from_local_dataset(data, split)
+            data, split = cls._build_table_from_local_dataset(data, split)
         if feature_cols is not None and label_cols is not None:
             data = data.select(feature_cols + label_cols)
-        data = self.process_nan(data, nan_process=nan_process, fill_value=fill_value)
+        data = cls.process_nan(data, nan_process=nan_process, fill_value=fill_value)
         return data, split
 
+    @staticmethod
     def _build_table_from_datasets(
-        self,
-        data: Table | DataFrame | dict | str,
+        data: str,
         split: datasets.NamedSplit | None = None,
         splits: Sequence[datasets.NamedSplit] | None = None,
     ) -> Tuple[datasets.table.Table, datasets.NamedSplit]:
@@ -267,11 +240,13 @@ class Dataset(datasets.Dataset):
             raise ValueError(f"Found the following splits in the dataset: {splits}, but {split} is not one of them.")
         return datasets.load_dataset(data, split=split).data, split
 
+    @staticmethod
     def _build_table_from_local_dataset(
-        self,
-        data: Table | DataFrame | dict | str,
+        data: Table | pa.Table | DataFrame | dict | list | str,
         split: datasets.NamedSplit | None = None,
-    ) -> Tuple[datasets.table.Table, datasets.NamedSplit]:
+    ) -> Tuple[Table | pa.Table, datasets.NamedSplit | None]:
+        if isinstance(data, (Table, pa.Table)):
+            return data, split
         if isinstance(data, str):
             data = dl.load_pandas(data)
         if isinstance(data, dict):
@@ -300,7 +275,7 @@ class Dataset(datasets.Dataset):
         sequence_cols: List | None = None,
         ignored_cols: List | None = None,
         tasks: Mapping[str, Task] | None = None,
-        discrete_map: Mapping[str, int] | None = None,
+        discrete_map: Mapping[str, Mapping[str | int, int]] | None = None,
         auto_rename_sequence_col: bool | None = None,
         auto_rename_label_col: bool | None = None,
         column_names_map: Mapping[str, str] | None = None,
@@ -313,16 +288,11 @@ class Dataset(datasets.Dataset):
         train: bool | None = None,
     ) -> None:
         r"""
-        Perform pre-processing steps after initialization.
-
-        It first identifies the special columns (sequence and structure columns) in the dataset.
-        Then it sets the feature and label columns based on the input arguments.
-        If `auto_rename_sequence_col` is `True`, it will automatically rename the sequence column.
-        If `auto_rename_label_col` is `True`, it will automatically rename the label column.
-        Finally, it sets the [`transform`][datasets.Dataset.set_transform] function based on the `preprocess` flag.
+        Identify columns, configure tokenization and tasks, and set up batch transforms.
         """
 
         # Process columns
+        self.ignored_cols = ignored_cols or []
         self.identify_special_cols(
             feature_cols=feature_cols,
             label_cols=label_cols,
@@ -330,24 +300,22 @@ class Dataset(datasets.Dataset):
             sequence_cols=sequence_cols,
             sequence_type=sequence_type,
         )
-        self.ignored_cols = ignored_cols or self.id_cols
+        if ignored_cols is None:
+            self.ignored_cols = self.id_cols
         if auto_rename_sequence_col is not None:
             self.auto_rename_sequence_col = auto_rename_sequence_col
         if auto_rename_label_col is not None:
             self.auto_rename_label_col = auto_rename_label_col
-        if column_names_map is None:
-            column_names_map = {}
+        names = {src: dst for src, dst in (column_names_map or {}).items() if src in self.column_names}
         if self.auto_rename_sequence_col:
             if len(self.sequence_cols) != 1:
                 raise ValueError("auto_rename_sequence_col can only be used when there is exactly one sequence column.")
-            column_names_map[self.sequence_cols[0]] = defaults.SEQUENCE_COL_NAME  # type: ignore[index]
-        if self.auto_rename_label_col:
-            if len(self.label_cols) != 1:
-                raise ValueError("auto_rename_label_col can only be used when there is exactly one label column.")
-            column_names_map[self.label_cols[0]] = defaults.LABEL_COL_NAME  # type: ignore[index]
-        self.column_names_map = column_names_map
-        if self.column_names_map:
-            self.rename_columns(self.column_names_map)
+            names.setdefault(self.sequence_cols[0], defaults.SEQUENCE_COL_NAME)
+        if self.auto_rename_label_col and len(self.label_cols) == 1:
+            names.setdefault(self.label_cols[0], defaults.LABEL_COL_NAME)
+        self.column_names_map = names
+        if names:
+            self.rename_columns(names)
 
         # Initialize tokenizer
         if tokenizer is None:
@@ -358,48 +326,44 @@ class Dataset(datasets.Dataset):
             tokenizer = AutoTokenizer.from_pretrained(pretrained)
         if max_seq_length is None:
             max_seq_length = tokenizer.model_max_length
-        else:
-            tokenizer.model_max_length = max_seq_length
         self.tokenizer = tokenizer
         self.max_seq_length = max_seq_length
         if truncation is not None:
             self.truncation = truncation
-        if self.tokenizer.cls_token is not None:
-            self.seq_length_offset += 1
-        if self.tokenizer.sep_token is not None and self.tokenizer.sep_token != self.tokenizer.eos_token:
-            self.seq_length_offset += 1
-        if self.tokenizer.eos_token is not None:
-            self.seq_length_offset += 1
+        self.seq_length_offset = tokenizer.num_special_tokens_to_add(pair=False)
+        self._kmer_overlap = 0 if getattr(tokenizer, "codon", False) else getattr(tokenizer, "nmers", 1) - 1
+        self._fixed_levels = (TaskLevel.Contact,) if self._kmer_overlap else (TaskLevel.Contact, TaskLevel.Token)
 
-        # Infer Tasks & Discrete Map
         if tasks is not None:
-            self.tasks = tasks
+            self.tasks = {name: tasks[name] for name in self.label_cols}
         else:
             self.infer_tasks()
         if discrete_map is not None:
-            self._discrete_map = discrete_map
+            self._discrete_map = {name: discrete_map[name] for name in self.data_cols if name in discrete_map}
         if train is None:
-            if self.split is not None:
-                train = self.split.lower() in defaults.TRAIN_SPLITS
-            else:
-                warn("Neither split nor train is specified. Assuming the dataset is for evaluation.")
-                train = False
+            train = self.split is not None and self.split.lower() in defaults.TRAIN_SPLITS
         self.train = train
 
         # Preprocess
         if preprocess is not None:
             self.preprocess = preprocess
         if self.preprocess:
+            # Infer class IDs before map materializes the selected rows.
+            discrete_map = self.discrete_map
             self.update(self.map(self.tokenization))
             if self.secondary_structure_cols:
                 self.update(self.map(self.convert_secondary_structure))
-            if self.discrete_map:
-                self.update(self.map(self.map_discrete))
+            if discrete_map:
+                # A batch of missing labels cannot establish the type of the mapped class IDs.
+                features = self.features
+                for name in discrete_map:
+                    features[name] = _discrete_feature(features[name], self.tasks.get(name))
+                self.update(self.map(self.map_discrete, batched=True, features=features))
             fn_kwargs = {
-                "columns": [name for name, task in self.tasks.items() if task.level in ["token", "contact"]],
+                "columns": [name for name, task in self.tasks.items() if task.level in self._fixed_levels],
                 "max_seq_length": self.max_seq_length - self.seq_length_offset,
             }
-            if self.truncation and 0 < self.max_seq_length < 2**32:
+            if self.truncation and fn_kwargs["columns"] and 0 < self.max_seq_length < 2**32:
                 self.update(self.map(self.truncate, fn_kwargs=fn_kwargs))
         self.set_transform(self.transform)
 
@@ -410,14 +374,22 @@ class Dataset(datasets.Dataset):
         See Also:
             [`collate`][multimolecule.Dataset.collate]
         """
+        if not self.preprocess and self.truncation:
+            for col in self.sequence_cols:
+                if col not in batch or (isinstance(batch[col][0], str) and not self._kmer_overlap):
+                    continue
+                batch = {key: list(values) for key, values in batch.items()}
+                for i, ids in enumerate(batch[col]):
+                    if not isinstance(ids, str) and len(ids) <= self.max_seq_length:
+                        continue
+                    row = {key: values[i] for key, values in batch.items()}
+                    for key, value in self._truncate_sequence(row, col).items():
+                        batch[key][i] = value
         return {k: self.collate(k, v) for k, v in batch.items() if k not in self.ignored_cols}
 
     def collate(self, col: str, data: Any) -> Tensor | NestedTensor | None:
         r"""
-        Collate the data for a column.
-
-        If the column is a sequence column, it will tokenize the data if `tokenize` is `True`.
-        Otherwise, it will return a tensor or nested tensor.
+        Tokenize sequence columns and collate values into dense or variable-length batches.
         """
         if col in self.sequence_cols:
             if isinstance(data[0], str):
@@ -427,9 +399,14 @@ class Dataset(datasets.Dataset):
             if col in self.secondary_structure_cols:
                 data = [torch.tensor(dot_bracket_to_contact_map(d)) for d in data]
             elif col in self.discrete_map:
-                data = map_value(data, self.discrete_map[col])
-            if col in self.tasks:
-                data = truncate_batch(data, self.max_seq_length - self.seq_length_offset, self.tasks[col].level)
+                data = map_value(data, self.discrete_map[col], self.tasks.get(col))
+            if self.truncation and col in self.tasks and self.tasks[col].level in self._fixed_levels:
+                data = truncate_batch(
+                    data,
+                    self.max_seq_length - self.seq_length_offset,
+                    self.tasks[col].level,
+                    self.tokenizer.truncation_side,
+                )
         if col in self.tasks or col in self.discrete_map:
             ignore_value = float("nan") if col in self.tasks and self.tasks[col].type == TaskType.Regression else -100
             data = [
@@ -463,34 +440,57 @@ class Dataset(datasets.Dataset):
                 raise ValueError("sequence_col must be specified if there are multiple sequence columns.")
             sequence_col = self.sequence_cols[0]
         if label_col in self.secondary_structure_cols:
-            task = Task(TaskType.Binary, level=TaskLevel.Contact, num_labels=1)
-            warn(
-                f"Secondary structure columns are assumed to be {task}. "
-                "Please explicitly specify the task if this is not the case."
-            )
-            return task
+            warn(f"Inferred a binary contact task for RNA secondary structure column {label_col!r}.", stacklevel=2)
+            return Task(TaskType.Binary, level=TaskLevel.Contact, num_labels=1)
         sequence = self._data.column(sequence_col)
         column = self._data.column(label_col)
-        return infer_task(
-            sequence,
-            column,
-            truncation=self.truncation,
-            max_seq_length=self.max_seq_length,
-            seq_length_offset=self.seq_length_offset,
-        )
+        masks = self._data.column(self._mask_col) if self._mask_col in self.column_names else None
+        if column.null_count:
+            valid = column.is_valid()
+            sequence, column = sequence.filter(valid), column.filter(valid)
+            if masks is not None:
+                masks = masks.filter(valid)
+            if not len(column):
+                raise ValueError(f"No labels for column {label_col}.")
+
+        if pa.types.is_string(sequence.type) or pa.types.is_large_string(sequence.type):
+            return infer_task(sequence, column)
+        # Compare each label's outer axis with the full encoded width before removing padding.
+        if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+            widths = pc.utf8_length(column)
+        elif pa.types.is_nested(column.type):
+            widths = pc.list_value_length(column)
+        else:
+            return infer_task(sequence, column, seq_length_offset=self.seq_length_offset)
+        lengths = []
+        for i, (ids, width) in enumerate(zip(sequence, widths)):
+            length = len(ids) - self.seq_length_offset
+            width = width.as_py()
+            if width not in (length, length + self._kmer_overlap):
+                mask = masks[i].as_py() if masks is not None else None
+                length -= self._padding(ids.values.to_numpy(zero_copy_only=False), mask)
+            lengths.append(width if width == length + self._kmer_overlap else length)
+        return infer_task(sequence, column, lengths=lengths)
 
     def infer_discrete_map(self, discrete_map: Mapping | None = None):
         self._discrete_map = discrete_map or NestedDict()
         ignored_cols = set(self.discrete_map.keys()) | set(self.sequence_cols) | set(self.secondary_structure_cols)
+        ignored_cols.update(self._encoded_cols)
+        ignored_cols.update((self._mask_col, "alternative_attention_mask"))
+        ignored_cols.update(set(self.feature_cols).intersection(defaults.SEQUENCE_COL_NAMES))
         data_cols = [i for i in self.data_cols if i not in ignored_cols]
         for col in data_cols:
-            discrete_map = infer_discrete_map(self._data.column(col))
+            discrete_map = infer_discrete_map(self._data.column(col), self.tasks.get(col))
             if discrete_map:
                 self._discrete_map[col] = discrete_map  # type: ignore[index]
         return self._discrete_map
 
     def __getitems__(self, keys: int | slice | Iterable[int]) -> Any:
         return self.__getitem__(keys)
+
+    @staticmethod
+    def get_id_cols(column_names: Sequence[str], id_cols: List | None = None) -> List:
+        return [col for col in column_names if col.lower() in defaults.ID_COL_NAMES] if id_cols is None else id_cols
 
     def identify_special_cols(
         self,
@@ -501,7 +501,7 @@ class Dataset(datasets.Dataset):
         sequence_type: str | None = None,
     ) -> Sequence:
         all_cols = self.data.column_names
-        self._id_cols = id_cols or [i for i in all_cols if i.lower() in defaults.ID_COL_NAMES]
+        self._id_cols = self.get_id_cols(all_cols, id_cols)
         self._sequence_cols = list(sequence_cols) if sequence_cols else []
         self._sequence_type = sequence_type  # type: ignore[assignment]
 
@@ -524,7 +524,7 @@ class Dataset(datasets.Dataset):
         if not sequence_cols:
             explicit_label_cols = set(label_cols) if label_cols else set()
             for col, chars in unique_chars_upper.items():
-                if col in explicit_label_cols:
+                if col in explicit_label_cols or col in self.ignored_cols:
                     continue
                 if col.lower() in defaults.SECONDARY_STRUCTURE_COL_NAMES:
                     continue
@@ -550,14 +550,19 @@ class Dataset(datasets.Dataset):
         ]
 
         data_cols = [i for i in all_cols if i not in self.id_cols]
+        self._mask_col = "attention_mask"
         if label_cols is None:
             if feature_cols is None:
-                feature_cols = [i for i in data_cols if i in defaults.SEQUENCE_COL_NAMES]
-            label_cols = [i for i in data_cols if i not in feature_cols]
+                features = {*defaults.SEQUENCE_COL_NAMES, *self.sequence_cols, self._mask_col}
+                feature_cols = [col for col in data_cols if col in features]
+            label_cols = [i for i in data_cols if i not in feature_cols and i not in self.ignored_cols]
         self._label_cols = label_cols
         if feature_cols is None:
             feature_cols = [i for i in data_cols if i not in self.label_cols]
         self._feature_cols = feature_cols
+        self._encoded_cols = [
+            col for col in feature_cols if col in defaults.SEQUENCE_COL_NAMES and col not in self.sequence_cols
+        ]
         missing_feature_cols = set(self.feature_cols).difference(data_cols)
         if missing_feature_cols:
             raise ValueError(f"{missing_feature_cols} are specified in feature_cols, but not found in dataset.")
@@ -567,62 +572,142 @@ class Dataset(datasets.Dataset):
         return string_cols
 
     def tokenize(self, string: str) -> Tensor:
-        return self.tokenizer(string, return_attention_mask=False, truncation=self.truncation)["input_ids"]
+        # Tokenizers with no model limit use a sentinel too large for explicit truncation.
+        limit = self.truncation and self.max_seq_length != self.tokenizer.model_max_length
+        return self.tokenizer(
+            string,
+            return_attention_mask=False,
+            truncation=self.truncation,
+            max_length=self.max_seq_length if limit else None,
+        )["input_ids"]
 
-    def tokenization(self, data: Mapping[str, str]) -> Mapping[str, Tensor]:
-        return {col: self.tokenize(data[col]) for col in self.sequence_cols}
+    def _boundary_tokens(self, left: bool) -> tuple:
+        if left:
+            return self.tokenizer.bos_token_id, self.tokenizer.cls_token_id
+        return self.tokenizer.eos_token_id, self.tokenizer.sep_token_id
+
+    def _padding(self, ids: Sequence[int], mask: Sequence[int] | None = None) -> int:
+        values, pad = (ids, self.tokenizer.pad_token_id) if mask is None else (mask, 0)
+        left = self.tokenizer.padding_side == "left"
+        padding = 0
+        while padding < len(values) and values[padding if left else -1 - padding] == pad:
+            padding += 1
+        # Preserve the boundary token when it doubles as padding.
+        return padding - int(mask is None and padding > 0 and pad in self._boundary_tokens(left))
+
+    def _truncate_sequence(self, data: Mapping, col: str) -> dict:
+        ids = data[col]
+        if isinstance(ids, str):
+            width = len(ids) - self._kmer_overlap
+            excess = width + self.seq_length_offset - self.max_seq_length
+            return self._truncate_labels(data, width, 0, excess) if excess > 0 else {}
+        excess = len(ids) - self.max_seq_length
+        if not self.truncation or excess <= 0:
+            return {col: ids}
+
+        # Remove excess padding from every padded axis before truncating content.
+        padding = min(self._padding(ids, data.get(self._mask_col)), excess)
+        start = padding if self.tokenizer.padding_side == "left" else 0
+        stop = start + len(ids) - padding
+        excess -= padding
+        left = self.tokenizer.truncation_side == "left"
+        boundary = int(ids[start if left else stop - 1] in self._boundary_tokens(left))
+        cut = start + boundary if left else stop - excess - boundary
+
+        result = {
+            key: data[key][start:cut] + data[key][cut + excess : stop] for key in (col, self._mask_col) if key in data
+        }
+        if padding or self._kmer_overlap:
+            result.update(self._truncate_labels(data, len(ids) - self.seq_length_offset, padding, excess))
+        return result
+
+    def _truncate_labels(self, data: Mapping, width: int, padding: int, excess: int) -> dict:
+        result = {}
+        for name, task in self.tasks.items():
+            if task.level == TaskLevel.Sequence or name not in data:
+                continue
+            value = data[name]
+            level = TaskLevel.Token if isinstance(value, str) else task.level
+            overlap = self._kmer_overlap if task.level == TaskLevel.Token else 0
+            if padding and len(value) == width + overlap:
+                value = truncate_value(value, len(value) - padding, level, self.tokenizer.padding_side)
+            # Removing one overlapping k-mer removes one position for both token and nucleotide labels.
+            if overlap and excess:
+                value = truncate_value(value, len(value) - excess, level, self.tokenizer.truncation_side)
+            result[name] = value
+        return result
+
+    def tokenization(self, data: Mapping) -> Mapping:
+        result = {}
+        for col in self.sequence_cols:
+            if isinstance(data[col], str):
+                result[col] = self.tokenize(data[col])
+                if self.truncation and self._kmer_overlap:
+                    result.update(self._truncate_sequence(data, col))
+            else:
+                result.update(self._truncate_sequence(data, col))
+        return result
 
     def convert_secondary_structure(self, data: Mapping) -> Mapping:
         return {col: dot_bracket_to_contact_map(data[col]) for col in self.secondary_structure_cols}
 
     def map_discrete(self, data: Mapping) -> Mapping:
-        return {name: map_value(data[name], mapping) for name, mapping in self.discrete_map.items()}
+        return {
+            name: map_value(data[name], mapping, self.tasks.get(name)) for name, mapping in self.discrete_map.items()
+        }
 
     def truncate(self, data: Mapping, columns: List[str], max_seq_length: int) -> Mapping:
-        return {name: truncate_value(data[name], max_seq_length, self.tasks[name].level) for name in columns}
+        return {
+            name: truncate_value(data[name], max_seq_length, self.tasks[name].level, self.tokenizer.truncation_side)
+            for name in columns
+        }
 
     def update(self, dataset: datasets.Dataset):
         r"""
-        Perform an in-place update of the dataset.
-
-        This method is used to update the dataset after changes have been made to the underlying data.
-        It updates the format columns, data, info, and fingerprint of the dataset.
+        Replace the data, formatting columns, metadata and fingerprint in place.
         """
         # pylint: disable=W0212
         # Why datasets won't support in-place changes?
         # It's just impossible to extend.
         self._format_columns = dataset._format_columns
         self._data = dataset._data
+        self._indices = dataset._indices
         self._info = dataset._info
         self._fingerprint = dataset._fingerprint
 
     def rename_columns(self, column_mapping: Mapping[str, str], new_fingerprint: str | None = None) -> datasets.Dataset:
-        self.update(super().rename_columns(column_mapping, new_fingerprint=new_fingerprint))
-        self._id_cols = [column_mapping.get(i, i) for i in self.id_cols]
-        self._feature_cols = [column_mapping.get(i, i) for i in self.feature_cols]
-        self._label_cols = [column_mapping.get(i, i) for i in self.label_cols]
-        self._sequence_cols = [column_mapping.get(i, i) for i in self.sequence_cols]
-        self._secondary_structure_cols = [column_mapping.get(i, i) for i in self.secondary_structure_cols]
-        if getattr(self, "_tasks", None) is not None:
-            self.tasks = {column_mapping.get(k, k): v for k, v in self.tasks.items()}
-        return self
+        conflicts = set(column_mapping.values()) & set(self.column_names).difference(column_mapping)
+        if conflicts:
+            raise ValueError(f"New column names {conflicts} already in the dataset.")
+        dataset = super().rename_columns(column_mapping, new_fingerprint=new_fingerprint)
+        return self._update_column_names(dataset, column_mapping)
 
     def rename_column(
         self, original_column_name: str, new_column_name: str, new_fingerprint: str | None = None
     ) -> datasets.Dataset:
-        self.update(super().rename_column(original_column_name, new_column_name, new_fingerprint))
-        self._id_cols = [new_column_name if i == original_column_name else i for i in self.id_cols]
-        self._feature_cols = [new_column_name if i == original_column_name else i for i in self.feature_cols]
-        self._label_cols = [new_column_name if i == original_column_name else i for i in self.label_cols]
-        self._sequence_cols = [new_column_name if i == original_column_name else i for i in self.sequence_cols]
-        self._secondary_structure_cols = [
-            new_column_name if i == original_column_name else i for i in self.secondary_structure_cols
-        ]
-        if getattr(self, "_tasks", None) is not None:
-            self.tasks = {new_column_name if k == original_column_name else k: v for k, v in self.tasks.items()}
+        dataset = super().rename_column(original_column_name, new_column_name, new_fingerprint=new_fingerprint)
+        return self._update_column_names(dataset, {original_column_name: new_column_name})
+
+    def _update_column_names(self, dataset: datasets.Dataset, column_mapping: Mapping[str, str]) -> datasets.Dataset:
+        self.update(dataset)
+        self._id_cols = [column_mapping.get(i, i) for i in self.id_cols]
+        self._feature_cols = [column_mapping.get(i, i) for i in self.feature_cols]
+        self._label_cols = [column_mapping.get(i, i) for i in self.label_cols]
+        self._sequence_cols = [column_mapping.get(i, i) for i in self.sequence_cols]
+        self._encoded_cols = [column_mapping.get(i, i) for i in self._encoded_cols]
+        self._mask_col = column_mapping.get(self._mask_col, self._mask_col)
+        self._secondary_structure_cols = [column_mapping.get(i, i) for i in self.secondary_structure_cols]
+        self.ignored_cols = [column_mapping.get(i, i) for i in self.ignored_cols]
+        if hasattr(self, "_tasks"):
+            self.tasks = {column_mapping.get(k, k): v for k, v in self.tasks.items()}
+        if hasattr(self, "_discrete_map"):
+            self._discrete_map = {column_mapping.get(k, k): v for k, v in self.discrete_map.items()}
         return self
 
-    def process_nan(self, data: Table, nan_process: str | None, fill_value: str | int | float = 0) -> Table:
+    @staticmethod
+    def process_nan(
+        data: Table | pa.Table, nan_process: str | None, fill_value: str | int | float = 0
+    ) -> Table | pa.Table:
         if nan_process == "ignore":
             return data
         data = data.to_pandas()
@@ -630,12 +715,7 @@ class Dataset(datasets.Dataset):
         if data.isnull().values.any():
             if nan_process is None or nan_process == "error":
                 raise ValueError("NaN / inf values have been found in the dataset.")
-            warn(
-                "NaN / inf values have been found in the dataset.\n"
-                "While we can handle them, the data type of the corresponding column may be set to float, "
-                "which can and very likely will disrupt the auto task recognition.\n"
-                "It is recommended to address these values before loading the dataset."
-            )
+            warn("Handling NaN or inf can change column types and inferred tasks.", stacklevel=2)
             if nan_process == "drop":
                 data = data.dropna()
             elif nan_process == "fill":

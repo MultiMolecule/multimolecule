@@ -35,8 +35,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DisconnectionError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as SQLTimeoutError
 
-_LIMIT_PATTERN = re.compile(r"\s+LIMIT\s+(-?\d+)(?:\s+OFFSET\s+\d+)?\s*$", re.IGNORECASE)
-_WHITESPACE_PATTERN = re.compile(r"\s+")
+_LIMIT_PATTERN = re.compile(r"\s+LIMIT\s+(-?\d+)(?:\s+OFFSET\s+(\d+))?\s*$", re.IGNORECASE)
 
 _DEFAULT_POOL_CONFIG = {
     "pool_size": 5,
@@ -101,24 +100,6 @@ class DatabaseConnection:
             self._engine = create_engine(url, **pool_config)
         return self._engine
 
-    @staticmethod
-    def _normalize_query(query: str) -> str:
-        return _WHITESPACE_PATTERN.sub(" ", query.strip().rstrip(";")).strip()
-
-    def _extract_limit(self, query: str) -> tuple[str, Optional[int]]:
-        match = _LIMIT_PATTERN.search(query)
-        if match:
-            try:
-                limit = int(match.group(1))
-                if limit < 0:
-                    raise ValueError("LIMIT cannot be negative")
-                return _LIMIT_PATTERN.sub("", query).strip(), limit
-            except (ValueError, IndexError) as e:
-                if "LIMIT cannot be negative" in str(e):
-                    raise
-                raise ValueError(f"Invalid LIMIT clause: {e}")
-        return query, None
-
     def _retry(self, func: Callable, max_retries: int | None = None) -> Any:
         max_retries = max_retries or self._max_retries
         last_exception = None
@@ -152,9 +133,17 @@ class DatabaseConnection:
         if batch_size <= 0:
             raise ValueError("Batch size must be positive")
 
-        sql = self._normalize_query(sql)
+        base_query = sql.strip().rstrip(";").rstrip()
         params = params or {}
-        base_query, user_limit = self._extract_limit(sql)
+        user_limit = None
+        start = 0
+        match = _LIMIT_PATTERN.search(base_query)
+        if match:
+            user_limit = int(match[1])
+            if user_limit < 0:
+                raise ValueError("LIMIT cannot be negative")
+            start = int(match[2] or 0)
+            base_query = base_query[: match.start()]
 
         dataframes: List[pd.DataFrame] = []
         offset = 0
@@ -168,7 +157,7 @@ class DatabaseConnection:
                     break
                 effective_batch_size = min(batch_size, remaining)
 
-            query_params = {**params, "batch_size": effective_batch_size, "offset": offset}
+            query_params = {**params, "batch_size": effective_batch_size, "offset": start + offset}
 
             def execute_batch(params_dict, query_template):
                 with self.engine.connect() as conn:
@@ -178,11 +167,9 @@ class DatabaseConnection:
                         return None, 0
                     return pd.DataFrame(rows, columns=result.keys()), len(rows)
 
-            batch_result = self._retry(partial(execute_batch, query_params, paginated_query))
-            if batch_result is None or batch_result[0] is None:
+            batch_df, batch_len = self._retry(partial(execute_batch, query_params, paginated_query))
+            if batch_df is None:
                 break
-
-            batch_df, batch_len = batch_result
 
             if filter_func is not None:
                 try:
