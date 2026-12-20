@@ -28,6 +28,7 @@ from matplotlib.axes import Axes
 from matplotlib.collections import LineCollection, PolyCollection
 from matplotlib.colors import to_rgba
 from matplotlib.figure import Figure
+from matplotlib.patches import Wedge
 
 from ..palettes import resolve_nucleotide_colors
 from .comparison import _add_comparison_legend
@@ -35,18 +36,11 @@ from .probability import (
     _DEFAULT_MFE_PROBABILITY_ALPHA,
     _DEFAULT_MFE_PROBABILITY_COLOR,
     _DEFAULT_MFE_PROBABILITY_LINEWIDTH,
-    _PROBABILITY_HAZE_LINEWIDTH,
     _collect_probability_tracks,
-    _maybe_add_probability_colorbar,
-    _probability_alpha,
-    _probability_color_and_width,
-    _probability_haze_pairs,
-    _probability_pairs,
 )
 from .tracks import (
     ColorTrack,
     PairAnnotationTrack,
-    PairProbabilityTrack,
     RegionTrack,
     Track,
     _collect_color_track,
@@ -57,12 +51,11 @@ from .tracks import (
 )
 from .utils import (
     _add_panel_title,
+    _add_track_legends,
     _color_track_rgba,
     _comparison_pair_specs,
     _default_bead_size,
     _draw_lw_glyphs,
-    _fill_panel_axes,
-    _maybe_add_color_track_legend,
     _pair_tier_color_map,
     _primary_pair_set,
     _region_colors,
@@ -160,15 +153,11 @@ def plot_circular_diagram(
     ax.plot(closed_xs, closed_ys, color=backbone_color, linewidth=0.8, zorder=1)
 
     probability_tracks = _collect_probability_tracks(tracks, length)
-    curvature_for = _circular_chord_curvature_fn(chord_curvature, pairs, length)
-    _circular_render_probability(ax, probability_tracks, theta, curvature_for)
+    curvature_for = _circular_chord_curvature_fn(chord_curvature, length)
+    for layer in probability_tracks:
+        _circular_draw_chord_collection(ax, layer.haze, theta, curvature_for, zorder=1.5)
+        _circular_draw_chord_collection(ax, layer.pairs, theta, curvature_for, zorder=2)
 
-    pair_tier_colors = _pair_tier_color_map(
-        pairs,
-        _primary_pair_set(dot_bracket, pairs),
-        pair_color,
-        show_pseudoknot_tiers,
-    )
     effective_mfe_color = mfe_pair_color
     default_probability_mfe_overlay = False
     if effective_mfe_color is None and probability_tracks:
@@ -176,12 +165,15 @@ def plot_circular_diagram(
         default_probability_mfe_overlay = True
     if reference_dot_bracket is None:
         if effective_mfe_color is None:
-            specs = [(int(i), int(j), pair_tier_colors[(int(i), int(j))], 1.0, 0.78, "-") for i, j in pairs.tolist()]
+            pair_tier_colors = _pair_tier_color_map(
+                pairs, _primary_pair_set(dot_bracket, pairs), pair_color, show_pseudoknot_tiers
+            )
+            specs = [(i, j, pair_tier_colors[i, j], 1.0, 0.78, "-") for i, j in pairs.tolist()]
             _circular_draw_chord_collection(ax, specs, theta, curvature_for, zorder=2)
         else:
             linewidth = _DEFAULT_MFE_PROBABILITY_LINEWIDTH if default_probability_mfe_overlay else 1.3
             alpha = _DEFAULT_MFE_PROBABILITY_ALPHA if default_probability_mfe_overlay else 0.92
-            specs = [(int(i), int(j), effective_mfe_color, linewidth, alpha, "-") for i, j in pairs.tolist()]
+            specs = [(i, j, effective_mfe_color, linewidth, alpha, "-") for i, j in pairs.tolist()]
             _circular_draw_chord_collection(ax, specs, theta, curvature_for, zorder=3)
     else:
         specs = _comparison_pair_specs(
@@ -195,7 +187,9 @@ def plot_circular_diagram(
         _circular_draw_chord_collection(ax, specs, theta, curvature_for, zorder=2)
 
     color_source = _collect_color_track(tracks, length)
-    _circular_render_color_ring(ax, color_source, theta)
+    rgba, color_scale = _color_track_rgba(color_source)
+    if rgba is not None:
+        _circular_render_color_ring(ax, rgba, theta)
     region_tracks = _collect_region_tracks(tracks, length)
     _circular_render_regions(ax, region_tracks, theta)
 
@@ -203,7 +197,7 @@ def plot_circular_diagram(
     if pair_annotation_track is not None:
         _circular_render_pair_annotations(ax, pair_annotation_track, theta)
 
-    bead_colors = _resolve_bead_colors(sequence, length, colors, color_source)
+    bead_colors = _resolve_bead_colors(sequence, length, colors, rgba)
     diff_track = _collect_sequence_diff_track(tracks)
     diff_mask = _sequence_diff_mask(diff_track, sequence, length)
     if diff_track is not None and diff_mask.any():
@@ -240,12 +234,9 @@ def plot_circular_diagram(
     ax.set_ylim(-outer_extent, outer_extent)
     ax.set_aspect("equal", adjustable="box")
     ax.axis("off")
-    if created_ax:
-        _fill_panel_axes(ax)
     if reference_dot_bracket is not None:
         _add_comparison_legend(ax)
-    _maybe_add_color_track_legend(fig, ax, color_source)
-    _maybe_add_probability_colorbar(fig, ax, probability_tracks)
+    _add_track_legends(fig, ax, color_source, color_scale, probability_tracks, created_ax=created_ax)
     _add_panel_title(ax, title)
     return fig
 
@@ -312,13 +303,12 @@ def _circular_draw_chord_collection(
 
 def _circular_chord_curvature_fn(
     chord_curvature: float | str,
-    pairs: np.ndarray,
     length: int,
 ) -> Callable[[int, int], float]:
     if isinstance(chord_curvature, str):
         if chord_curvature != "auto":
             raise ValueError("chord_curvature must be 'auto' or a number between 0.0 and 1.0.")
-        return _adaptive_circular_chord_curvature_fn(pairs, length)
+        return _adaptive_circular_chord_curvature_fn(length)
 
     value = float(chord_curvature)
     if not np.isfinite(value) or value < 0.0 or value > 1.0:
@@ -326,10 +316,7 @@ def _circular_chord_curvature_fn(
     return lambda _i, _j: value
 
 
-def _adaptive_circular_chord_curvature_fn(
-    pairs: np.ndarray,
-    length: int,
-) -> Callable[[int, int], float]:
+def _adaptive_circular_chord_curvature_fn(length: int) -> Callable[[int, int], float]:
     max_span = max(length // 2, 1)
 
     def curvature(i: int, j: int) -> float:
@@ -345,18 +332,9 @@ def _circular_pair_span(i: int, j: int, length: int) -> int:
     return min(distance, length - distance)
 
 
-def _circular_render_color_ring(
-    ax: Axes,
-    color_track: ColorTrack | None,
-    theta: np.ndarray,
-) -> None:
-    if color_track is None:
-        return
-    rgba = _color_track_rgba(color_track)
+def _circular_render_color_ring(ax: Axes, rgba: np.ndarray, theta: np.ndarray) -> None:
     length = theta.size
-    if length == 0:
-        return
-    wedge_half = np.pi / max(length, 1)
+    wedge_half = np.pi / length
     polygons: list[np.ndarray] = []
     for i in range(length):
         phi = np.linspace(theta[i] - wedge_half, theta[i] + wedge_half, 12)
@@ -440,32 +418,26 @@ def _circular_render_regions(
     region_tracks: list[RegionTrack],
     theta: np.ndarray,
 ) -> None:
-    length = theta.size
-    if length == 0:
-        return
+    wedge_half = np.pi / theta.size
     offset = 0
     for track in region_tracks:
         colors = _region_colors(track, offset=offset)
         for (start, stop, label), color in zip(track.regions, colors):
-            start_idx = max(0, int(start))
-            stop_idx = min(int(stop), length - 1)
-            if stop_idx < start_idx:
-                continue
-            phi = np.linspace(theta[start_idx], theta[stop_idx], max(8, stop_idx - start_idx + 1))
-            inner_x = _CIRC_REGION_INNER * np.cos(phi)
-            inner_y = _CIRC_REGION_INNER * np.sin(phi)
-            outer_x = _CIRC_REGION_OUTER * np.cos(phi[::-1])
-            outer_y = _CIRC_REGION_OUTER * np.sin(phi[::-1])
-            ax.fill(
-                np.r_[inner_x, outer_x],
-                np.r_[inner_y, outer_y],
-                color=color,
-                alpha=min(1.0, track.alpha + 0.4),
-                linewidth=0,
-                zorder=3,
+            ax.add_patch(
+                Wedge(
+                    (0, 0),
+                    _CIRC_REGION_OUTER,
+                    np.degrees(theta[stop] - wedge_half),
+                    np.degrees(theta[start] + wedge_half),
+                    width=_CIRC_REGION_OUTER - _CIRC_REGION_INNER,
+                    color=color,
+                    alpha=min(1.0, track.alpha + 0.4),
+                    linewidth=0,
+                    zorder=3,
+                )
             )
             if track.show_labels and label:
-                mid_theta = float((theta[start_idx] + theta[stop_idx]) / 2)
+                mid_theta = float((theta[start] + theta[stop]) / 2)
                 ax.text(
                     _CIRC_REGION_LABEL * np.cos(mid_theta),
                     _CIRC_REGION_LABEL * np.sin(mid_theta),
@@ -496,28 +468,3 @@ def _circular_outer_extent(
     if has_ends:
         extent = max(extent, _CIRC_END_LABEL)
     return extent
-
-
-def _circular_render_probability(
-    ax: Axes,
-    probability_tracks: list[PairProbabilityTrack],
-    theta: np.ndarray,
-    curvature_for: Callable[[int, int], float],
-) -> None:
-    length = theta.size
-    for track in probability_tracks:
-        haze_specs: list[ChordSpec] = []
-        for i, j, p in _probability_haze_pairs(track):
-            if i >= length or j >= length:
-                continue
-            color, _ = _probability_color_and_width(track, p)
-            haze_specs.append((i, j, color, _PROBABILITY_HAZE_LINEWIDTH, 0.12, "-"))
-        _circular_draw_chord_collection(ax, haze_specs, theta, curvature_for, zorder=1.5)
-
-        probability_specs: list[ChordSpec] = []
-        for i, j, p in _probability_pairs(track):
-            if i >= length or j >= length:
-                continue
-            color, width = _probability_color_and_width(track, p)
-            probability_specs.append((i, j, color, width, _probability_alpha(p), "-"))
-        _circular_draw_chord_collection(ax, probability_specs, theta, curvature_for, zorder=2)

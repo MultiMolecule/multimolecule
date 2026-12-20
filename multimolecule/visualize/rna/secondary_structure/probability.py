@@ -21,17 +21,15 @@
 
 from __future__ import annotations
 
-from typing import Any, Sequence, TypeAlias
+from dataclasses import dataclass
+from typing import Sequence, TypeAlias
 
 import matplotlib as mpl
 import numpy as np
-from matplotlib.axes import Axes
-from matplotlib.figure import Figure
 
 from .tracks import PairProbabilityTrack, Track
-from .utils import _add_attached_colorbar
 
-ProbabilityPair: TypeAlias = tuple[int, int, float]
+ProbabilitySpec: TypeAlias = tuple[int, int, object, float, float, str]
 
 _DEFAULT_MFE_PROBABILITY_COLOR = "#253247"
 _DEFAULT_MFE_PROBABILITY_ALPHA = 0.34
@@ -43,78 +41,39 @@ _PROBABILITY_ALPHA_MIN = 0.28
 _PROBABILITY_ALPHA_MAX = 0.72
 
 
+@dataclass
+class _ProbabilityLayer:
+    name: str
+    cmap: mpl.colors.Colormap
+    haze: list[ProbabilitySpec]
+    pairs: list[ProbabilitySpec]
+
+
 def _collect_probability_tracks(
     tracks: Sequence[Track] | None,
     length: int,
-) -> list[PairProbabilityTrack]:
-    if not tracks:
-        return []
-    result: list[PairProbabilityTrack] = []
-    for track in tracks:
-        if isinstance(track, PairProbabilityTrack):
-            track.validate(length)
-            result.append(track)
-    return result
-
-
-def _probability_pairs(track: PairProbabilityTrack) -> list[ProbabilityPair]:
-    return _probability_pairs_in_range(track, low=track.threshold, high=None)
-
-
-def _probability_haze_pairs(track: PairProbabilityTrack) -> list[ProbabilityPair]:
-    """Pairs in ``[haze_threshold, threshold)`` — the faint background layer."""
-    if track.haze_threshold is None:
-        return []
-    return _probability_pairs_in_range(track, low=track.haze_threshold, high=track.threshold)
-
-
-def _probability_pairs_in_range(
-    track: PairProbabilityTrack,
     *,
-    low: float,
-    high: float | None,
-) -> list[ProbabilityPair]:
-    matrix = track.matrix_array()
-    length = matrix.shape[0]
-    if length < 2:
-        return []
-    rows, cols = np.triu_indices(length, k=1)
-    values = matrix[rows, cols]
-    mask = np.isfinite(values) & (values >= low)
-    if high is not None:
-        mask &= values < high
-    rows = rows[mask]
-    cols = cols[mask]
-    values = values[mask]
-    return list(zip(rows.tolist(), cols.tolist(), values.tolist()))
-
-
-def _probability_color_and_width(track: PairProbabilityTrack, p: float) -> tuple[Any, float]:
-    cmap = mpl.colormaps[track.cmap]
-    probability = float(min(1.0, max(0.0, p)))
-    color = cmap(probability)
-    if track.width_by_probability:
-        width = _PROBABILITY_LINEWIDTH_MIN + (_PROBABILITY_LINEWIDTH_MAX - _PROBABILITY_LINEWIDTH_MIN) * probability
-    else:
-        width = 0.65
-    return color, width
-
-
-def _probability_alpha(p: float) -> float:
-    probability = float(min(1.0, max(0.0, p)))
-    return _PROBABILITY_ALPHA_MIN + (_PROBABILITY_ALPHA_MAX - _PROBABILITY_ALPHA_MIN) * probability
-
-
-def _maybe_add_probability_colorbar(
-    fig: Figure,
-    ax: Axes,
-    probability_tracks: list[PairProbabilityTrack],
-) -> None:
-    if not probability_tracks:
-        return
-    track = probability_tracks[-1]
-
-    norm = mpl.colors.Normalize(vmin=0.0, vmax=1.0)
-    mappable = mpl.cm.ScalarMappable(norm=norm, cmap=mpl.colormaps[track.cmap])
-    mappable.set_array(np.asarray([0.0, 1.0], dtype=float))
-    _add_attached_colorbar(fig, ax, mappable, label=track.name)
+    haze_alpha: float = 0.12,
+) -> list[_ProbabilityLayer]:
+    layers = []
+    for track in tracks or ():
+        if not isinstance(track, PairProbabilityTrack):
+            continue
+        track.validate(length)
+        matrix = track.matrix_array()
+        low = track.threshold if track.haze_threshold is None else track.haze_threshold
+        rows, cols = np.nonzero(np.triu(matrix >= low, k=1))
+        values = matrix[rows, cols]
+        cmap = mpl.colormaps[track.cmap]
+        layer = _ProbabilityLayer(track.name, cmap, [], [])
+        for i, j, p, color in zip(rows.tolist(), cols.tolist(), values.tolist(), cmap(values)):
+            if p < track.threshold:
+                layer.haze.append((i, j, color, _PROBABILITY_HAZE_LINEWIDTH, haze_alpha, "-"))
+                continue
+            width = 0.65
+            if track.width_by_probability:
+                width = _PROBABILITY_LINEWIDTH_MIN + (_PROBABILITY_LINEWIDTH_MAX - _PROBABILITY_LINEWIDTH_MIN) * p
+            alpha = _PROBABILITY_ALPHA_MIN + (_PROBABILITY_ALPHA_MAX - _PROBABILITY_ALPHA_MIN) * p
+            layer.pairs.append((i, j, color, width, alpha, "-"))
+        layers.append(layer)
+    return layers

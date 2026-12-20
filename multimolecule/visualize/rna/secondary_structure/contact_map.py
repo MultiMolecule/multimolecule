@@ -37,16 +37,14 @@ from .tracks import (
     _collect_color_tracks,
     _collect_region_tracks,
     _collect_sequence_diff_track,
-    _sequence_diff_mask,
 )
 from .utils import (
-    _add_attached_colorbar,
+    _add_colorbars,
     _add_panel_title,
     _check_sequence_length,
     _color_track_rgba,
-    _create_panel_axes,
-    _fill_panel_axes,
     _region_colors,
+    _resolve_panel_axes,
 )
 
 
@@ -116,20 +114,14 @@ def plot_contact_map(
     display = matrix.astype(float, copy=True)
     if reference is not None:
         ref_matrix = _coerce_reference_matrix(reference, target_shape=matrix.shape)
-        display = _combine_dual_triangle(display, ref_matrix)
+        lower = np.tril_indices(length, k=-1)
+        display[lower] = ref_matrix[lower]
 
-    if ax is None:
-        fig, ax = _create_panel_axes(figsize=(5.0, 5.0))
-        created_ax = True
-    else:
-        fig = ax.figure
-        created_ax = False
+    fig, ax, created_ax = _resolve_panel_axes(ax, figsize=(5.0, 5.0))
 
     image = ax.imshow(display, cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest")
     ax.set_xticks([])
     ax.set_yticks([])
-    if colorbar:
-        _add_attached_colorbar(fig, ax, image)
 
     if reference is not None:
         _contact_map_dual_triangle_decoration(ax, length=length)
@@ -139,8 +131,8 @@ def plot_contact_map(
         _contact_map_render_color_sidebars(ax, _collect_color_tracks(tracks, length))
         _contact_map_render_sequence_diff(ax, _collect_sequence_diff_track(tracks), sequence, length)
 
-    if created_ax:
-        _fill_panel_axes(ax)
+    if colorbar:
+        _add_colorbars(fig, ax, [(image, "")], created_ax=created_ax)
     _add_panel_title(ax, title)
     return fig
 
@@ -160,15 +152,6 @@ def _coerce_reference_matrix(reference, target_shape: tuple[int, int]) -> np.nda
     if ref.shape != target_shape:
         raise ValueError(f"reference shape {ref.shape} != contact_map shape {target_shape}.")
     return ref
-
-
-def _combine_dual_triangle(predicted: np.ndarray, reference: np.ndarray) -> np.ndarray:
-    """Combine into a single display matrix: upper triangle = predicted, lower triangle = reference."""
-    length = predicted.shape[0]
-    out = predicted.copy()
-    lower = np.tril_indices(length, k=-1)
-    out[lower] = reference[lower]
-    return out
 
 
 def _contact_map_dual_triangle_decoration(ax: Axes, length: int) -> None:
@@ -203,13 +186,9 @@ def _contact_map_render_regions(ax: Axes, region_tracks: list[RegionTrack]) -> N
     for track in region_tracks:
         colors = _region_colors(track, offset=offset)
         for (start, stop, label), color in zip(track.regions, colors):
-            start_idx = int(start)
-            stop_idx = int(stop)
-            if stop_idx < start_idx:
-                continue
-            width = stop_idx - start_idx + 1
+            width = stop - start + 1
             rect = Rectangle(
-                (start_idx - 0.5, start_idx - 0.5),
+                (start - 0.5, start - 0.5),
                 width,
                 width,
                 edgecolor=color,
@@ -220,8 +199,8 @@ def _contact_map_render_regions(ax: Axes, region_tracks: list[RegionTrack]) -> N
             ax.add_patch(rect)
             if track.show_labels and label:
                 ax.text(
-                    start_idx + width / 2 - 0.5,
-                    start_idx - 0.45,
+                    (start + stop) / 2,
+                    start - 0.45,
                     label,
                     color=color,
                     fontsize=7,
@@ -239,53 +218,19 @@ def _contact_map_render_sequence_diff(
     sequence: str | None,
     length: int,
 ) -> None:
-    diff_mask = _sequence_diff_mask(track, sequence, length)
-    if track is None or not diff_mask.any():
+    if track is None:
         return
-    diff_positions = {int(i) for i in np.flatnonzero(diff_mask)}
-    _highlight_contact_map_ticks(ax, axis="x", positions=diff_positions, length=length, track=track)
-    _highlight_contact_map_ticks(ax, axis="y", positions=diff_positions, length=length, track=track)
-
-
-def _highlight_contact_map_ticks(
-    ax: Axes,
-    *,
-    axis: str,
-    positions: set[int],
-    length: int,
-    track: SequenceDiffTrack,
-) -> None:
-    ticks = _merge_integer_ticks(ax.get_xticks() if axis == "x" else ax.get_yticks(), positions, length)
-    labels = [str(tick) for tick in ticks]
-    if axis == "x":
-        ax.set_xticks(ticks)
-        ax.set_xticklabels(labels)
-        ax.tick_params(axis="x", direction="in", pad=-10, length=2)
-        tick_labels = ax.get_xticklabels()
-    else:
-        ax.set_yticks(ticks)
-        ax.set_yticklabels(labels)
-        ax.tick_params(axis="y", direction="in", pad=-14, length=2)
-        tick_labels = ax.get_yticklabels()
-    for label in tick_labels:
-        text = label.get_text()
-        if not text:
-            continue
-        position = int(text)
-        if position in positions:
-            label.set_color(track.highlight_color)
-            if track.bold_label:
-                label.set_fontweight("bold")
-
-
-def _merge_integer_ticks(ticks: Sequence[float], positions: set[int], length: int) -> list[int]:
-    merged: set[int] = set(positions)
-    for tick in ticks:
-        value = float(tick)
-        nearest = round(value)
-        if abs(value - nearest) <= 1e-6 and 0 <= nearest < length:
-            merged.add(int(nearest))
-    return sorted(merged)
+    positions = np.flatnonzero(track.diff_mask(sequence, length))
+    if not positions.size:
+        return
+    labels = [str(i) for i in positions]
+    style = {"color": track.highlight_color}
+    if track.bold_label:
+        style["fontweight"] = "bold"
+    ax.set_xticks(positions, labels, **style)
+    ax.set_yticks(positions, labels, **style)
+    ax.tick_params(axis="x", direction="in", pad=-10, length=2)
+    ax.tick_params(axis="y", direction="in", pad=-14, length=2)
 
 
 def _contact_map_render_color_sidebars(
@@ -295,25 +240,10 @@ def _contact_map_render_color_sidebars(
     if not color_tracks:
         return
 
-    size = min(0.04, 0.25 / len(color_tracks))
-    # Sidebars MUST span the full axes width (and height for the left bar) so column i in
-    # the sidebar sits directly above column i in the matrix. If a colorbar is also present
-    # it occupies the right edge of the axes; the sidebar's zorder=6 paints over its top so
-    # the small overlap stays visually clean rather than the sidebar being horizontally
-    # compressed and silently mis-registering its columns with the data.
-    for index, track in enumerate(color_tracks):
-        rgba = _color_track_rgba(track)
-        rgba_row = rgba[np.newaxis, :, :]
-        rgba_col = rgba[:, np.newaxis, :]
-
-        top_ax = ax.inset_axes([0.0, 1.0 - (index + 1) * size, 1.0, size], transform=ax.transAxes, zorder=6)
-        top_ax.imshow(rgba_row, aspect="auto", interpolation="nearest")
-        top_ax.set_xticks([])
-        top_ax.set_yticks([])
-        top_ax.set_frame_on(False)
-
-        left_ax = ax.inset_axes([index * size, 0.0, size, 1.0], transform=ax.transAxes, zorder=6)
-        left_ax.imshow(rgba_col, aspect="auto", interpolation="nearest")
-        left_ax.set_xticks([])
-        left_ax.set_yticks([])
-        left_ax.set_frame_on(False)
+    colors = np.stack([_color_track_rgba(track)[0] for track in color_tracks])
+    length = colors.shape[1]
+    start, stop = -0.5, length - 0.5
+    edge = start - length * min(0.04 * len(color_tracks), 0.25)
+    ax.imshow(colors, extent=(start, stop, start, edge), origin="upper", interpolation="nearest")
+    ax.imshow(colors.swapaxes(0, 1), extent=(edge, start, stop, start), origin="upper", interpolation="nearest")
+    ax.set(xlim=(edge, stop), ylim=(stop, edge))

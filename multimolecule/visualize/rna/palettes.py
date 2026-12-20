@@ -89,7 +89,7 @@ def _register_pair_probability_cmap() -> None:
         PAIR_PROBABILITY_CMAP,
         list(PAIR_PROBABILITY_COLORS),
     )
-    with suppress(ValueError, AttributeError):
+    with suppress(ValueError):
         mpl.colormaps.register(cmap)
 
 

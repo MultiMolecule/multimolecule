@@ -21,7 +21,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence, Union
+from typing import Mapping, Sequence, Union
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -31,6 +31,7 @@ from matplotlib.cm import ScalarMappable
 from matplotlib.colors import Normalize, to_rgba
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
+from matplotlib.transforms import ScaledTranslation, blended_transform_factory
 
 from multimolecule.utils.rna.secondary_structure import pseudoknot_tiers
 from multimolecule.utils.rna.secondary_structure.notations import dot_bracket_to_pairs
@@ -38,6 +39,7 @@ from multimolecule.utils.rna.secondary_structure.notations import dot_bracket_to
 from ..palettes import LOOP_TYPE_PALETTE, PAIR_COMPARISON_COLORS, PSEUDOKNOT_TIER_COLORS
 from .comparison import compare_secondary_structures
 from .layout import _primary_layout_pairs
+from .probability import _ProbabilityLayer
 from .tracks import BaseCategoryTrack, BaseValueTrack, ColorTrack, RegionTrack
 
 Category = Union[str, int]
@@ -55,9 +57,6 @@ _DEFAULT_REGION_PALETTE = (
     "#bcbd22",
     "#17becf",
 )
-_COLORBAR_GID = "multimolecule-attached-colorbar"
-_COLORBAR_WIDTH = 0.025
-_COLORBAR_SLOT_STEP = 0.075
 _PANEL_TITLE_X = 0.5
 _PANEL_TITLE_Y = 0.99
 _PANEL_TITLE_FONTSIZE = 12
@@ -111,13 +110,25 @@ def _default_structure_figsize(length: int) -> float:
     return 7.5
 
 
-def _add_attached_colorbar(fig: Figure, ax: Axes, mappable, *, label: str | None = None):
-    """Add a colorbar inside the plotted axes to avoid expanding the figure footprint."""
-    slot = sum(child.get_gid() == _COLORBAR_GID for child in ax.child_axes)
-    left = 1.0 - _COLORBAR_WIDTH - slot * _COLORBAR_SLOT_STEP
-    cax = ax.inset_axes([left, 0.0, _COLORBAR_WIDTH, 1.0], transform=ax.transAxes)
-    cax.set_gid(_COLORBAR_GID)
-    return fig.colorbar(mappable, cax=cax, label=label)
+def _add_colorbars(fig: Figure, ax: Axes, scales: Sequence[tuple[ScalarMappable, str]], *, created_ax: bool) -> None:
+    """Keep scales on the parent axes so clearing a panel clears its scales too."""
+    if not scales:
+        return
+    if created_ax:
+        fig.set_figheight(fig.get_figheight() + 0.5)
+        bottom = 0.5 / fig.get_figheight()
+        ax.set_position((0.0, bottom, 1.0, 1.0 - bottom))
+        transform = blended_transform_factory(ax.transAxes, fig.dpi_scale_trans + ScaledTranslation(0, 0, ax.transAxes))
+    for index, (scale, name) in enumerate(scales):
+        if created_ax:
+            left = (index + 0.1) / len(scales)
+            cax = ax.inset_axes([left, -0.16, 0.8 / len(scales), 0.08], transform=transform)
+            bar = fig.colorbar(scale, cax=cax, orientation="horizontal")
+        else:
+            cax = ax.inset_axes([1.01 + 0.2 * index, 0.15, 0.025, 0.7])
+            bar = fig.colorbar(scale, cax=cax)
+        bar.ax.tick_params(labelsize=8, pad=1, length=2)
+        bar.set_label(name, fontsize=8, labelpad=1)
 
 
 def _check_sequence_length(sequence: str | None, length: int, *, target: str = "structure") -> None:
@@ -130,6 +141,13 @@ def _check_reference_dot_bracket_length(reference_dot_bracket: str | None, lengt
         raise ValueError(f"reference_dot_bracket length {len(reference_dot_bracket)} != dot_bracket length {length}.")
 
 
+def _arc_height_scale(arc_height_scale: float) -> float:
+    value = float(arc_height_scale)
+    if not np.isfinite(value) or value <= 0.0 or value > 2.0:
+        raise ValueError("arc_height_scale must be a positive number <= 2.0.")
+    return value
+
+
 def _resolve_show_bases(sequence: str | None, show_bases: bool | None, length: int, *, max_length: int) -> bool:
     if show_bases is None:
         return sequence is not None and length <= max_length
@@ -138,13 +156,14 @@ def _resolve_show_bases(sequence: str | None, show_bases: bool | None, length: i
     return show_bases
 
 
-def _value_track_rgba(track: BaseValueTrack) -> tuple[np.ndarray, Any]:
+def _value_track_rgba(track: BaseValueTrack) -> tuple[np.ndarray, ScalarMappable]:
     """Resolve a [BaseValueTrack][] to an Nx4 RGBA array and a ScalarMappable for colorbars."""
     values = track.values_array()
     finite = np.isfinite(values)
-    if finite.any():
-        data_min = float(np.nanmin(values))
-        data_max = float(np.nanmax(values))
+    finite_values = values[finite]
+    if finite_values.size:
+        data_min = float(finite_values.min())
+        data_max = float(finite_values.max())
     else:
         data_min, data_max = 0.0, 1.0
     vmin = track.vmin if track.vmin is not None else data_min
@@ -153,23 +172,19 @@ def _value_track_rgba(track: BaseValueTrack) -> tuple[np.ndarray, Any]:
         # Avoid a degenerate Normalize range (matplotlib divides by vmax - vmin).
         vmax = vmin + 1e-9
     norm = Normalize(vmin=vmin, vmax=vmax)
-    cmap = colormaps[track.cmap]
-    rgba = cmap(norm(np.where(finite, values, vmin)))
+    mappable = ScalarMappable(norm=norm, cmap=colormaps[track.cmap])
+    rgba = mappable.to_rgba(np.where(finite, values, vmin))
     rgba[~finite] = (0.65, 0.65, 0.65, 1.0)
-    return rgba, ScalarMappable(norm=norm, cmap=cmap)
+    return rgba, mappable
 
 
 def _category_palette(track: BaseCategoryTrack) -> dict[Category, str]:
     """Return a category -> color mapping, falling back to LOOP_TYPE_PALETTE + cycle defaults."""
     if track.palette is not None:
         return dict(track.palette)
-    seen: list[Category] = []
-    for category in track.categories:
-        if category not in seen:
-            seen.append(category)
     palette: dict[Category, str] = {}
     fallback_index = 0
-    for category in seen:
+    for category in dict.fromkeys(track.categories):
         key = category.lower() if isinstance(category, str) else category
         if isinstance(key, str) and key in LOOP_TYPE_PALETTE:
             palette[category] = LOOP_TYPE_PALETTE[key]
@@ -179,58 +194,52 @@ def _category_palette(track: BaseCategoryTrack) -> dict[Category, str]:
     return palette
 
 
-def _category_track_colors(track: BaseCategoryTrack) -> tuple[list[str], dict[Category, str]]:
-    palette = _category_palette(track)
-    colors = [palette.get(category, "#999999") for category in track.categories]
-    return colors, palette
-
-
-def _color_track_rgba(track: ColorTrack) -> np.ndarray:
-    """Resolve any color-bearing track to an Nx4 RGBA float array."""
+def _color_track_rgba(
+    track: ColorTrack | None,
+) -> tuple[np.ndarray | None, ScalarMappable | dict[Category, str] | None]:
+    """Return per-base colors and the corresponding scale for the legend."""
+    if track is None:
+        return None, None
     if isinstance(track, BaseValueTrack):
-        rgba, _ = _value_track_rgba(track)
-        return rgba
-    colors, _ = _category_track_colors(track)
-    return np.asarray([to_rgba(color) for color in colors], dtype=float)
+        rgba, mappable = _value_track_rgba(track)
+        return rgba, mappable if track.show_colorbar else None
+    palette = _category_palette(track)
+    rgba = np.asarray([to_rgba(palette.get(category, "#999999")) for category in track.categories])
+    return rgba, palette if track.show_legend else None
 
 
 def _resolve_bead_colors(
     sequence: str | None,
     length: int,
     palette_colors: Mapping[str, str],
-    color_track: ColorTrack | None,
-) -> list[Any]:
-    if color_track is not None:
-        rgba = _color_track_rgba(color_track)
-        return [tuple(row) for row in rgba.tolist()]
-    return [
-        (
-            palette_colors.get(sequence[i].upper(), palette_colors["N"])
-            if sequence and i < len(sequence)
-            else palette_colors["N"]
-        )
-        for i in range(length)
-    ]
+    rgba: np.ndarray | None,
+) -> list[str] | np.ndarray:
+    if rgba is not None:
+        return rgba
+    if sequence is None:
+        return [palette_colors["N"]] * length
+    return [palette_colors.get(base.upper(), palette_colors["N"]) for base in sequence]
 
 
-def _maybe_add_color_track_legend(
+def _add_track_legends(
     fig: Figure,
     ax: Axes,
     color_track: ColorTrack | None,
+    scale: ScalarMappable | dict[Category, str] | None,
+    probability_tracks: Sequence[_ProbabilityLayer],
+    *,
+    created_ax: bool,
 ) -> None:
-    if color_track is None:
-        return
-    if isinstance(color_track, BaseValueTrack):
-        if not color_track.show_colorbar:
-            return
-        _, mappable = _value_track_rgba(color_track)
-        mappable.set_array(np.asarray(color_track.values, dtype=float))
-        _add_attached_colorbar(fig, ax, mappable, label=color_track.name)
-        return
-    if not color_track.show_legend:
+    scales = []
+    if color_track is not None and isinstance(scale, ScalarMappable):
+        scales.append((scale, color_track.name))
+    if probability_tracks:
+        track = probability_tracks[-1]
+        scales.append((ScalarMappable(norm=Normalize(0, 1), cmap=track.cmap), track.name))
+    _add_colorbars(fig, ax, scales, created_ax=created_ax)
+    if color_track is None or not isinstance(scale, dict):
         return
 
-    _, palette = _category_track_colors(color_track)
     handles = [
         Line2D(
             [0],
@@ -242,7 +251,7 @@ def _maybe_add_color_track_legend(
             linestyle="",
             label=str(label),
         )
-        for label, color in palette.items()
+        for label, color in scale.items()
     ]
     if handles:
         previous_legend = ax.get_legend()
@@ -272,52 +281,25 @@ def _region_colors(track: RegionTrack, offset: int = 0) -> list[str]:
 
 def _pair_tier_color_map(
     pairs: np.ndarray,
-    layout_pair_set: set[Pair] | None,
+    layout_pair_set: set[Pair],
     default_color: str,
     show_pseudoknot_tiers: bool,
 ) -> dict[Pair, str]:
-    colors: dict[Pair, str] = {}
-    pair_list = [(min(int(i), int(j)), max(int(i), int(j))) for i, j in pairs.tolist()]
-    if not pair_list:
-        return colors
-
+    colors = {(i, j): default_color for i, j in pairs.tolist()}
     if not show_pseudoknot_tiers:
-        for key in pair_list:
-            colors[key] = default_color
         return colors
 
-    if layout_pair_set is not None:
-        pair_set = set(pair_list)
-        primary_pairs = {(min(int(i), int(j)), max(int(i), int(j))) for i, j in layout_pair_set}
-        non_primary_pairs = [pair for pair in pair_list if pair not in primary_pairs]
-        for key in primary_pairs:
-            # Public callers can supply an external layout_pair_set, so keep the membership guard.
-            if key in pair_set:
-                colors[key] = default_color
-        if non_primary_pairs:
-            non_primary_array = np.asarray(non_primary_pairs, dtype=int)
-            tiers = pseudoknot_tiers(non_primary_array)
-            for tier_index, tier_pairs in enumerate(tiers):
-                color = PSEUDOKNOT_TIER_COLORS[tier_index % len(PSEUDOKNOT_TIER_COLORS)]
-                for i, j in tier_pairs.tolist():
-                    colors[(int(i), int(j))] = color
-    else:
-        tiers = pseudoknot_tiers(np.asarray(pair_list, dtype=int))
-        for tier_index, tier_pairs in enumerate(tiers):
-            if tier_index == 0:
-                color = default_color
-            else:
-                color = PSEUDOKNOT_TIER_COLORS[(tier_index - 1) % len(PSEUDOKNOT_TIER_COLORS)]
-            for i, j in tier_pairs.tolist():
-                colors[(int(i), int(j))] = color
-
-    for key in pair_list:
-        colors.setdefault(key, default_color)
+    secondary = [pair for pair in colors if pair not in layout_pair_set]
+    if secondary:
+        for index, tier in enumerate(pseudoknot_tiers(np.asarray(secondary, dtype=int))):
+            color = PSEUDOKNOT_TIER_COLORS[index % len(PSEUDOKNOT_TIER_COLORS)]
+            for i, j in tier.tolist():
+                colors[i, j] = color
     return colors
 
 
 def _primary_pair_set(dot_bracket: str, pairs: np.ndarray) -> set[Pair]:
-    return {(min(int(i), int(j)), max(int(i), int(j))) for i, j in _primary_layout_pairs(dot_bracket, pairs).tolist()}
+    return {(i, j) for i, j in _primary_layout_pairs(dot_bracket, pairs).tolist()}
 
 
 def _structure_preflight(

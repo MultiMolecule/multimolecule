@@ -20,11 +20,7 @@
 # <https://multimolecule.danling.org/about/license-faq>.
 
 """
-Visualization utilities for MultiMolecule.
-
-The core plotting backend is Matplotlib because it produces publication-oriented static figures and supports
-SVG/PDF export. Interactive backends such as Plotly should live behind optional adapters instead of becoming a
-required dependency of the core visualize namespace.
+Plot molecular data and model outputs with Matplotlib, including SVG and PDF export.
 """
 
 from .palettes import (

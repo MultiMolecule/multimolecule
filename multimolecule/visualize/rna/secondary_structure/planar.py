@@ -34,18 +34,9 @@ from multimolecule.utils.rna.secondary_structure import noncanonical_pairs_set
 from ..palettes import resolve_nucleotide_colors
 from .comparison import _add_comparison_legend
 from .layout import _normalize_coords, _primary_layout_pairs, _rotate_coords, _tree_layout
-from .probability import (
-    _PROBABILITY_HAZE_LINEWIDTH,
-    _collect_probability_tracks,
-    _maybe_add_probability_colorbar,
-    _probability_alpha,
-    _probability_color_and_width,
-    _probability_haze_pairs,
-    _probability_pairs,
-)
+from .probability import _collect_probability_tracks
 from .tracks import (
     PairAnnotationTrack,
-    PairProbabilityTrack,
     RegionTrack,
     Track,
     _collect_color_track,
@@ -56,12 +47,12 @@ from .tracks import (
 )
 from .utils import (
     _add_panel_title,
+    _add_track_legends,
+    _color_track_rgba,
     _comparison_pair_specs,
     _default_bead_size,
     _default_structure_figsize,
     _draw_lw_glyphs,
-    _fill_panel_axes,
-    _maybe_add_color_track_legend,
     _pair_tier_color_map,
     _region_colors,
     _resolve_bead_colors,
@@ -168,16 +159,18 @@ def plot_planar_graph(
 
     ax.plot(xs, ys, "-", color=backbone_color, linewidth=0.7, zorder=1)
     probability_tracks = _collect_probability_tracks(tracks, length)
-    _planar_render_probability(ax, probability_tracks, xs, ys)
-    pair_tier_colors = _pair_tier_color_map(pairs, layout_pair_set, pair_color, show_pseudoknot_tiers)
+    for layer in probability_tracks:
+        _planar_draw_pair_segments(ax, layer.haze, xs, ys, zorder=1.3)
+        _planar_draw_pair_segments(ax, layer.pairs, xs, ys, zorder=1.5)
     if reference_dot_bracket is None:
+        pair_tier_colors = _pair_tier_color_map(pairs, layout_pair_set, pair_color, show_pseudoknot_tiers)
         specs = []
         for i, j in pairs.tolist():
-            key = (int(i), int(j))
+            key = (i, j)
             specs.append(
                 (
-                    key[0],
-                    key[1],
+                    i,
+                    j,
                     pair_tier_colors[key],
                     0.9,
                     1.0 if key in layout_pair_set else 0.85,
@@ -208,10 +201,11 @@ def plot_planar_graph(
         _planar_render_g4_motifs(ax, g4_motif_list, xs, ys, g4_color)
 
     region_tracks = _collect_region_tracks(tracks, length)
-    _planar_render_region_backbones(ax, region_tracks, xs, ys, alpha_overlay=True)
+    _planar_render_region_backbones(ax, region_tracks, xs, ys)
 
     color_source = _collect_color_track(tracks, length)
-    bead_colors = _resolve_bead_colors(sequence, length, palette_colors, color_source)
+    rgba, color_scale = _color_track_rgba(color_source)
+    bead_colors = _resolve_bead_colors(sequence, length, palette_colors, rgba)
     diff_track = _collect_sequence_diff_track(tracks)
     diff_mask = _sequence_diff_mask(diff_track, sequence, length)
     if diff_track is not None and diff_mask.any():
@@ -243,19 +237,16 @@ def plot_planar_graph(
 
     x_min, x_max = float(xs.min()), float(xs.max())
     y_min, y_max = float(ys.min()), float(ys.max())
-    span = max(x_max - x_min, y_max - y_min, 1.0)
+    span = 1.03 * max(x_max - x_min, y_max - y_min, 1.0)
     center_x = (x_min + x_max) / 2
     center_y = (y_min + y_max) / 2
     ax.set_xlim(center_x - span / 2, center_x + span / 2)
     ax.set_ylim(center_y - span / 2, center_y + span / 2)
     ax.set_aspect("equal", adjustable="box")
     ax.axis("off")
-    if created_ax:
-        _fill_panel_axes(ax)
     if reference_dot_bracket is not None:
         _add_comparison_legend(ax)
-    _maybe_add_color_track_legend(fig, ax, color_source)
-    _maybe_add_probability_colorbar(fig, ax, probability_tracks)
+    _add_track_legends(fig, ax, color_source, color_scale, probability_tracks, created_ax=created_ax)
     _add_panel_title(ax, title)
     return fig
 
@@ -399,23 +390,18 @@ def _planar_render_region_backbones(
     region_tracks: list[RegionTrack],
     xs: np.ndarray,
     ys: np.ndarray,
-    alpha_overlay: bool,
 ) -> None:
     offset = 0
     for track in region_tracks:
         colors = _region_colors(track, offset=offset)
         for (start, stop, _label), color in zip(track.regions, colors):
-            start_idx = max(0, int(start))
-            stop_idx = min(int(stop), xs.size - 1)
-            if stop_idx < start_idx:
-                continue
             ax.plot(
-                xs[start_idx : stop_idx + 1],
-                ys[start_idx : stop_idx + 1],
+                xs[start : stop + 1],
+                ys[start : stop + 1],
                 "-",
                 color=color,
                 linewidth=2.0,
-                alpha=track.alpha if alpha_overlay else 1.0,
+                alpha=track.alpha,
                 solid_capstyle="round",
                 zorder=2.5,
             )
@@ -437,12 +423,8 @@ def _planar_render_region_labels(
         for (start, stop, label), color in zip(track.regions, colors):
             if not label:
                 continue
-            start_idx = max(0, int(start))
-            stop_idx = min(int(stop), xs.size - 1)
-            if stop_idx < start_idx:
-                continue
-            mid_x = float(xs[start_idx : stop_idx + 1].mean())
-            mid_y = float(ys[start_idx : stop_idx + 1].mean())
+            mid_x = float(xs[start : stop + 1].mean())
+            mid_y = float(ys[start : stop + 1].mean())
             ax.text(
                 mid_x,
                 mid_y,
@@ -456,27 +438,3 @@ def _planar_render_region_labels(
                 bbox={"boxstyle": "round,pad=0.15", "facecolor": "white", "edgecolor": color, "linewidth": 0.5},
             )
         offset += len(track.regions)
-
-
-def _planar_render_probability(
-    ax: Axes,
-    probability_tracks: list[PairProbabilityTrack],
-    xs: np.ndarray,
-    ys: np.ndarray,
-) -> None:
-    for track in probability_tracks:
-        haze_specs: list[PairSegmentSpec] = []
-        for i, j, p in _probability_haze_pairs(track):
-            if i >= xs.size or j >= xs.size:
-                continue
-            color, _ = _probability_color_and_width(track, p)
-            haze_specs.append((i, j, color, _PROBABILITY_HAZE_LINEWIDTH, 0.12, "-"))
-        _planar_draw_pair_segments(ax, haze_specs, xs, ys, zorder=1.3)
-
-        probability_specs: list[PairSegmentSpec] = []
-        for i, j, p in _probability_pairs(track):
-            if i >= xs.size or j >= xs.size:
-                continue
-            color, width = _probability_color_and_width(track, p)
-            probability_specs.append((i, j, color, width, _probability_alpha(p), "-"))
-        _planar_draw_pair_segments(ax, probability_specs, xs, ys, zorder=1.5)

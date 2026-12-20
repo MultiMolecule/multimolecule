@@ -180,16 +180,18 @@ class SequenceDiffTrack:
     def diff_mask(self, sequence: str | None, length: int) -> np.ndarray:
         if sequence is None:
             raise ValueError("sequence is required when using SequenceDiffTrack.")
+        if len(sequence) != length:
+            raise ValueError(f"SequenceDiffTrack sequence length {len(sequence)} != expected length {length}.")
         if len(self.reference_sequence) != length:
             raise ValueError(
                 "SequenceDiffTrack reference_sequence length "
                 f"{len(self.reference_sequence)} != sequence length {length}."
             )
-        mask = np.zeros(length, dtype=bool)
-        for i in range(length):
-            if sequence[i].upper() != self.reference_sequence[i].upper():
-                mask[i] = True
-        return mask
+        return np.fromiter(
+            (base.upper() != ref.upper() for base, ref in zip(sequence, self.reference_sequence)),
+            dtype=bool,
+            count=length,
+        )
 
 
 class BaseValueTrack:
@@ -197,13 +199,13 @@ class BaseValueTrack:
     Per-position scalar overlay (SHAPE / DMS reactivity, attention, model confidence, ...).
 
     Renders as: bead fill color on planar, line markers on arc, outer-ring wedges on circular,
-    sidebar on contact_map. NaN values render as a neutral gray.
+    sidebar on contact_map. Non-finite values render as a neutral gray.
 
     Args:
-        values: Length-L array-like of floats. NaN renders as neutral gray.
+        values: Length-L array-like of floats.
         cmap: Matplotlib colormap name.
-        vmin: Lower color-scale bound. ``None`` uses the data min.
-        vmax: Upper color-scale bound. ``None`` uses the data max.
+        vmin: Lower color-scale bound. ``None`` uses the minimum finite value.
+        vmax: Upper color-scale bound. ``None`` uses the maximum finite value.
         name: Display name used in the colorbar.
         show_colorbar: Whether the renderer attaches a colorbar.
 
@@ -447,8 +449,9 @@ class PairAnnotationTrack:
         name: Track name (kept for symmetry with other tracks).
 
     Raises:
-        ValueError: If any key is a self-pair, reversed (``i > j``), duplicated, or — from
-            [validate][] — outside ``[0, length)`` or absent from the plotted structure.
+        ValueError: If a key does not contain two integer indices, is a self-pair, reversed
+            (``i > j``), duplicated, or — from [validate][] — outside ``[0, length)`` or absent
+            from the plotted structure.
         TypeError: If any value is not a [LeontisWesthof][] instance.
     """
 
@@ -467,7 +470,13 @@ class PairAnnotationTrack:
     ) -> None:
         normalized: dict[Tuple[int, int], LeontisWesthof] = {}
         for key, value in annotations.items():
-            a, b = int(key[0]), int(key[1])
+            if (
+                not isinstance(key, tuple)
+                or len(key) != 2
+                or not all(isinstance(i, (int, np.integer)) and not isinstance(i, bool) for i in key)
+            ):
+                raise ValueError(f"PairAnnotationTrack expected a pair of integer indices, got {key!r}.")
+            a, b = map(int, key)
             if a == b:
                 raise ValueError(f"PairAnnotationTrack: pair ({a}, {b}) is a self-pair.")
             if a > b:
@@ -502,14 +511,8 @@ def _collect_color_track(
     length: int,
 ) -> ColorTrack | None:
     """Return the last per-position color-bearing track in ``tracks`` (later overrides earlier)."""
-    if not tracks:
-        return None
-    chosen: ColorTrack | None = None
-    for track in tracks:
-        if isinstance(track, (BaseValueTrack, BaseCategoryTrack)):
-            track.validate(length)
-            chosen = track
-    return chosen
+    colors = _collect_color_tracks(tracks, length)
+    return colors[-1] if colors else None
 
 
 def _collect_color_tracks(
@@ -567,7 +570,7 @@ def _collect_pair_annotation_track(
         return None
     pair_set: set[Tuple[int, int]] | None = None
     if pairs is not None:
-        pair_set = {(min(int(i), int(j)), max(int(i), int(j))) for i, j in pairs.tolist()}
+        pair_set = {(i, j) for i, j in pairs.tolist()}
     chosen.validate(length, pair_set=pair_set)
     return chosen
 

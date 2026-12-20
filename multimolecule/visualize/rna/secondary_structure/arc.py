@@ -37,17 +37,9 @@ from .probability import (
     _DEFAULT_MFE_PROBABILITY_ALPHA,
     _DEFAULT_MFE_PROBABILITY_COLOR,
     _DEFAULT_MFE_PROBABILITY_LINEWIDTH,
-    _PROBABILITY_HAZE_LINEWIDTH,
     _collect_probability_tracks,
-    _maybe_add_probability_colorbar,
-    _probability_alpha,
-    _probability_color_and_width,
-    _probability_haze_pairs,
-    _probability_pairs,
 )
 from .tracks import (
-    ColorTrack,
-    PairProbabilityTrack,
     RegionTrack,
     Track,
     _collect_color_track,
@@ -56,11 +48,13 @@ from .tracks import (
     _sequence_diff_mask,
 )
 from .utils import (
+    _PANEL_TITLE_FONTSIZE,
+    _PANEL_TITLE_Y,
     _add_panel_title,
+    _add_track_legends,
+    _arc_height_scale,
     _color_track_rgba,
     _comparison_pair_specs,
-    _fill_panel_axes,
-    _maybe_add_color_track_legend,
     _pair_tier_color_map,
     _primary_pair_set,
     _region_colors,
@@ -70,6 +64,7 @@ from .utils import (
 )
 
 _ARC_MIN_FIGURE_HEIGHT = 1.0
+_REGION_LABEL_FONTSIZE = 7
 
 
 def plot_arc_diagram(
@@ -147,24 +142,23 @@ def plot_arc_diagram(
 
     length, pairs = _structure_preflight(dot_bracket, sequence, reference_dot_bracket)
     is_dual = reference_dot_bracket is not None and comparison_style == "dual"
-    probability_tracks = _collect_probability_tracks(tracks, length)
+    probability_tracks = _collect_probability_tracks(tracks, length, haze_alpha=0.14)
     height_scale = _arc_height_scale(arc_height_scale)
     fig_height = 5.2 if is_dual else 3.2
-    fig_width = min(14.0, max(7.0, length / 32))
+    show_bases = _resolve_show_bases(sequence, show_bases, length, max_length=160)
+    fig_width = min(14.0, max(7.0, length / 32, length * base_font_size / 72 if show_bases else 0))
     fig, ax, created_ax = _resolve_panel_axes(ax, figsize=(fig_width, fig_height))
-
-    region_tracks = _collect_region_tracks(tracks, length)
-    _arc_render_regions(ax, region_tracks, length)
 
     ax.plot([0, length - 1], [0, 0], color=backbone_color, linewidth=1.0, zorder=2)
 
     color_source = _collect_color_track(tracks, length)
-    _arc_render_color_markers(ax, color_source)
+    rgba, color_scale = _color_track_rgba(color_source)
+    if rgba is not None:
+        ax.scatter(np.arange(length), np.zeros(length), s=16, c=rgba, edgecolors="none", zorder=3)
 
     diff_track = _collect_sequence_diff_track(tracks)
     diff_mask = _sequence_diff_mask(diff_track, sequence, length)
 
-    show_bases = _resolve_show_bases(sequence, show_bases, length, max_length=160)
     if show_bases:
         assert sequence is not None
         label_colors = resolve_nucleotide_colors(palette, base_colors)
@@ -190,25 +184,22 @@ def plot_arc_diagram(
         ax.text(length - 1, -0.12, "3'", ha="right", va="top", fontsize=8)
 
     max_top = 0.0
-    max_bottom = 0.0
+    ref_specs: list[ArcSpec] = []
+    for layer in probability_tracks:
+        for band in (layer.haze, layer.pairs):
+            max_top = max(max_top, _draw_arc_collection(ax, band, sign=1, height_scale=height_scale))
 
-    max_top = max(max_top, _arc_render_probability(ax, probability_tracks, sign=1, height_scale=height_scale))
-
-    pair_tier_colors = _pair_tier_color_map(
-        pairs,
-        _primary_pair_set(dot_bracket, pairs),
-        pair_color,
-        show_pseudoknot_tiers,
-    )
     if reference_dot_bracket is None and not probability_tracks:
-        specs = [(int(i), int(j), pair_tier_colors[(int(i), int(j))], 1.15, 0.82, "-") for i, j in pairs.tolist()]
-        max_top = max(max_top, _draw_arc_collection(ax, specs, sign=1, height_scale=height_scale))
+        pair_tier_colors = _pair_tier_color_map(
+            pairs, _primary_pair_set(dot_bracket, pairs), pair_color, show_pseudoknot_tiers
+        )
+        specs = [(i, j, pair_tier_colors[i, j], 1.15, 0.82, "-") for i, j in pairs.tolist()]
     elif reference_dot_bracket is None:
         # Probability arcs are the main rendering; draw MFE arcs as a quiet reference layer.
         specs = [
             (
-                int(i),
-                int(j),
+                i,
+                j,
                 _DEFAULT_MFE_PROBABILITY_COLOR,
                 _DEFAULT_MFE_PROBABILITY_LINEWIDTH,
                 _DEFAULT_MFE_PROBABILITY_ALPHA,
@@ -216,7 +207,6 @@ def plot_arc_diagram(
             )
             for i, j in pairs.tolist()
         ]
-        max_top = max(max_top, _draw_arc_collection(ax, specs, sign=1, height_scale=height_scale))
     elif comparison_style == "overlay":
         specs = _comparison_pair_specs(
             dot_bracket,
@@ -226,61 +216,70 @@ def plot_arc_diagram(
             fn_alpha=0.72,
             tp_alpha=0.9,
         )
-        max_top = max(max_top, _draw_arc_collection(ax, specs, sign=1, height_scale=height_scale))
     else:
-        specs = [(int(i), int(j), pair_color, 1.15, 0.82, "-") for i, j in pairs.tolist()]
-        max_top = max(max_top, _draw_arc_collection(ax, specs, sign=1, height_scale=height_scale))
+        specs = [(i, j, pair_color, 1.15, 0.82, "-") for i, j in pairs.tolist()]
         ref_pairs = dot_bracket_to_pairs(reference_dot_bracket)
-        specs = [(int(i), int(j), reference_pair_color, 1.15, 0.82, "-") for i, j in ref_pairs.tolist()]
-        max_bottom = max(max_bottom, _draw_arc_collection(ax, specs, sign=-1, height_scale=height_scale))
+        ref_specs = [(i, j, reference_pair_color, 1.15, 0.82, "-") for i, j in ref_pairs.tolist()]
+    max_top = max(max_top, _draw_arc_collection(ax, specs, sign=1, height_scale=height_scale))
+    max_bottom = _draw_arc_collection(ax, ref_specs, sign=-1, height_scale=height_scale)
 
-    label_drop = -0.32 if region_tracks else -0.35
-    if length == 1:
-        ax.set_xlim(-0.5, 0.5)
-    else:
-        ax.set_xlim(0, length - 1)
-    plot_max_top = max_top
-    plot_max_bottom = max_bottom
+    # Convert text line heights from points to base spacings along the backbone.
+    ax.set_xlim(-0.5, length - 0.5)
+    line_spacing = 1.2
+    padding = 2
+    point = length * fig.dpi / (72 * ax.bbox.width)
+    label_size = base_font_size if show_bases else 8
+    y_min = min(-0.35, -0.12 - line_spacing * label_size * point)
     if is_dual:
-        extent = max(plot_max_top, plot_max_bottom, 0.1)
-        ax.set_ylim(-extent, extent)
-        y_span = 2 * extent
+        y_max = max(max_top, max_bottom, -y_min)
+        y_min = -y_max
     else:
-        y_max = max(plot_max_top, 0.1)
-        ax.set_ylim(label_drop, y_max)
-        y_span = y_max - label_drop
+        y_max = max(max_top, 0.1)
+
+    region_tracks = _collect_region_tracks(tracks, length)
+    region_height = 0.0
+    if any(label for track in region_tracks if track.show_labels for _, _, label in track.regions):
+        region_height = line_spacing * _REGION_LABEL_FONTSIZE + 2 * padding
+    title_height = line_spacing * _PANEL_TITLE_FONTSIZE * (title.count("\n") + 1) + padding if title else 0
+    title_y = _PANEL_TITLE_Y if title else 1
+    if not created_ax:
+        # With equal aspect the available height can limit the scale.
+        height = ax.bbox.height * 72 / fig.dpi * title_y - title_height - region_height
+        point = max(point, (y_max - y_min) / height)
+    _arc_render_regions(ax, region_tracks, y_min - padding * point)
+    y_min -= region_height * point
+    y_span = (y_max - y_min + title_height * point) / title_y
+    ax.set_ylim(y_min, y_min + y_span)
     preserve_equal_aspect = True
     if created_ax:
-        raw_fig_height = fig_width * y_span / max(length - 1, 1)
+        raw_fig_height = fig_width * y_span / length
         fig_height = max(_ARC_MIN_FIGURE_HEIGHT, raw_fig_height)
         preserve_equal_aspect = raw_fig_height >= _ARC_MIN_FIGURE_HEIGHT
         fig.set_size_inches(fig_width, fig_height, forward=True)
-        _fill_panel_axes(ax)
     ax.set_aspect("equal" if preserve_equal_aspect else "auto", adjustable="box")
     ax.axis("off")
     if reference_dot_bracket is not None and comparison_style == "overlay":
         _add_comparison_legend(ax)
-    _maybe_add_color_track_legend(fig, ax, color_source)
-    _maybe_add_probability_colorbar(fig, ax, probability_tracks)
+    _add_track_legends(fig, ax, color_source, color_scale, probability_tracks, created_ax=created_ax)
     _add_panel_title(ax, title)
     return fig
 
 
-def _arc_render_regions(ax: Axes, region_tracks: list[RegionTrack], length: int) -> None:
+def _arc_render_regions(ax: Axes, region_tracks: list[RegionTrack], label_y: float) -> None:
     offset = 0
     for track in region_tracks:
         colors = _region_colors(track, offset=offset)
         for (start, stop, label), color in zip(track.regions, colors):
-            start_x = max(-0.5, float(start) - 0.5)
-            stop_x = min(length - 0.5, float(stop) + 0.5)
+            start_x = start - 0.5
+            stop_x = stop + 0.5
             ax.axvspan(start_x, stop_x, ymin=0.0, ymax=0.04, color=color, alpha=track.alpha, zorder=1)
             if track.show_labels and label:
                 ax.text(
                     (start_x + stop_x) / 2,
-                    -0.22,
+                    label_y,
                     label,
                     color=color,
-                    fontsize=7,
+                    fontsize=_REGION_LABEL_FONTSIZE,
                     fontweight="bold",
                     ha="center",
                     va="top",
@@ -289,24 +288,10 @@ def _arc_render_regions(ax: Axes, region_tracks: list[RegionTrack], length: int)
         offset += len(track.regions)
 
 
-def _arc_render_color_markers(
-    ax: Axes,
-    color_track: ColorTrack | None,
-) -> None:
-    if color_track is None:
-        return
-    rgba = _color_track_rgba(color_track)
-    positions = np.arange(len(rgba))
-    ax.scatter(positions, np.zeros_like(positions, dtype=float), s=16, c=rgba, edgecolors="none", zorder=3)
-
-
 ArcSpec = tuple[int, int, Any, float, float, str]
 
 
 def _arc_segment(i: int, j: int, *, sign: int, height_scale: float) -> tuple[np.ndarray, float]:
-    i, j = int(i), int(j)
-    if i > j:
-        i, j = j, i
     center = (i + j) / 2
     radius = (j - i) / 2
     height = radius * height_scale
@@ -348,28 +333,3 @@ def _draw_arc_collection(
             )
         )
     return max_height
-
-
-def _arc_height_scale(arc_height_scale: float) -> float:
-    value = float(arc_height_scale)
-    if not np.isfinite(value) or value <= 0.0 or value > 2.0:
-        raise ValueError("arc_height_scale must be a positive number <= 2.0.")
-    return value
-
-
-def _arc_render_probability(
-    ax: Axes,
-    probability_tracks: list[PairProbabilityTrack],
-    *,
-    sign: int = 1,
-    height_scale: float = 1.0,
-) -> float:
-    specs: list[ArcSpec] = []
-    for track in probability_tracks:
-        for i, j, p in _probability_haze_pairs(track):
-            color, _ = _probability_color_and_width(track, p)
-            specs.append((i, j, color, _PROBABILITY_HAZE_LINEWIDTH, 0.14, "-"))
-        for i, j, p in _probability_pairs(track):
-            color, width = _probability_color_and_width(track, p)
-            specs.append((i, j, color, width, _probability_alpha(p), "-"))
-    return _draw_arc_collection(ax, specs, sign=sign, height_scale=height_scale)

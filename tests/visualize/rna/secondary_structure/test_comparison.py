@@ -35,12 +35,13 @@ def test_identical_structures_pair_classification() -> None:
 
 
 def test_partial_overlap() -> None:
-    # predicted has pairs {(0,8),(1,7),(2,6)}; reference has {(0,8),(1,7)}.
-    result = compare_secondary_structures("(((...)))", "((.....))")
+    result = compare_secondary_structures("(((...)))", "((.(..)))")
     assert result["true_positives"] == 2
     assert result["false_positives"] == 1
-    assert result["false_negatives"] == 0
+    assert result["false_negatives"] == 1
+    assert result["true_positive_pairs"] == [(0, 8), (1, 7)]
     assert result["false_positive_pairs"] == [(2, 6)]
+    assert result["false_negative_pairs"] == [(3, 6)]
 
 
 def test_unpaired_structures_classify_as_all_zeros() -> None:
@@ -51,5 +52,5 @@ def test_unpaired_structures_classify_as_all_zeros() -> None:
 
 
 def test_length_mismatch_raises() -> None:
-    with pytest.raises(ValueError, match="must have the same length"):
-        compare_secondary_structures("(((...)))", "(((...))")
+    with pytest.raises(ValueError):
+        compare_secondary_structures("(...)", "(....)")

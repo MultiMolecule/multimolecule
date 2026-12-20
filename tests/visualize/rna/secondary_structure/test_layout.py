@@ -35,18 +35,31 @@ def test_layout_returns_per_position_arrays(nested_structure) -> None:
     assert np.all(np.isfinite(ys))
 
 
-def test_layout_half_span_bounds_coordinates(nested_structure) -> None:
+def test_normalization_fills_span(nested_structure) -> None:
     _, dbn = nested_structure
-    xs, ys = secondary_structure_layout(dbn, half_span=1.0)
-    assert xs.max() - xs.min() <= 2.0 + 1e-6
-    assert ys.max() - ys.min() <= 2.0 + 1e-6
+    xs, ys = secondary_structure_layout(dbn, half_span=2.5)
+    np.testing.assert_allclose(max(np.ptp(xs), np.ptp(ys)), 5.0)
+    np.testing.assert_allclose([xs.max(), ys.max()], [-xs.min(), -ys.min()])
 
 
-def test_layout_rotation_changes_coords(nested_structure) -> None:
+def test_counterclockwise_rotation(nested_structure) -> None:
     _, dbn = nested_structure
-    xs_0, ys_0 = secondary_structure_layout(dbn, rotate=0)
-    xs_90, ys_90 = secondary_structure_layout(dbn, rotate=90)
-    assert not np.allclose(xs_0, xs_90) or not np.allclose(ys_0, ys_90)
+    x, y = secondary_structure_layout(dbn, normalize=False)
+    u, v = secondary_structure_layout(dbn, normalize=False, rotate=90)
+    np.testing.assert_allclose(np.diff(u), -np.diff(y), atol=1e-12)
+    np.testing.assert_allclose(np.diff(v), np.diff(x), atol=1e-12)
+
+
+def test_deep_stem() -> None:
+    depth = 3000
+    structure = "(" * depth + "..." + ")" * depth
+    x, y = secondary_structure_layout(structure, normalize=False)
+    points = np.column_stack((x, y))
+    assert points.shape == (len(structure), 2)
+    assert np.isfinite(points).all()
+    widths = np.linalg.norm(points[:depth] - points[-depth:][::-1], axis=1)
+    assert widths.min() > 0
+    assert np.all(np.hypot(np.diff(x), np.diff(y)) > 0)
 
 
 def test_empty_layout_handled() -> None:

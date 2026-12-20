@@ -21,7 +21,7 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Iterable, Sequence
 
 import numpy as np
 from matplotlib.axes import Axes
@@ -32,7 +32,7 @@ from matplotlib.patches import Rectangle
 
 from multimolecule.utils.rna.secondary_structure.notations import dot_bracket_to_pairs
 
-from .utils import _add_panel_title, _create_panel_axes, _fill_panel_axes
+from .utils import _add_panel_title, _arc_height_scale, _fill_panel_axes, _resolve_panel_axes
 
 _DEFAULT_STRUCTURE_COLORS: tuple[str, ...] = (
     "#0272b2",
@@ -54,7 +54,7 @@ def plot_alignment_arcs(
     ax: Axes | None = None,
     title: str | None = None,
     sequence_labels: Sequence[str] | None = None,
-    structure_colors: Sequence[str] | None = None,
+    structure_colors: Iterable[str] | None = None,
     show_conservation: bool = False,
     arc_height_scale: float = 1.0,
     base_font_size: float = 5.5,
@@ -126,23 +126,16 @@ def plot_alignment_arcs(
     labels = list(sequence_labels) if sequence_labels is not None else [f"seq {i + 1}" for i in range(row_count)]
     if len(labels) != row_count:
         raise ValueError(f"sequence_labels has {len(labels)} entries but {row_count} rows provided.")
-    palette = list(structure_colors) if structure_colors is not None else list(_DEFAULT_STRUCTURE_COLORS)
+    palette = list(structure_colors) if structure_colors is not None else _DEFAULT_STRUCTURE_COLORS
     if not palette:
         raise ValueError("structure_colors must not be empty.")
-    if len(palette) < row_count:
-        palette = (palette * ((row_count // len(palette)) + 1))[:row_count]
 
-    arc_height_scale = _check_height_scale(arc_height_scale)
-    arc_pair_lists = [_aligned_dot_bracket_pairs(_normalize_aligned_dot_bracket(dbn)) for dbn in aligned_dot_brackets]
+    arc_height_scale = _arc_height_scale(arc_height_scale)
+    arc_pair_lists = [dot_bracket_to_pairs(dbn.replace("-", ".")) for dbn in aligned_dot_brackets]
 
-    if ax is None:
-        fig_width = min(16.0, max(7.0, width / 16))
-        fig_height = 2.4 + 0.25 * row_count
-        fig, ax = _create_panel_axes(figsize=(fig_width, fig_height))
-        created_ax = True
-    else:
-        fig = ax.figure
-        created_ax = False
+    fig_width = min(16.0, max(7.0, width / 16))
+    fig_height = 2.4 + 0.25 * row_count
+    fig, ax, created_ax = _resolve_panel_axes(ax, figsize=(fig_width, fig_height))
 
     arc_top = _alignment_render_arcs(ax, arc_pair_lists, palette, arc_height_scale)
     _alignment_render_rows(
@@ -168,17 +161,9 @@ def plot_alignment_arcs(
     return fig
 
 
-def _normalize_aligned_dot_bracket(dot_bracket: str) -> str:
-    return dot_bracket.replace("-", ".")
-
-
-def _aligned_dot_bracket_pairs(dot_bracket: str) -> list[tuple[int, int]]:
-    return [(int(i), int(j)) for i, j in dot_bracket_to_pairs(dot_bracket).tolist()]
-
-
 def _alignment_render_arcs(
     ax: Axes,
-    arc_pair_lists: Sequence[Sequence[tuple[int, int]]],
+    arc_pair_lists: Sequence[np.ndarray],
     palette: Sequence[str],
     height_scale: float,
 ) -> float:
@@ -189,13 +174,10 @@ def _alignment_render_arcs(
     cos_theta = np.cos(theta)
     sin_theta = np.sin(theta)
     for structure_index, pairs in enumerate(arc_pair_lists):
-        color = palette[structure_index]
+        color = palette[structure_index % len(palette)]
         for i, j in pairs:
-            if i == j:
-                continue
-            a, b = (i, j) if i < j else (j, i)
-            center = (a + b) / 2.0
-            radius = (b - a) / 2.0
+            center = (i + j) / 2.0
+            radius = (j - i) / 2.0
             height = radius * height_scale
             xs = center + radius * cos_theta
             ys = height * sin_theta
@@ -248,9 +230,11 @@ def _alignment_cell_patch(column: int, y: float, color: str):
 
 
 def _alignment_add_structure_legend(ax: Axes, palette: Sequence[str], row_count: int) -> None:
-    handles = [Line2D([0], [0], color=palette[i], linewidth=1.2, label=f"structure {i + 1}") for i in range(row_count)]
-    if handles:
-        ax.legend(handles=handles, loc="upper right", frameon=False, fontsize=7, handlelength=1.6)
+    handles = [
+        Line2D([0], [0], color=palette[i % len(palette)], linewidth=1.2, label=f"structure {i + 1}")
+        for i in range(row_count)
+    ]
+    ax.legend(handles=handles, loc="upper right", frameon=False, fontsize=7, handlelength=1.6)
 
 
 def _column_conservation(aligned_sequences: Sequence[str], gap_set: set[str]) -> np.ndarray:
@@ -278,10 +262,3 @@ def _conservation_color(score: float) -> str:
     bins = len(_CONSERVATION_GRADIENT) - 1
     index = int(round(score * bins))
     return _CONSERVATION_GRADIENT[index]
-
-
-def _check_height_scale(value: float) -> float:
-    height = float(value)
-    if not np.isfinite(height) or height <= 0.0 or height > 2.0:
-        raise ValueError("arc_height_scale must be a positive number <= 2.0.")
-    return height

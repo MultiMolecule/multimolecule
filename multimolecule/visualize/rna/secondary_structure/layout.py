@@ -101,15 +101,24 @@ def _tree_layout(length: int, pairs: np.ndarray) -> tuple[np.ndarray, np.ndarray
     if length == 1:
         return np.array([0.0]), np.array([0.0])
 
-    pairmap = _pairmap(length, pairs)
-    root = _build_layout_tree(pairmap, 0, length - 1)
-    _place_layout_node(root, None, 0.0, 0.0, 0.0, 1.0)
-
+    root = _build_layout_tree(_pairmap(length, pairs))
     xs = np.zeros(length, dtype=float)
     ys = np.zeros(length, dtype=float)
-    _collect_layout_coords(root, xs, ys)
-    xs, ys = _relax_layout(xs, ys, pairs)
-    return xs, ys
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.pair is not None:
+            i, j = node.pair
+            dx = -node.direction_y * _PAIR_SPACE / 2
+            dy = node.direction_x * _PAIR_SPACE / 2
+            xs[i], ys[i] = node.x + dx, node.y + dy
+            xs[j], ys[j] = node.x - dx, node.y - dy
+        elif node.index >= 0:
+            xs[node.index], ys[node.index] = node.x, node.y
+        if node.children:
+            _place_layout_children(node)
+            stack.extend(node.children)
+    return _relax_layout(xs, ys, pairs)
 
 
 def _pairmap(length: int, pairs: np.ndarray) -> list[int]:
@@ -134,89 +143,41 @@ def _bracket_pairs(dot_bracket: str, opener: str, closer: str) -> np.ndarray:
     return np.asarray(pairs, dtype=int)
 
 
-def _build_layout_tree(pairmap: list[int], start: int, stop: int) -> _LayoutNode:
+def _build_layout_tree(pairmap: list[int]) -> _LayoutNode:
     root = _LayoutNode()
-    index = start
-    while index <= stop:
-        partner = pairmap[index]
-        if partner > index:
-            _add_layout_segment(pairmap, root, index, partner)
-            index = partner + 1
-        elif partner < 0:
-            root.children.append(_LayoutNode(index=index))
-            index += 1
+    stack = [root]
+    for index, partner in enumerate(pairmap):
+        if partner < 0:
+            stack[-1].children.append(_LayoutNode(index=index))
+        elif partner > index:
+            node = _LayoutNode(pair=(index, partner))
+            stack[-1].children.append(node)
+            # Stacked pairs continue the stem directly. Other interiors form a loop.
+            if partner > index + 1 and pairmap[index + 1] != partner - 1:
+                loop = _LayoutNode()
+                node.children.append(loop)
+                node = loop
+            stack.append(node)
         else:
-            index += 1
+            stack.pop()
     return root
 
 
-def _add_layout_segment(pairmap: list[int], parent: _LayoutNode, start: int, stop: int) -> None:
-    if start > stop:
-        return
-
-    if pairmap[start] == stop:
-        node = _LayoutNode(pair=(start, stop))
-        _add_layout_segment(pairmap, node, start + 1, stop - 1)
-        parent.children.append(node)
-        return
-
-    node = _LayoutNode()
-    index = start
-    while index <= stop:
-        partner = pairmap[index]
-        if partner > index:
-            _add_layout_segment(pairmap, node, index, partner)
-            index = partner + 1
-        elif partner < 0:
-            node.children.append(_LayoutNode(index=index))
-            index += 1
-        else:
-            index += 1
-    parent.children.append(node)
-
-
-def _place_layout_node(
-    node: _LayoutNode,
-    parent: _LayoutNode | None,
-    start_x: float,
-    start_y: float,
-    direction_x: float,
-    direction_y: float,
-) -> None:
-    direction_x, direction_y = _normalize_vector(direction_x, direction_y)
-    node.direction_x = direction_x
-    node.direction_y = direction_y
-
-    if len(node.children) <= 1:
-        node.x = start_x
-        node.y = start_y
-        if node.children:
-            child = node.children[0]
-            if child.pair is None and child.index < 0:
-                child_x = start_x
-                child_y = start_y
-            else:
-                child_x = start_x + direction_x * _PRIMARY_SPACE
-                child_y = start_y + direction_y * _PRIMARY_SPACE
-            _place_layout_node(
-                child,
-                node,
-                child_x,
-                child_y,
-                direction_x,
-                direction_y,
-            )
+def _place_layout_children(node: _LayoutNode) -> None:
+    direction_x, direction_y = node.direction_x, node.direction_y
+    if len(node.children) == 1:
+        child = node.children[0]
+        spacing = _PRIMARY_SPACE if child.pair is not None or child.index >= 0 else 0.0
+        child.x = node.x + direction_x * spacing
+        child.y = node.y + direction_y * spacing
+        child.direction_x, child.direction_y = direction_x, direction_y
         return
 
     pair_children = sum(child.pair is not None for child in node.children)
     circumference = (len(node.children) + 1) * _PRIMARY_SPACE + (pair_children + 1) * _PAIR_SPACE
     radius = circumference / (2 * np.pi)
-    if parent is None:
-        node.x = direction_x * radius
-        node.y = direction_y * radius
-    else:
-        node.x = parent.x + direction_x * radius
-        node.y = parent.y + direction_y * radius
+    center_x = node.x + direction_x * radius
+    center_y = node.y + direction_y * radius
 
     cross_x = -direction_y
     cross_y = direction_x
@@ -226,10 +187,9 @@ def _place_layout_node(
         if child.pair is not None:
             walker += _PAIR_SPACE / 2
         angle = walker / circumference * 2 * np.pi - np.pi / 2
-        child_x = node.x + np.cos(angle) * cross_x * radius + np.sin(angle) * direction_x * radius
-        child_y = node.y + np.cos(angle) * cross_y * radius + np.sin(angle) * direction_y * radius
-        child_direction_x, child_direction_y = _normalize_vector(child_x - node.x, child_y - node.y)
-        _place_layout_node(child, node, child_x, child_y, child_direction_x, child_direction_y)
+        child.x = center_x + np.cos(angle) * cross_x * radius + np.sin(angle) * direction_x * radius
+        child.y = center_y + np.cos(angle) * cross_y * radius + np.sin(angle) * direction_y * radius
+        child.direction_x, child.direction_y = _normalize_vector(child.x - center_x, child.y - center_y)
         if child.pair is not None:
             walker += _PAIR_SPACE / 2
 
@@ -308,23 +268,6 @@ def _relax_layout(xs: np.ndarray, ys: np.ndarray, pairs: np.ndarray) -> tuple[np
 
 def _pair_key(i: int, j: int, length: int) -> int:
     return int(i) * length + int(j)
-
-
-def _collect_layout_coords(node: _LayoutNode, xs: np.ndarray, ys: np.ndarray) -> None:
-    if node.pair is not None:
-        i, j = node.pair
-        cross_x = -node.direction_y
-        cross_y = node.direction_x
-        xs[i] = node.x + cross_x * _PAIR_SPACE / 2
-        ys[i] = node.y + cross_y * _PAIR_SPACE / 2
-        xs[j] = node.x - cross_x * _PAIR_SPACE / 2
-        ys[j] = node.y - cross_y * _PAIR_SPACE / 2
-    elif node.index >= 0:
-        xs[node.index] = node.x
-        ys[node.index] = node.y
-
-    for child in node.children:
-        _collect_layout_coords(child, xs, ys)
 
 
 def _normalize_vector(x: float, y: float) -> tuple[float, float]:
