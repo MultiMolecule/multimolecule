@@ -92,12 +92,12 @@ def save_dataset(
 ):
     root, output_path = convert_config.root, convert_config.output_path
     if os.path.exists(output_path):
-        warn(f"Output directory: {output_path} already exists. Deleting it.")
+        warn(f"Output directory: {output_path} already exists. Deleting it.", stacklevel=2)
         shutil.rmtree(output_path)
     os.makedirs(output_path)
     if isinstance(data, Mapping):
         if filename != "data.parquet":
-            warn("Filename is ignored when saving multiple datasets.")
+            warn("Filename is ignored when saving multiple datasets.", stacklevel=2)
         for name, d in data.items():
             write_data(d, output_path, filename=name + ".parquet", compression=compression, level=level)
     else:

@@ -263,7 +263,7 @@ def write_model(
         if os.path.exists(license_path):
             shutil.copy2(license_path, os.path.join(output_path, license_name))
         else:
-            warn(f"License file not found: {license_path}")
+            warn(f"License file not found: {license_path}", stacklevel=2)
 
 
 def update_readme(readme_path: str, model: str) -> None:
@@ -534,7 +534,7 @@ def save_checkpoint(convert_config: ConvertConfig, model: PreTrainedModel, token
     if convert_config.delete_after_validate and not convert_config.validate_golden:
         raise ValueError("--delete_after_validate requires --validate_golden")
     if os.path.exists(output_path):
-        warn(f"Output directory: {output_path} already exists. Deleting it.")
+        warn(f"Output directory: {output_path} already exists. Deleting it.", stacklevel=2)
         shutil.rmtree(output_path)
     os.makedirs(output_path)
     try:
