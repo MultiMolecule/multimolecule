@@ -438,7 +438,7 @@ class EsmCEncoder(nn.Module):
 
         return BaseModelOutputWithPastAndCrossAttentions(
             last_hidden_state=hidden_states,
-            past_key_values=None,
+            cache=None,
         )
 
 

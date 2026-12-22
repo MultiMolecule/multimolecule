@@ -253,7 +253,7 @@ class ErnieRnaModel(ErnieRnaPreTrainedModel):
         return ErnieRnaModelOutputWithPoolingAndCrossAttentions(
             last_hidden_state=sequence_output,
             pooler_output=pooled_output,
-            past_key_values=encoder_outputs.past_key_values,
+            cache=encoder_outputs.cache,
             attention_biases=encoder_outputs.attention_biases,
         )
 
@@ -271,7 +271,7 @@ class ErnieRnaModel(ErnieRnaPreTrainedModel):
                 config=self.config,
                 inputs_embeds=embedding_output,
                 attention_mask=attention_mask,
-                past_key_values=past_key_values,
+                cache=past_key_values,
             )
         elif isinstance(embedding_output, NestedTensor) and attention_mask is None:
             attention_mask = None
@@ -698,7 +698,7 @@ class ErnieRnaEncoder(nn.Module):
 
         return ErnieRnaModelOutputWithPastAndCrossAttentions(
             last_hidden_state=hidden_states,
-            past_key_values=past_key_values if use_cache else None,
+            cache=past_key_values if use_cache else None,
             attention_biases=all_attention_biases,
         )
 

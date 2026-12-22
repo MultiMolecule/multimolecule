@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from inspect import signature
+from functools import wraps
 from typing import Any
 
 import torch
@@ -52,8 +52,6 @@ from ..modeling_outputs import SequencePredictorOutput, TokenPredictorOutput
 from ..modeling_utils import PreTrainedModel
 from .configuration_progen2 import ProGen2Config
 
-_CREATE_CAUSAL_MASK_PARAMETERS = set(signature(create_causal_mask).parameters)
-
 
 class ProGen2PreTrainedModel(PreTrainedModel):
     config_class = ProGen2Config
@@ -65,7 +63,6 @@ class ProGen2PreTrainedModel(PreTrainedModel):
     _supports_attention_backend = True
     _can_record_outputs: dict[str, Any] | None = None
     _no_split_modules = ["ProGen2Block"]
-    _skip_keys_device_placement = ["past_key_values"]
 
     @torch.no_grad()
     def _init_weights(self, module: nn.Module):
@@ -122,7 +119,7 @@ class ProGen2Model(ProGen2PreTrainedModel):
         input_ids: Tensor | NestedTensor | None = None,
         attention_mask: Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: Tensor | NestedTensor | None = None,
         use_cache: bool | None = None,
         cache_position: torch.LongTensor | None = None,
@@ -138,11 +135,11 @@ class ProGen2Model(ProGen2PreTrainedModel):
         else:
             inputs_embeds = self.embeddings(inputs_embeds=inputs_embeds)
 
-        if use_cache and past_key_values is None:
-            past_key_values = DynamicCache(config=self.config)
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
 
         batch_size, length = inputs_embeds.shape[:2]
-        past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+        past_seen_tokens = cache.get_seq_length() if cache is not None else 0
         if cache_position is None:
             cache_position = torch.arange(past_seen_tokens, past_seen_tokens + length, device=inputs_embeds.device)
 
@@ -176,9 +173,9 @@ class ProGen2Model(ProGen2PreTrainedModel):
         if is_nested:
             reference = input_ids if input_ids is not None else inputs_embeds[..., 0]
             positions = torch.cumsum(torch.ones_like(reference, dtype=torch.long), dim=1) - 1
-            if past_key_values is not None and past_seen_tokens:
+            if cache is not None and past_seen_tokens:
                 # In a ragged cache each suffix starts after its own prefix.
-                keys = past_key_values.layers[0].keys
+                keys = cache.layers[0].keys
                 offset = (
                     keys.element_sizes(device=reference.device)[:, -2, None]
                     if isinstance(keys, NestedTensor)
@@ -199,15 +196,13 @@ class ProGen2Model(ProGen2PreTrainedModel):
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": attention_mask,
-                "past_key_values": past_key_values,
+                "cache": cache,
             }
             if packed is not None:
-                if past_key_values is not None:
-                    key_length, _ = past_key_values.get_mask_sizes(packed.size(1), 0)
+                if cache is not None:
+                    key_length, _ = cache.get_mask_sizes(packed.size(1), 0)
                     packed = nn.functional.pad(packed, (0, key_length - packed.size(1)), value=-1)
                 causal_mask_kwargs["and_mask_function"] = packed_sequence_mask_function(packed)
-            if "cache_position" in _CREATE_CAUSAL_MASK_PARAMETERS:
-                causal_mask_kwargs["cache_position"] = cache_position
             causal_mask = create_causal_mask(**causal_mask_kwargs)
 
         position_embeddings = self.rotary_emb.cos_sin_tables(position_ids, dtype=inputs_embeds.dtype)
@@ -216,7 +211,7 @@ class ProGen2Model(ProGen2PreTrainedModel):
             inputs_embeds,
             attention_mask=causal_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             use_cache=use_cache,
             cache_position=cache_position,
             position_embeddings=position_embeddings,
@@ -231,7 +226,7 @@ class ProGen2Model(ProGen2PreTrainedModel):
         return BaseModelOutputWithPoolingAndCrossAttentions(
             last_hidden_state=hidden_states,
             pooler_output=pooled_output,
-            past_key_values=decoder_outputs.past_key_values,
+            cache=decoder_outputs.cache,
         )
 
 
@@ -264,13 +259,21 @@ class ProGen2ForCausalLM(ProGen2PreTrainedModel, GenerationMixin):
     def set_output_embeddings(self, new_embeddings):
         self.lm_head = new_embeddings
 
+    @wraps(GenerationMixin.prepare_inputs_for_generation)
+    def prepare_inputs_for_generation(self, input_ids, *args, **kwargs):
+        inputs = super().prepare_inputs_for_generation(input_ids, *args, **kwargs)
+        # Generation drops all-ones masks. A generated PAD is still part of the sequence.
+        if "attention_mask" not in inputs:
+            inputs["attention_mask"] = input_ids.new_ones((input_ids.size(0), 1))
+        return inputs
+
     @can_return_tuple
     def forward(
         self,
         input_ids: Tensor | NestedTensor | None = None,
         attention_mask: Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: Tensor | NestedTensor | None = None,
         labels: Tensor | None = None,
         use_cache: bool | None = None,
@@ -282,7 +285,7 @@ class ProGen2ForCausalLM(ProGen2PreTrainedModel, GenerationMixin):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             cache_position=cache_position,
@@ -309,7 +312,7 @@ class ProGen2ForCausalLM(ProGen2PreTrainedModel, GenerationMixin):
         return CausalLMOutputWithPast(
             loss=loss,
             logits=lm_logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
         )
@@ -433,7 +436,7 @@ class ProGen2Decoder(nn.Module):
         hidden_states: Tensor,
         attention_mask: Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         use_cache: bool | None = None,
         cache_position: torch.LongTensor | None = None,
         position_embeddings: tuple[Tensor, Tensor] | None = None,
@@ -444,7 +447,7 @@ class ProGen2Decoder(nn.Module):
                 hidden_states,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 use_cache=use_cache,
                 cache_position=cache_position,
                 position_embeddings=position_embeddings,
@@ -453,7 +456,7 @@ class ProGen2Decoder(nn.Module):
 
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=past_key_values if use_cache else None,
+            cache=cache if use_cache else None,
         )
 
 
@@ -475,7 +478,7 @@ class ProGen2Block(GradientCheckpointingLayer):
         hidden_states: Tensor,
         attention_mask: Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         use_cache: bool | None = False,
         cache_position: torch.LongTensor | None = None,
         position_embeddings: tuple[Tensor, Tensor] | None = None,
@@ -489,7 +492,7 @@ class ProGen2Block(GradientCheckpointingLayer):
             hidden_states,
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
+            cache=cache,
             cache_position=cache_position,
             **kwargs,
         )
@@ -530,7 +533,7 @@ class ProGen2Attention(nn.Module):
         hidden_states: Tensor,
         position_embeddings: tuple[Tensor, Tensor],
         attention_mask: Tensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         cache_position: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[Tensor, Tensor]:
@@ -555,14 +558,14 @@ class ProGen2Attention(nn.Module):
         else:
             query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
-        if past_key_values is not None:
+        if cache is not None:
             cache_kwargs = {
                 "sin": sin,
                 "cos": cos,
                 "partial_rotation_size": self.rotary_dim,
                 "cache_position": cache_position,
             }
-            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx, cache_kwargs)
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, cache_kwargs)
 
         attn_output, attn_weights = attention_forward(
             self,

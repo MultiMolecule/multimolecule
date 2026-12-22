@@ -52,7 +52,7 @@ dependencies = [
   "scipy",
   "torch",
   "torchmetrics",
-  "transformers>=5.14",
+  "transformers>=5.24",
 ]
 optional-dependencies.interpret = [ "captum>=0.9", "scikit-learn" ]
 urls.documentation = "https://multimolecule.danling.org"
