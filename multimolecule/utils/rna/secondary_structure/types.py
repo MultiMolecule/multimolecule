@@ -23,15 +23,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from enum import IntEnum, auto
+from enum import IntEnum, StrEnum, auto
 from typing import List, Sequence, Tuple
 
 from torch import Tensor
-
-try:
-    from enum import StrEnum
-except ImportError:
-    from strenum import LowercaseStrEnum as StrEnum  # type: ignore[no-redef]
 
 Pair = Tuple[int, int]
 Pairs = Sequence[Pair]

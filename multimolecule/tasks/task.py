@@ -23,12 +23,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import auto
-
-try:
-    from enum import StrEnum
-except ImportError:
-    from strenum import LowercaseStrEnum as StrEnum  # type: ignore[no-redef]
+from enum import StrEnum, auto
 
 
 class TaskType(StrEnum):
