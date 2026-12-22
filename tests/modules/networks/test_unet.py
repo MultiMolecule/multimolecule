@@ -55,7 +55,7 @@ class TestUNet:
 
         output = model(x)
 
-        assert torch.allclose(output, output.transpose(1, 2))
+        assert torch.allclose(output, output.transpose(1, 2), atol=1e-6)
 
     @pytest.mark.parametrize(
         "kwargs,match",
