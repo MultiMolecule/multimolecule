@@ -1,0 +1,43 @@
+# MultiMolecule
+
+> MultiMolecule is a Python library for working with DNA, RNA and protein sequences. It provides pretrained models, task pipelines, datasets and a runner for supervised learning.
+
+## Start here
+
+- [Quickstart](README.md): Install the package and choose between a pipeline and a model.
+- [Documentation](https://multimolecule.danling.org/): Browse tasks, model cards and API references.
+- [Project metadata](pyproject.toml): Check the Python version, dependencies, optional extras and CLI entry points for this checkout.
+
+Install with `python -m pip install multimolecule`. To use a local checkout, run `python -m pip install -e .` from the repository root. Import `multimolecule` before calling Transformers auto classes or pipelines so the package registers its models, tokenizers and tasks.
+
+## Predict from a sequence
+
+Use a pipeline for a task-level result. For example, predict RNA secondary structure in dot-bracket notation:
+
+```python
+import multimolecule
+from transformers import pipeline
+
+predictor = pipeline("rna-secondary-structure", model="multimolecule/ernierna-ss")
+result = predictor("GGUCUCUCUGGUUAGACCAGAUCUGAGCCU")
+print(result["secondary_structure"])
+```
+
+- [Pipelines](multimolecule/pipelines/README.md): Choose a task and check its input and output format.
+- [Model cards](multimolecule/models/README.md): Choose a checkpoint and prediction head. For instance, [ERNIE-RNA](multimolecule/models/ernierna/README.md) provides embeddings and [ERNIE-RNA-SS](multimolecule/models/ernierna/README.ernierna-ss.md) predicts base pairs.
+- [Tokenizers](multimolecule/tokenisers/README.md): Load the tokenizer from the same checkpoint as the model. Check special tokens and k-mer settings before aligning predictions to bases or residues.
+- [Attribution](multimolecule/interpret/README.md): Explain a model score with the optional `interpret` dependencies.
+
+## Train, evaluate and run inference
+
+- [Data loading](multimolecule/data/README.md): Set sequence and label columns, task levels and truncation. After renaming columns, use the final names in `data.tasks`, `data.discrete_map` and `network.heads`.
+- [Datasets](multimolecule/datasets/README.md): Find packaged dataset definitions and their label conventions.
+- [Sequence and structure I/O](multimolecule/io/README.md): Read and write FASTA, dot-bracket, CT and BPSEQ files.
+- [Runner](multimolecule/runner/README.md): Start with the fine-tuning configuration. Use the training run's `trainer.yaml` to reuse task definitions and class IDs during evaluation and inference.
+- [Command-line API](multimolecule/api/README.md): Run `mmtrain`, `mmevaluate` or `mminfer` from the experiment directory containing `__init__.py`. The CLI imports that directory as a Python package to register local components.
+
+```shell
+mmtrain --config config.yaml
+mmevaluate --config run/trainer.yaml --checkpoint run/checkpoints/best.pth
+mminfer --config run/trainer.yaml --checkpoint run/checkpoints/best.pth --data.infer samples.csv
+```
