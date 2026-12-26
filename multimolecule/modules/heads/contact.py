@@ -230,8 +230,8 @@ class ContactAttentionHead(BasePredictionHead):
         if attention_mask is None:
             attention_mask = self.get_attention_mask(input_ids)
         contact_map, attention_mask, _ = self.remove_special_tokens_2d(contact_map, attention_mask, input_ids)
+        contact_map = self._prepare_contact_map(contact_map)
         contact_map = NestedTensor.from_tensor_mask(contact_map, attention_mask)
-        contact_map = self.symmetrize(contact_map)
 
         contact_map = self.dropout(contact_map)
         contact_map = self.transform(contact_map)
@@ -241,6 +241,9 @@ class ContactAttentionHead(BasePredictionHead):
             contact_map = self.activation(contact_map)
 
         return self._output(contact_map, labels)
+
+    def _prepare_contact_map(self, contact_map: Tensor) -> Tensor:
+        return self.symmetrize(contact_map)
 
 
 @HEADS.contact.attention.register("resnet")

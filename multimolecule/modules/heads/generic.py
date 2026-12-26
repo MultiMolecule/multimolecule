@@ -327,7 +327,7 @@ class BasePredictionHead(nn.Module):
             >>> torch.allclose(col_sums, torch.tensor([[0.0, 0.0], [-0.0, -0.0]]), atol=1e-6)
             True
         """
-        return x - x.sum(1, keepdims=True) * x.sum(2, keepdims=True) / x.sum((1, 2), keepdims=True)
+        return x - x.sum(1, keepdim=True) * x.sum(2, keepdim=True) / x.sum((1, 2), keepdim=True)
 
 
 class PredictionHead(BasePredictionHead):

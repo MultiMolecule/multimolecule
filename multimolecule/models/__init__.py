@@ -190,6 +190,17 @@ from .ernierna import (
     ErnieRnaForTokenPrediction,
     ErnieRnaModel,
 )
+from .esm2 import (
+    Esm2Config,
+    Esm2ForContactPrediction,
+    Esm2ForMaskedLM,
+    Esm2ForPreTraining,
+    Esm2ForPreTrainingOutput,
+    Esm2ForSequencePrediction,
+    Esm2ForTokenPrediction,
+    Esm2Model,
+    Esm2PreTrainedModel,
+)
 from .esmc import (
     EsmCConfig,
     EsmCForContactPrediction,
@@ -610,6 +621,15 @@ __all__ = [
     "ErnieRnaForMaskedLM",
     "ErnieRnaForPreTraining",
     "ErnieRnaForSecondaryStructurePrediction",
+    "Esm2Config",
+    "Esm2Model",
+    "Esm2PreTrainedModel",
+    "Esm2ForContactPrediction",
+    "Esm2ForSequencePrediction",
+    "Esm2ForTokenPrediction",
+    "Esm2ForMaskedLM",
+    "Esm2ForPreTraining",
+    "Esm2ForPreTrainingOutput",
     "EsmCConfig",
     "EsmCModel",
     "EsmCPreTrainedModel",

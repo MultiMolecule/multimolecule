@@ -77,9 +77,12 @@ def token_dropout(
             valid = attention_mask[:, -input_ids.size(1) :].bool()
         if isinstance(masked, NestedTensor):
             valid = masked.nested_like(valid.expand(masked.shape))
-    retained = (valid & ~masked).sum(-1)
-    scale = (1 - 0.15 * 0.8) * valid.sum(-1) / retained.clamp_min(1)
-    return embeddings.masked_fill(masked.unsqueeze(-1), 0.0) * scale.to(embeddings.dtype)[:, None, None]
+    lengths = valid.sum(-1)
+    count = lengths.clamp_min(1)
+    observed = (valid & masked).sum(-1).to(embeddings.dtype) / count
+    retained = (1 - observed).clamp_min(count.to(embeddings.dtype).reciprocal())
+    masked = masked | (lengths == 0).unsqueeze(-1)
+    return embeddings.masked_fill(masked.unsqueeze(-1), 0.0) * (1 - 0.15 * 0.8) / retained[:, None, None]
 
 
 def create_position_ids(

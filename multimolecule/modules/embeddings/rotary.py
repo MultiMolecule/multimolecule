@@ -67,6 +67,7 @@ class RotaryEmbedding(nn.Module):
         interleaved: bool = False,
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float32,
+        persistent: bool = False,
     ):
         """
         Initialize rotary position embeddings.
@@ -79,13 +80,15 @@ class RotaryEmbedding(nn.Module):
             interleaved: Whether to rotate adjacent feature pairs. Defaults to False, which preserves the
                    existing split-half layout.
             dtype: Data type for computations. Defaults to torch.float32.
+            persistent: Whether the checkpoint supplies inverse frequencies at training precision.
         """
         super().__init__()
         self.embedding_dim = embedding_dim
         self.base = base
         self.scale = scale
         self.interleaved = interleaved
-        self.register_buffer("inv_freq", self._compute_inv_freq(device, dtype), persistent=False)
+        self.persistent = persistent
+        self.register_buffer("inv_freq", self._compute_inv_freq(device, dtype), persistent=persistent)
         self._materialized = False
 
     def _compute_inv_freq(self, device: torch.device | None, dtype: torch.dtype) -> Tensor:
@@ -116,7 +119,7 @@ class RotaryEmbedding(nn.Module):
         Returns:
             Tuple of (rotated_query, rotated_key) tensors with the same shapes as inputs.
         """
-        if not self._materialized or self.inv_freq.device != q.device:
+        if not self.persistent and (not self._materialized or self.inv_freq.device != q.device):
             self.register_buffer("inv_freq", self._compute_inv_freq(q.device, self.inv_freq.dtype), persistent=False)
             self._materialized = True
         if offset > 0 and seq_length is None:
@@ -219,7 +222,7 @@ class RotaryEmbedding(nn.Module):
         Returns:
             Tuple of ``(cos, sin)`` each shaped ``(batch, 1, seq, embedding_dim)``.
         """
-        if not self._materialized or self.inv_freq.device != position_ids.device:
+        if not self.persistent and (not self._materialized or self.inv_freq.device != position_ids.device):
             self.register_buffer(
                 "inv_freq", self._compute_inv_freq(position_ids.device, self.inv_freq.dtype), persistent=False
             )

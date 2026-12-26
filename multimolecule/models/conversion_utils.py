@@ -252,9 +252,10 @@ def write_model(
     tokenizer = tokenizer_class_from_name(tokenizer_config["tokenizer_class"])(**tokenizer_config)
     tokenizer.save_pretrained(output_path)
 
-    readme = f"README.{output_path}.md" if f"README.{output_path}.md" in os.listdir(model_path) else "README.md"
+    output_name = os.path.basename(output_path.rstrip(os.sep))
+    readme = f"README.{output_name}.md" if f"README.{output_name}.md" in os.listdir(model_path) else "README.md"
     shutil.copy2(os.path.join(model_path, readme), os.path.join(output_path, "README.md"))
-    customize_readme_for_variant(os.path.join(output_path, "README.md"), output_path, default_variant)
+    customize_readme_for_variant(os.path.join(output_path, "README.md"), output_name, default_variant)
     update_readme(os.path.join(output_path, "README.md"), output_path)
 
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -277,7 +278,9 @@ def update_readme(readme_path: str, model: str) -> None:
     ref_sequences: Dict[str, str] = {}
     ref_meta: Dict[str, Dict[str, object]] = {}
     reference_tags = list(post.get("tags") or [])
-    if post.get("language"):
+    if post.get("language") == "protein":
+        del post["language"]
+    elif post.get("language"):
         reference_tags.append(post["language"])
     for tag in reference_tags:
         for sequence_type, sequences in iter_reference_sequences(str(tag)):
